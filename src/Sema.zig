@@ -20387,6 +20387,7 @@ fn zirReifyStruct(
         const field_default: InternPool.Index = d: {
             const ptr_val = field_attr_default_value_ptr.optionalValue(zcu) orelse break :d .none;
             const field_ty = (try field_types_arr.elemValue(pt, field_idx)).toType();
+            try sema.ensureLayoutResolved(field_ty, field_attrs_src, .ptr_access);
             const ptr_ty = try pt.singleConstPtrType(field_ty);
             const deref_val = try sema.pointerDeref(block, field_attrs_src, ptr_val, ptr_ty) orelse return sema.failWithNeededComptime(
                 block,

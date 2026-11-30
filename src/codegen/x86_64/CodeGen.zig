@@ -179398,7 +179398,19 @@ fn genSetReg(
         },
         .eflags => |cc| try cg.asmSetccRegister(cc, dst_reg.to8()),
         .immediate => |imm| {
-            if (imm == 0) {
+            if (dst_reg.isClass(.sse)) {
+                if (imm == 0) {
+                    try cg.asmRegisterRegister(.{ ._ps, .xor }, dst_reg.to128(), dst_reg.to128());
+                } else {
+                    const tmp = try cg.register_manager.allocReg(null, abi.RegisterClass.gp);
+                    const fits_dword = abi_size <= 4;
+                    const bits_ty: Type = if (fits_dword) .u32 else .u64;
+                    try cg.genSetReg(tmp, bits_ty, .{
+                        .immediate = if (fits_dword) @as(u32, @truncate(imm)) else imm,
+                    }, .{});
+                    try cg.genSetReg(dst_reg, ty, .{ .register = tmp }, .{});
+                }
+            } else if (imm == 0) {
                 // 32-bit moves zero-extend to 64-bit, so xoring the 32-bit
                 // register is the fastest way to zero a register.
                 try cg.spillEflagsIfOccupied();

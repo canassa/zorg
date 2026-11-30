@@ -26,6 +26,22 @@ fn firstEqlThird(a: i32, b: i32, c: i32) void {
     }
 }
 
+test "branch to an unreachable block at the end of a function" {
+    if (builtin.zig_backend != .stage2_x86_64) return error.SkipZigTest;
+
+    const S = struct {
+        fn branchToEnd(condition: bool) noreturn {
+            @setRuntimeSafety(false);
+            if (condition) {
+                while (true) {}
+            } else {
+                unreachable;
+            }
+        }
+    };
+    std.mem.doNotOptimizeAway(&S.branchToEnd);
+}
+
 test "else if expression" {
     try expect(elseIfExpressionF(1) == 1);
 }

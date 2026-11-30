@@ -23,11 +23,12 @@ pub const Error = Lower.Error || codegen.Error || std.Io.Writer.Error || error{
 pub fn emitMir(emit: *Emit) Error!void {
     const comp = emit.bin_file.comp;
     const gpa = comp.gpa;
-    try emit.code_offset_mapping.resize(gpa, emit.lower.mir.instructions.len);
+    const inst_count = emit.lower.mir.instructions.len;
+    try emit.code_offset_mapping.resize(gpa, inst_count + 1);
     emit.relocs.clearRetainingCapacity();
     emit.table_relocs.clearRetainingCapacity();
     var local_index: usize = 0;
-    for (0..emit.lower.mir.instructions.len) |mir_i| {
+    for (0..inst_count) |mir_i| {
         const mir_index: Mir.Inst.Index = @intCast(mir_i);
         emit.code_offset_mapping.items[mir_index] = @intCast(emit.w.end);
         const lowered = try emit.lower.lowerMir(mir_index);
@@ -671,6 +672,9 @@ pub fn emitMir(emit: *Emit) Error!void {
             }
         }
     }
+    // A label can follow the last MIR instruction, including a branch to an
+    // unreachable block that emits no instructions.
+    emit.code_offset_mapping.items[inst_count] = @intCast(emit.w.end);
     for (emit.relocs.items) |reloc| {
         const target = emit.code_offset_mapping.items[reloc.target];
         const disp = @as(i64, @intCast(target)) - @as(i64, @intCast(reloc.inst_offset + reloc.inst_length)) + reloc.target_offset;

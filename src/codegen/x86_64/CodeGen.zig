@@ -2157,16 +2157,7 @@ fn gen(
         try self.genMainBody(zir, func_zir_inst, func.comptime_args, air_arg_count);
 
         const epilogue = if (self.epilogue_relocs.items.len > 0) epilogue: {
-            var last_inst: Mir.Inst.Index = @intCast(self.mir_instructions.len - 1);
-            while (self.epilogue_relocs.last() == last_inst) {
-                self.epilogue_relocs.items.len -= 1;
-                self.mir_instructions.set(last_inst, .{
-                    .tag = .pseudo,
-                    .ops = .pseudo_dead_none,
-                    .data = undefined,
-                });
-                last_inst -= 1;
-            }
+            self.removeTrailingJumps(&self.epilogue_relocs);
             for (self.epilogue_relocs.items) |epilogue_reloc| self.performReloc(epilogue_reloc);
 
             if (!self.mod.strip) _ = try self.addInst(.{
@@ -177365,16 +177356,7 @@ fn lowerBlock(self: *CodeGen, inst: Air.Inst.Index, body: []const Air.Inst.Index
     var block_data = self.blocks.fetchRemove(inst).?;
     defer block_data.value.deinit(self.gpa);
     if (block_data.value.relocs.items.len > 0) {
-        var last_inst: Mir.Inst.Index = @intCast(self.mir_instructions.len - 1);
-        while (block_data.value.relocs.last() == last_inst) {
-            block_data.value.relocs.items.len -= 1;
-            self.mir_instructions.set(last_inst, .{
-                .tag = .pseudo,
-                .ops = .pseudo_dead_none,
-                .data = undefined,
-            });
-            last_inst -= 1;
-        }
+        self.removeTrailingJumps(&block_data.value.relocs);
         for (block_data.value.relocs.items) |block_reloc| self.performReloc(block_reloc);
         try self.restoreState(block_data.value.state, liveness.deaths, .{
             .emit_instructions = false,
@@ -177388,6 +177370,31 @@ fn lowerBlock(self: *CodeGen, inst: Air.Inst.Index, body: []const Air.Inst.Index
     const tracking = &self.inst_tracking.values()[inst_tracking_i];
     if (self.liveness.isUnused(inst)) try tracking.die(self, inst, .{});
     self.getValueIfFree(tracking.short, inst);
+}
+
+/// Erase jumps to the end of the current block when execution can fall through.
+/// Keep the debug scope markers and MIR indices for labels and relocations.
+fn removeTrailingJumps(self: *CodeGen, relocs: *std.ArrayList(Mir.Inst.Index)) void {
+    const tags = self.mir_instructions.items(.tag);
+    const ops = self.mir_instructions.items(.ops);
+    var end = self.mir_instructions.len;
+    while (relocs.last()) |jump| {
+        while (end > @as(usize, jump) + 1) {
+            end -= 1;
+            if (tags[end] != .pseudo) return;
+            switch (ops[end]) {
+                .pseudo_dbg_leave_block_none, .pseudo_dbg_leave_inline_func, .pseudo_dead_none => {},
+                else => return,
+            }
+        }
+        _ = relocs.pop();
+        self.mir_instructions.set(jump, .{
+            .tag = .pseudo,
+            .ops = .pseudo_dead_none,
+            .data = undefined,
+        });
+        end = jump;
+    }
 }
 
 fn lowerSwitchBr(

@@ -105,7 +105,7 @@ pub fn wantsInlining(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
     const target = &zcu.navFileScope(nav_index).mod.?.resolved_target.result;
     return switch (target_util.zigBackend(target, zcu.comp.config.use_llvm)) {
         else => false,
-        .stage2_aarch64 => true,
+        .stage2_aarch64, .stage2_x86_64 => true,
     };
 }
 

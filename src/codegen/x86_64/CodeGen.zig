@@ -149,6 +149,7 @@ scope_generation: u32 = 0,
 frame_allocs: std.MultiArrayList(FrameAlloc) = .empty,
 free_frame_indices: std.array_hash_map.Auto(FrameIndex, void) = .empty,
 frame_locs: std.MultiArrayList(Mir.FrameLoc) = .empty,
+requires_stack_probe: bool = false,
 
 loops: std.AutoHashMapUnmanaged(Air.Inst.Index, struct {
     /// The state to restore before branching.
@@ -1097,6 +1098,7 @@ pub fn generate(
         .locals = function.mir_locals.toOwnedSliceAssert(),
         .table = function.mir_table.toOwnedSliceAssert(),
         .frame_locs = function.frame_locs.toOwnedSlice(),
+        .requires_stack_probe = function.requires_stack_probe,
     };
 }
 
@@ -2187,11 +2189,13 @@ fn gen(
         } else null;
 
         const frame_layout = try self.computeFrameLayout(fn_info.cc);
+        const page_size: u32 = 1 << 12;
+        const page_align = @as(u32, std.math.maxInt(u32)) << 12;
+        self.requires_stack_probe = frame_layout.stack_adjust > page_size or frame_layout.stack_mask < page_align;
         const need_frame_align = frame_layout.stack_mask != std.math.maxInt(u32);
         const need_stack_adjust = frame_layout.stack_adjust > 0;
         const need_save_reg = frame_layout.save_reg_list.count() > 0;
         if (need_frame_align) {
-            const page_align = @as(u32, std.math.maxInt(u32)) << 12;
             self.mir_instructions.set(backpatch_frame_align, .{
                 .tag = .@"and",
                 .ops = .ri_s,
@@ -2212,7 +2216,6 @@ fn gen(
             }
         }
         if (need_stack_adjust) {
-            const page_size: u32 = 1 << 12;
             if (frame_layout.stack_adjust <= page_size) {
                 self.mir_instructions.set(backpatch_stack_alloc, .{
                     .tag = .sub,

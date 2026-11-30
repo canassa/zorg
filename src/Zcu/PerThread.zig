@@ -2378,7 +2378,11 @@ fn finishFuncBody(pt: Zcu.PerThread, func_index: InternPool.Index, air_arg: Air,
     const dump_llvm_ir = build_options.enable_debug_extensions and (comp.verbose_llvm_ir != null or comp.verbose_llvm_bc != null);
 
     if (comp.bin_file != null or zcu.llvm_object != null or dump_air or dump_llvm_ir) {
-        if (pt.inlineMode(func.owner_nav)) |mode| try pt.inlineCalls(func_index, &air, mode);
+        var uninlined_air = if (pt.inlineMode(func.owner_nav)) |mode|
+            try pt.inlineCalls(func_index, &air, mode)
+        else
+            null;
+        defer if (uninlined_air) |*original| original.deinit(gpa);
         try pt.signalFuncAir(func_index, old_air_hash);
 
         zcu.codegen_prog_node.increaseEstimatedTotalItems(1);
@@ -2391,7 +2395,8 @@ fn finishFuncBody(pt: Zcu.PerThread, func_index: InternPool.Index, air_arg: Air,
 
         // Begin the codegen task. If the codegen/link queue is backed up, this might
         // block until the linker is able to process some tasks.
-        const codegen_task = try zcu.codegen_task_pool.start(zcu, func_index, &air, disown_air);
+        const codegen_task = try zcu.codegen_task_pool.start(zcu, func_index, &air, uninlined_air, disown_air);
+        uninlined_air = null;
         if (disown_air) air_owned = false;
 
         try comp.link_queue.enqueueZcu(comp, pt.tid, .{ .link_func = codegen_task });
@@ -2418,7 +2423,7 @@ fn inlineMode(pt: Zcu.PerThread, nav: InternPool.Nav.Index) ?Air.Inline.Mode {
 const max_inline_depth = 32;
 
 /// Runs `Air.Inline` on `air`, the AIR of `func_index`, and caches the result for its callers.
-fn inlineCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, mode: Air.Inline.Mode) (Allocator.Error || Io.Cancelable)!void {
+fn inlineCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, mode: Air.Inline.Mode) (Allocator.Error || Io.Cancelable)!?Air {
     const zcu = pt.zcu;
     const comp = zcu.comp;
     const gpa = zcu.gpa;
@@ -2454,7 +2459,10 @@ fn inlineCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, mode:
 
     var inlined: std.ArrayList(InternPool.Index) = .empty;
     defer inlined.deinit(gpa);
-    try Air.Inline.run(pt, func_index, air, &zcu.inline_cache, mode, stats, &inlined);
+    const target = &zcu.navFileScope(zcu.funcInfo(func_index).owner_nav).mod.?.resolved_target.result;
+    const preserve_original = target_util.zigBackend(target, comp.config.use_llvm) == .stage2_x86_64;
+    var original = try Air.Inline.run(pt, func_index, air, &zcu.inline_cache, mode, stats, &inlined, preserve_original);
+    errdefer if (original) |*backup| backup.deinit(gpa);
     if (comp.config.incremental) {
         const unit: AnalUnit = .wrap(.{ .func = func_index });
         for (inlined.items) |callee| try pt.addDependency(unit, .{ .func_air = callee });
@@ -2463,6 +2471,7 @@ fn inlineCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, mode:
         errdefer cached.destroy(gpa);
         try zcu.inline_cache.putNoClobber(gpa, func_index, cached);
     }
+    return original;
 }
 
 /// The given file has been modified on this incremental update, so if it has a populated root
@@ -4585,7 +4594,7 @@ pub const RunCodegenError = Io.Cancelable || error{AlreadyReported};
 /// However, if the codegen backend does not support `Zcu.Feature.separate_thread`, then
 /// `Compilation.processOneJob` will immediately await the result of the linker task, meaning the
 /// pipeline becomes effectively single-threaded.
-pub fn runCodegen(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) RunCodegenError!codegen.AnyMir {
+pub fn runCodegen(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, uninlined_air: ?*Air) RunCodegenError!codegen.AnyMir {
     const zcu = pt.zcu;
     const comp = zcu.comp;
     const io = comp.io;
@@ -4595,7 +4604,18 @@ pub fn runCodegen(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Ru
 
     var timer = comp.startTimer();
 
-    const codegen_result = runCodegenInner(pt, func_index, air);
+    var codegen_result = runCodegenInner(pt, func_index, air);
+    if (comptime dev.env.supports(.x86_64_backend)) {
+        if (uninlined_air) |original| if (codegen_result) |*mir| {
+            // Keep the original calls when inlining would put a probed stack
+            // allocation in the caller. That allocation would stay live across
+            // calls, including every level of a recursive path.
+            if (mir.x86_64.requires_stack_probe) {
+                mir.deinit(zcu);
+                codegen_result = runCodegenInner(pt, func_index, original);
+            }
+        } else |_| {};
+    }
 
     if (timer.finish(io)) |ns_codegen| report_time: {
         const ip = &zcu.intern_pool;

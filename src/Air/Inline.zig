@@ -375,7 +375,7 @@ pub fn directCallees(gpa: Allocator, ip: *const InternPool, air: *const Air, mod
 }
 
 /// Inlines calls in `air`, the AIR of `caller`. Appends each function it inlined to `inlined`,
-/// once.
+/// once. When requested, returns the original AIR for the caller to free or use for codegen.
 pub fn run(
     pt: Zcu.PerThread,
     caller: InternPool.Index,
@@ -384,7 +384,8 @@ pub fn run(
     mode: Mode,
     stats: ?*Stats,
     inlined: *std.ArrayList(InternPool.Index),
-) Error!void {
+    preserve_original: bool,
+) Error!?Air {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
@@ -397,7 +398,7 @@ pub fn run(
     var survey: Survey = .{ .air = air, .ip = ip };
     defer survey.sites.deinit(gpa);
     try survey.body(gpa, air.getMainBody(), .{ .in_loop = false, .cold = false });
-    if (survey.sites.items.len == 0) return;
+    if (survey.sites.items.len == 0) return null;
 
     var budget: u32 = @max(Mode.min_budget, bodyCost(air, air.getMainBody()));
     var chosen: std.ArrayList(struct { Air.Inst.Index, *const Cached }) = .empty;
@@ -451,8 +452,17 @@ pub fn run(
         if (stat) |s| s.inlined += 1;
         try chosen.append(gpa, .{ site.inst, cached });
     }
-    if (chosen.items.len == 0) return;
+    if (chosen.items.len == 0) return null;
 
+    var original: ?Air = null;
+    errdefer if (original) |*backup| backup.deinit(gpa);
+    if (preserve_original) {
+        var copy = try air.instructions.toMultiArrayList().clone(gpa);
+        errdefer copy.deinit(gpa);
+        const extra = try air.extra.clone(gpa);
+        original = air.*;
+        air.* = .{ .instructions = copy.slice(), .extra = extra };
+    }
     var instructions = air.instructions.toMultiArrayList();
     defer air.instructions = instructions.slice();
     const strip = caller_module.strip;
@@ -463,6 +473,7 @@ pub fn run(
             if (func == cached.func) break;
         } else try inlined.append(gpa, cached.func);
     }
+    return original;
 }
 
 /// Whether code from `callee_module` may be generated as part of a function of `caller_module`:

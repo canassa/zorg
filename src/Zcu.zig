@@ -5465,6 +5465,7 @@ pub const CodegenTaskPool = struct {
         zcu: *Zcu,
         func_index: InternPool.Index,
         air: *Air,
+        uninlined_air: ?Air,
         /// If `true`, this function will take ownership of `air`, freeing it after codegen
         /// completes; it is not assumed that `air` will outlive this function. If `false`,
         /// codegen will operate on `air` via the given pointer, which it is assumed will
@@ -5476,9 +5477,11 @@ pub const CodegenTaskPool = struct {
         // To avoid consuming an excessive amount of memory, there is a limit on the total number of AIR
         // bytes which can be in the codegen/link pipeline at one time. If we exceed this limit, we must
         // wait for codegen/link to finish some WIP functions so they catch up with us.
-        const actual_air_bytes: u32 = @intCast(air.instructions.len * 5 + air.extra.items.len * 4);
+        assert(uninlined_air == null or move_air);
+        const actual_air_bytes = air.instructions.len * 5 + air.extra.items.len * 4 +
+            if (uninlined_air) |original| original.instructions.len * 5 + original.extra.items.len * 4 else 0;
         // We need to let all AIR through eventually, even if one function exceeds `max_air_bytes_in_flight`.
-        const effective_air_bytes: u32 = @min(actual_air_bytes, max_air_bytes_in_flight);
+        const effective_air_bytes: u32 = @intCast(@min(actual_air_bytes, max_air_bytes_in_flight));
         assert(effective_air_bytes > 0);
 
         const index: Index = index: {
@@ -5506,10 +5509,10 @@ pub const CodegenTaskPool = struct {
         assert(zcu.pending_codegen_jobs.fetchAdd(1, .monotonic) > 0); // the "Code Generation" node is still active
         assert(pool.task_funcs[@backingInt(index)] == .none);
         pool.task_funcs[@backingInt(index)] = func_index;
-        pool.task_air_bytes[@backingInt(index)] = actual_air_bytes;
+        pool.task_air_bytes[@backingInt(index)] = effective_air_bytes;
         pool.task_futures[@backingInt(index)] = if (move_air) io.async(
             workerCodegenOwnedAir,
-            .{ zcu, func_index, air.* },
+            .{ zcu, func_index, air.*, uninlined_air },
         ) else io.async(
             workerCodegenExternalAir,
             .{ zcu, func_index, air },
@@ -5553,16 +5556,19 @@ pub const CodegenTaskPool = struct {
         zcu: *Zcu,
         func_index: InternPool.Index,
         orig_air: Air,
+        uninlined_air: ?Air,
     ) CodegenResult {
         // We own `air` now, so we are responsbile for freeing it.
         var air = orig_air;
         defer air.deinit(zcu.comp.gpa);
+        var original = uninlined_air;
+        defer if (original) |*backup| backup.deinit(zcu.comp.gpa);
         const io = zcu.comp.io;
         const tid: Zcu.PerThread.Id = .acquire(io);
         defer tid.release(io);
         const active = zcu.activate(tid);
         defer active.deactivate();
-        return active.pt.runCodegen(func_index, &air);
+        return active.pt.runCodegen(func_index, &air, if (original) |*backup| backup else null);
     }
     fn workerCodegenExternalAir(
         zcu: *Zcu,
@@ -5574,7 +5580,7 @@ pub const CodegenTaskPool = struct {
         defer tid.release(io);
         const active = zcu.activate(tid);
         defer active.deactivate();
-        return active.pt.runCodegen(func_index, air);
+        return active.pt.runCodegen(func_index, air, null);
     }
 };
 

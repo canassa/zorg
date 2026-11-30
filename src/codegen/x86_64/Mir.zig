@@ -15,6 +15,8 @@ table: []const Inst.Index,
 /// Optional data which, when present, can be used to accelerate encoding speed.
 memoized_encodings: []const u0 = &.{},
 frame_locs: std.MultiArrayList(FrameLoc).Slice,
+/// Whether the prologue probes the stack during alignment or allocation.
+requires_stack_probe: bool = false,
 
 pub const Inst = struct {
     tag: Tag,

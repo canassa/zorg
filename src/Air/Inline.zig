@@ -235,6 +235,30 @@ pub fn cache(
         compact.extra.items[@backingInt(Air.ExtraIndex.main_block)] = main_block;
     }
 
+    var ret_ptr_ty: InternPool.Index = .none;
+    var returns = false;
+    for (compact.instructions.items(.tag), compact.instructions.items(.data)) |tag, data| switch (tag) {
+        .ret_ptr => ret_ptr_ty = data.ty.toIntern(),
+        .ret, .ret_load => returns = true,
+        .ret_safe => {
+            if (data.un_op.toInterned()) |operand| {
+                if (ip.isUndef(operand)) {
+                    // A break would lose the safe return's undefined-value initialization.
+                    if (stat) |s| s.verdict = .{ .instruction = .ret_safe };
+                    return null;
+                }
+            }
+            returns = true;
+        },
+        else => {},
+    };
+    // A typed block must have a break even if the callee's declared result
+    // type permits returning but its entire body traps or loops.
+    if (!returns) {
+        if (stat) |s| s.verdict = .noreturn;
+        return null;
+    }
+
     const params = paramsOf(pt, func, &compact) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.Unsupported => {
@@ -243,11 +267,6 @@ pub fn cache(
         },
     };
     errdefer gpa.free(params);
-
-    var ret_ptr_ty: InternPool.Index = .none;
-    for (compact.instructions.items(.tag), compact.instructions.items(.data)) |tag, data| {
-        if (tag == .ret_ptr) ret_ptr_ty = data.ty.toIntern();
-    }
 
     const cached = try gpa.create(Cached);
     cached.* = .{
@@ -383,7 +402,7 @@ pub fn run(
     var budget: u32 = @max(Mode.min_budget, bodyCost(air, air.getMainBody()));
     var chosen: std.ArrayList(struct { Air.Inst.Index, *const Cached }) = .empty;
     defer chosen.deinit(gpa);
-    for (survey.sites.items) |site| {
+    sites: for (survey.sites.items) |site| {
         const callee = air.instructions.items(.data)[@backingInt(site.inst)].pl_op.operand.toInterned().?;
         // Recursion: the caller's own AIR is what is being rewritten.
         if (callee == caller) continue;
@@ -399,6 +418,16 @@ pub fn run(
         {
             if (stat) |s| s.incompatible += 1;
             continue;
+        }
+        // Substituting an undefined argument can bypass its materialization
+        // at the call or at a safe return.
+        for (air.unwrapCall(site.inst).args) |arg| {
+            if (arg.toInterned()) |index| {
+                if (ip.isUndef(index)) {
+                    if (stat) |s| s.incompatible += 1;
+                    continue :sites;
+                }
+            }
         }
         switch (mode) {
             .all => {},

@@ -177281,11 +177281,19 @@ fn isErr(self: *CodeGen, maybe_inst: ?Air.Inst.Index, eu_ty: Type, eu_mcv: MCVal
     const err_off: u31 = @intCast(codegen.errUnionErrorOffset(eu_ty.errorUnionPayload(zcu), zcu));
     switch (eu_mcv) {
         .register => |reg| {
-            const eu_lock = self.register_manager.lockReg(reg);
-            defer if (eu_lock) |lock| self.register_manager.unlockReg(lock);
-
-            const tmp_reg = try self.copyToTmpRegister(eu_ty, eu_mcv);
-            if (err_off > 0) {
+            if (err_off == 0) {
+                const err_bits = zcu.errorSetBits();
+                const err_reg = reg.toSize(self.memSize(.anyerror, .general_purpose), self.target);
+                if (err_bits == err_reg.size().bitSize(self.target)) {
+                    try self.asmRegisterRegister(.{ ._, .@"test" }, err_reg, err_reg);
+                } else {
+                    const err_mask = (@as(u32, 1) << @intCast(err_bits)) - 1;
+                    try self.asmRegisterImmediate(.{ ._, .@"test" }, err_reg, .u(err_mask));
+                }
+            } else {
+                const eu_lock = self.register_manager.lockReg(reg);
+                defer if (eu_lock) |lock| self.register_manager.unlockReg(lock);
+                const tmp_reg = try self.copyToTmpRegister(eu_ty, eu_mcv);
                 try self.genShiftBinOpMir(
                     .{ ._r, .sh },
                     eu_ty,
@@ -177293,10 +177301,8 @@ fn isErr(self: *CodeGen, maybe_inst: ?Air.Inst.Index, eu_ty: Type, eu_mcv: MCVal
                     .u8,
                     .{ .immediate = @as(u6, @intCast(err_off * 8)) },
                 );
-            } else {
-                try self.truncateRegister(.anyerror, tmp_reg);
+                try self.genBinOpMir(.{ ._, .cmp }, .anyerror, .{ .register = tmp_reg }, .{ .immediate = 0 });
             }
-            try self.genBinOpMir(.{ ._, .cmp }, .anyerror, .{ .register = tmp_reg }, .{ .immediate = 0 });
         },
         .load_frame => |frame_addr| try self.genBinOpMir(
             .{ ._, .cmp },
@@ -177311,7 +177317,7 @@ fn isErr(self: *CodeGen, maybe_inst: ?Air.Inst.Index, eu_ty: Type, eu_mcv: MCVal
     }
 
     if (maybe_inst) |inst| self.eflags_inst = inst;
-    return MCValue{ .eflags = .a };
+    return MCValue{ .eflags = .ne };
 }
 
 fn isErrPtr(self: *CodeGen, maybe_inst: ?Air.Inst.Index, ptr_ty: Type, ptr_mcv: MCValue) !MCValue {

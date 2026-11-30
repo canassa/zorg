@@ -429,7 +429,7 @@ pub fn run(
     const strip = caller_module.strip;
     for (chosen.items) |choice| {
         const call_inst, const cached = choice;
-        try inlineCall(gpa, zcu, &instructions, &air.extra, call_inst, cached, strip);
+        try inlineCall(gpa, pt, &instructions, &air.extra, call_inst, cached, strip);
         for (inlined.items) |func| {
             if (func == cached.func) break;
         } else try inlined.append(gpa, cached.func);
@@ -462,24 +462,30 @@ fn compatible(caller_module: *const Module, callee_module: *const Module) bool {
 /// Replaces `call_inst`, a call of `cached.func`, with a block holding a copy of its AIR.
 fn inlineCall(
     gpa: Allocator,
-    zcu: *Zcu,
+    pt: Zcu.PerThread,
     instructions: *std.MultiArrayList(Air.Inst),
     extra: *std.ArrayList(u32),
     call_inst: Air.Inst.Index,
     cached: *const Cached,
     strip: bool,
 ) Error!void {
+    const zcu = pt.zcu;
     const call_data = instructions.items(.data)[@backingInt(call_inst)].pl_op;
     const call_args_len = extra.items[call_data.payload];
     // Copied because copying the body grows `extra`.
     const call_args = try gpa.dupe(Air.Inst.Ref, @ptrCast(extra.items[call_data.payload + 1 ..][0..call_args_len]));
     defer gpa.free(call_args);
     // The callee is called directly with its own type.
-    const result_ty = zcu.typeToFunc(.fromInterned(zcu.funcInfo(cached.func).ty)).?.return_type;
+    const result_ty: Type = .fromInterned(zcu.typeToFunc(.fromInterned(zcu.funcInfo(cached.func).ty)).?.return_type);
+    const result_opv: Air.Inst.Ref = if (!result_ty.hasRuntimeBits(zcu))
+        if (try result_ty.onePossibleValue(pt)) |val| Air.internedToRef(val.toIntern()) else .none
+    else
+        .none;
 
     var copier: Copier = try .init(gpa, zcu, &cached.air, instructions, extra, .{ .inline_call = .{
         .block = call_inst,
-        .result_ty = .fromInterned(result_ty),
+        .result_ty = result_ty,
+        .result_opv = result_opv,
     } });
     defer copier.deinit();
 
@@ -527,7 +533,7 @@ fn inlineCall(
     // The block replaces the call in place, so every use of the call's result now uses the block's.
     instructions.set(@backingInt(call_inst), .{
         .tag = if (strip) .block else .dbg_inline_block,
-        .data = .{ .ty_pl = .{ .ty = .fromInterned(result_ty), .payload = payload } },
+        .data = .{ .ty_pl = .{ .ty = result_ty, .payload = payload } },
     });
 }
 
@@ -954,6 +960,7 @@ const Copier = struct {
         inline_call: struct {
             block: Air.Inst.Index,
             result_ty: Type,
+            result_opv: Air.Inst.Ref,
             /// What the callee's `ret_ptr`s become.
             ret_ptr: Air.Inst.Ref = .none,
         },
@@ -1088,6 +1095,10 @@ const Copier = struct {
                     .operand = try c.ref(data.un_op),
                 } } }),
                 .ret_load => {
+                    if (inline_call.result_opv != .none) return c.emit(src_inst, .{ .tag = .br, .data = .{ .br = .{
+                        .block_inst = inline_call.block,
+                        .operand = inline_call.result_opv,
+                    } } });
                     const load = try c.addInst(.{ .tag = .load, .data = .{ .ty_op = .{
                         .ty = inline_call.result_ty,
                         .operand = try c.ref(data.un_op),

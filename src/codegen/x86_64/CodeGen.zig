@@ -891,7 +891,7 @@ const InstTracking = struct {
         tracking_log.debug("{?f} => {f} (reuse {f})", .{ new_inst, self.*, old_inst });
     }
 
-    fn liveOut(self: *InstTracking, function: *CodeGen, inst: Air.Inst.Index) void {
+    fn liveOut(self: *InstTracking, function: *CodeGen, inst: Air.Inst.Index) !void {
         for (self.getRegs()) |reg| {
             if (function.register_manager.isRegFree(reg)) {
                 tracking_log.debug("{f} => {f} (live-out)", .{ inst, self.* });
@@ -902,30 +902,9 @@ const InstTracking = struct {
             const tracked_inst = function.register_manager.registers[index];
             const tracking = function.getResolvedInstValue(tracked_inst);
 
-            // Disable death.
-            var found_reg = false;
-            var remaining_regs: [4]Register = undefined;
-            var remaining_regs_len: usize = 0;
-            for (tracking.getRegs()) |tracked_reg| if (tracked_reg.id() == reg.id()) {
-                assert(!found_reg);
-                found_reg = true;
-            } else {
-                remaining_regs[remaining_regs_len] = tracked_reg;
-                remaining_regs_len += 1;
-            };
-            assert(found_reg);
-            if (tracking.long == .none) tracking.long = tracking.short;
-            tracking.short = switch (remaining_regs_len) {
-                0 => .{ .dead = function.scope_generation },
-                1 => .{ .register = remaining_regs[0] },
-                2 => .{ .register_pair = remaining_regs[0..2].* },
-                3 => .{ .register_triple = remaining_regs[0..3].* },
-                4 => .{ .register_quadruple = remaining_regs[0..4].* },
-                else => unreachable,
-            };
-
-            // Perform side-effects of freeValue manually.
-            function.register_manager.freeReg(reg);
+            // A return can clobber one part of a value in multiple registers.
+            // Retire the whole value so a sibling branch can resurrect it.
+            try tracking.die(function, tracked_inst, .{ .emit_instructions = false });
 
             tracking_log.debug("{f} => {f} (live-out {f})", .{ inst, self.*, tracked_inst });
         }
@@ -177081,7 +177060,7 @@ fn airRet(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
         },
         else => unreachable,
     }
-    cg.ret_mcv.liveOut(cg, inst);
+    try cg.ret_mcv.liveOut(cg, inst);
 
     if (cg.err_ret_trace_reg != .none) {
         if (cg.inst_tracking.getPtr(err_ret_trace_index)) |err_ret_trace| {
@@ -177089,7 +177068,7 @@ fn airRet(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
                 .register => |reg| cg.err_ret_trace_reg != reg,
                 else => true,
             }) try cg.genSetReg(cg.err_ret_trace_reg, .usize, err_ret_trace.short, .{});
-            err_ret_trace.liveOut(cg, err_ret_trace_index);
+            try err_ret_trace.liveOut(cg, err_ret_trace_index);
         }
     }
 
@@ -177136,7 +177115,7 @@ fn airRetLoad(cg: *CodeGen, inst: Air.Inst.Index) !void {
         ),
         else => unreachable,
     }
-    cg.ret_mcv.liveOut(cg, inst);
+    try cg.ret_mcv.liveOut(cg, inst);
 
     if (cg.err_ret_trace_reg != .none) {
         if (cg.inst_tracking.getPtr(err_ret_trace_index)) |err_ret_trace| {
@@ -177144,7 +177123,7 @@ fn airRetLoad(cg: *CodeGen, inst: Air.Inst.Index) !void {
                 .register => |reg| cg.err_ret_trace_reg != reg,
                 else => true,
             }) try cg.genSetReg(cg.err_ret_trace_reg, .usize, err_ret_trace.short, .{});
-            err_ret_trace.liveOut(cg, err_ret_trace_index);
+            try err_ret_trace.liveOut(cg, err_ret_trace_index);
         }
     }
 

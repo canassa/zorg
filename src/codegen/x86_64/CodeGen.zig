@@ -104413,8 +104413,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .mov, .dst0q, .leasi(.src0q, .@"8", .src1), ._, ._ },
                     } },
                 } }) catch |err| switch (err) {
-                    error.SelectFailed => {
+                    error.SelectFailed => fallback: {
                         const elem_size = res_ty.abiSize(zcu);
+                        if (ops[1].elemDisplacement(elem_size, cg)) |disp| {
+                            while (try ops[0].toRegClass(true, .general_purpose, cg)) {}
+                            res[0] = try ops[0].load(res_ty, .{ .disp = disp }, cg);
+                            break :fallback;
+                        }
                         while (true) for (&ops) |*op| {
                             if (try op.toRegClass(true, .general_purpose, cg)) break;
                         } else break;
@@ -104462,9 +104467,19 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 try ops[0].toSlicePtr(cg);
                 const dst_ty = ty_pl.ty;
-                zero_offset: {
+                elem_ptr: {
                     const elem_size = dst_ty.childType(zcu).abiSize(zcu);
-                    if (hack_around_sema_opv_bugs and elem_size == 0) break :zero_offset;
+                    if (hack_around_sema_opv_bugs and elem_size == 0) break :elem_ptr;
+                    if (ops[1].elemDisplacement(elem_size, cg)) |disp| {
+                        if (disp == 0) break :elem_ptr;
+                        while (try ops[0].toRegClass(true, .general_purpose, cg)) {}
+                        const base_reg = ops[0].tracking(cg).short.getReg().?.to64();
+                        try cg.asmRegisterMemory(.{ ._, .lea }, base_reg, .{
+                            .base = .{ .reg = base_reg },
+                            .mod = .{ .rm = .{ .disp = disp } },
+                        });
+                        break :elem_ptr;
+                    }
                     while (true) for (&ops) |*op| {
                         if (try op.toRegClass(true, .general_purpose, cg)) break;
                     } else break;
@@ -182932,6 +182947,15 @@ const Temp = struct {
 
     fn tracking(temp: Temp, cg: *CodeGen) InstTracking {
         return cg.inst_tracking.get(temp.index).?;
+    }
+
+    fn elemDisplacement(index: Temp, elem_size: u64, cg: *CodeGen) ?i32 {
+        const mcv = index.tracking(cg).short;
+        if (mcv != .immediate) return null;
+        const offset = std.math.mul(u64, mcv.immediate, elem_size) catch return null;
+        // Split loads can add offsets within the element to this displacement.
+        if (offset > std.math.maxInt(i32) or elem_size > std.math.maxInt(i32) - offset) return null;
+        return @intCast(offset);
     }
 
     fn getOffset(temp: Temp, off: i32, cg: *CodeGen) InnerError!Temp {

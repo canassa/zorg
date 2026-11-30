@@ -178478,14 +178478,9 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                     return self.fail("invalid operand: '{s}'", .{op_str});
                 var sib_it =
                     std.mem.splitScalar(u8, op_str[open + "(".len .. op_str.len - ")".len], ',');
-                const base_str = sib_it.next() orelse
-                    return self.fail("invalid memory operand: '{s}'", .{op_str});
-                if (base_str.len > 0 and !std.mem.startsWith(u8, base_str, "%%"))
-                    return self.fail("invalid memory operand: '{s}'", .{op_str});
-                const index_str = sib_it.next() orelse "";
-                if (index_str.len > 0 and !std.mem.startsWith(u8, base_str, "%%"))
-                    return self.fail("invalid memory operand: '{s}'", .{op_str});
-                const scale_str = sib_it.next() orelse "";
+                const base_str = std.mem.trim(u8, sib_it.next() orelse "", " \t");
+                const index_str = std.mem.trim(u8, sib_it.next() orelse "", " \t");
+                const scale_str = std.mem.trim(u8, sib_it.next() orelse "", " \t");
                 if (index_str.len == 0 and scale_str.len > 0)
                     return self.fail("invalid memory operand: '{s}'", .{op_str});
                 const scale: Memory.Scale = if (scale_str.len > 0)
@@ -178519,7 +178514,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                     break :op .{ .mem = .{ .base = .{ .rip_inst = label_gop.value_ptr.target } } };
                 } else .{ .mem = .{
                     .base = if (base_str.len > 0)
-                        .{ .reg = parseRegName(base_str["%%".len..]) orelse
+                        .{ .reg = parseAsmAddressRegister(base_str, arg_map, args) orelse
                             return self.fail("invalid base register: '{s}'", .{base_str}) }
                     else
                         .none,
@@ -178527,7 +178522,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                         .size = mnem_size.use(op_index) orelse
                             return self.fail("unknown size: '{s}'", .{op_str}),
                         .index = if (index_str.len > 0)
-                            parseRegName(index_str["%%".len..]) orelse
+                            parseAsmAddressRegister(index_str, arg_map, args) orelse
                                 return self.fail("invalid index register: '{s}'", .{op_str})
                         else
                             .none,
@@ -182502,6 +182497,16 @@ fn parseRegName(name: []const u8) ?Register {
         @backingInt(Register.dr0) + (std.fmt.parseInt(u4, name["db".len..], 0) catch return null),
     ));
     return std.meta.stringToEnum(Register, name);
+}
+
+fn parseAsmAddressRegister(operand: []const u8, arg_map: std.StringHashMap(u8), args: []const MCValue) ?Register {
+    if (std.mem.cutPrefix(u8, operand, "%%")) |name| return parseRegName(name);
+    const named = std.mem.cutPrefix(u8, operand, "%[") orelse return null;
+    const name = std.mem.cutSuffix(u8, named, "]") orelse return null;
+    return switch (args[arg_map.get(name) orelse return null]) {
+        .register => |reg| if (reg.isClass(.general_purpose)) reg else null,
+        else => null,
+    };
 }
 
 /// Returns register wide enough to hold at least `size_bytes`.

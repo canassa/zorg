@@ -1688,7 +1688,7 @@ fn asmAdd(a: u64, b: u64) u64 {
             : [a] "r" (a),
               [b] "r" (b),
         ),
-        .x86_64 => asm ("lea (%[a], %[b]), %[ret]"
+        .x86_64 => asm ("leaq (%[a], %[b]), %[ret]"
             : [ret] "=r" (-> u64),
             : [a] "r" (a),
               [b] "r" (b),

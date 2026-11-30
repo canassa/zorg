@@ -89165,7 +89165,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     if (prev_mir_op.* == .pseudo_dbg_line_line_column)
                         prev_mir_op.* = .pseudo_dbg_line_stmt_line_column;
                 }
-                try cg.asmOpOnly(.{ ._, .nop });
+                if (cg.mod.optimize_mode == .debug) try cg.asmOpOnly(.{ ._, .nop });
             },
             .dbg_inline_block => {
                 const dbg_inline_block = cg.air.unwrapDbgBlock(inst);

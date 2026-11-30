@@ -182808,7 +182808,9 @@ fn intInfo(cg: *CodeGen, ty: Type) ?std.lang.Type.Int {
             .one, .many, .c => .{ .signedness = .unsigned, .bits = cg.target.ptrBitWidth() },
             .slice => null,
         },
-        .opt_type => |opt_child| return if (!Type.fromInterned(opt_child).hasRuntimeBits(zcu))
+        .opt_type => |opt_child| return if (Type.fromInterned(opt_child).zigTypeTag(zcu) == .error_set)
+            .{ .signedness = .unsigned, .bits = zcu.errorSetBits() }
+        else if (!Type.fromInterned(opt_child).hasRuntimeBits(zcu))
             .{ .signedness = .unsigned, .bits = 1 }
         else switch (ip.indexToKey(opt_child)) {
             .ptr_type => |ptr_type| switch (ptr_type.flags.size) {

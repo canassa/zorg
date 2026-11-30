@@ -1293,6 +1293,9 @@ test "compare optional error sets" {
         noinline fn neq(a: ?E, b: ?E) bool {
             return a != b;
         }
+        noinline fn eqlSingleton(a: ?error{B}, b: ?error{B}) bool {
+            return a == b;
+        }
     };
     try expect(S.eql(null, null));
     try expect(!S.eql(error.A, null));
@@ -1303,4 +1306,6 @@ test "compare optional error sets" {
     try expect(S.neq(error.A, null));
     try expect(!S.neq(error.B, error.B));
     try expect(S.neq(error.A, error.B));
+    try expect(S.eqlSingleton(error.B, error.B));
+    try expect(!S.eqlSingleton(null, error.B));
 }

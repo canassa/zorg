@@ -171060,7 +171060,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try ops[0].toSlicePtr(cg);
                 try ops[1].toSlicePtr(cg);
-                cg.select(&.{}, &.{}, &ops, switch (air_tag) {
+                const len = ops[2].tracking(cg).short;
+                const inlined = air_tag == .memcpy and len == .immediate and
+                    try ops[0].tryConstMemcpy(&ops[1], len.immediate, cg);
+                if (!inlined) cg.select(&.{}, &.{}, &ops, switch (air_tag) {
                     else => unreachable,
                     inline .memcpy, .memmove => |symbol| comptime &.{.{
                         .patterns = &.{
@@ -183989,13 +183992,15 @@ const Temp = struct {
         assert(next_class_index == classes.len);
     }
 
+    fn tryConstMemcpy(dst: *Temp, src: *Temp, len: u64, cg: *CodeGen) InnerError!bool {
+        if (len == 0) return true;
+        if (!cg.useConstMemcpyForSize(len)) return false;
+        while (try dst.toLea(cg) or try src.toLea(cg)) {}
+        return cg.genConstMemcpy(dst.tracking(cg).short, src.tracking(cg).short, len);
+    }
+
     fn memcpy(dst: *Temp, src: *Temp, len: u64, cg: *CodeGen) InnerError!void {
-        if (cg.useConstMemcpyForSize(len)) {
-            while (try dst.toLea(cg) or try src.toLea(cg)) {} // `genConstMemcpy` wants these values to be address operands
-            if (try cg.genConstMemcpy(dst.tracking(cg).short, src.tracking(cg).short, len)) {
-                return;
-            }
-        }
+        if (try dst.tryConstMemcpy(src, len, cg)) return;
         var temp = try cg.tempAllocReg(.usize, abi.RegisterClass.gp);
         while (try dst.toReg(.rdi, cg) or
             try src.toReg(.rsi, cg) or

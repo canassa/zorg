@@ -1124,6 +1124,7 @@ test "Multiply unwrap error * immediate" {
     try testMutiplyUnwrap(i16, 3, -1, -3);
     try testMutiplyUnwrap(i32, 3, -1, -3);
     try testMutiplyUnwrap(i64, 3, -1, -3);
+    try std.testing.expectError(error.Input, testMutiplyUnwrap(i64, error.Input, -1, 0));
 }
 
 test "@mulWithOverflow bitsize 128 bits" {

@@ -174730,6 +174730,11 @@ fn genUnwrapErrUnionPayloadMir(
 
         const payload_off: u31 = @intCast(codegen.errUnionPayloadOffset(payload_ty, zcu));
         switch (err_union) {
+            .load_uav => |uav| switch (zcu.intern_pool.indexToKey(uav.val).error_union.val) {
+                .payload => |payload| break :result try self.lowerValue(.fromInterned(payload)),
+                // The success path cannot run for a constant error.
+                .err_name => break :result .undef,
+            },
             .load_frame => |frame_addr| break :result .{ .load_frame = .{
                 .index = frame_addr.index,
                 .off = frame_addr.off + payload_off,
@@ -177268,6 +177273,14 @@ fn isErr(self: *CodeGen, maybe_inst: ?Air.Inst.Index, eu_ty: Type, eu_mcv: MCVal
     const zcu = pt.zcu;
     const err_ty = eu_ty.errorUnionSet(zcu);
     if (err_ty.errorSetIsEmpty(zcu)) return MCValue{ .immediate = 0 }; // always false
+
+    switch (eu_mcv) {
+        .immediate => |error_code| return .{ .immediate = @intFromBool(error_code != 0) },
+        .load_uav => |uav| return .{
+            .immediate = @intFromBool(!Value.fromInterned(uav.val).errorUnionIsPayload(zcu)),
+        },
+        else => {},
+    }
 
     try self.spillEflagsIfOccupied();
 

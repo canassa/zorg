@@ -428,3 +428,39 @@ test "asm with SIMD register operands (AArch64)" {
     );
     try expectEqual(@as(@Vector(16, u8), @splat(0x63)), round);
 }
+
+test "integer constants as sse register asm inputs" {
+    if (builtin.zig_backend != .stage2_x86_64) return error.SkipZigTest;
+
+    const S = struct {
+        fn check(comptime T: type, comptime value: T) !void {
+            const Abi = @Int(.unsigned, 8 * @sizeOf(T));
+            const Ext = @Int(@typeInfo(T).int.signedness, 8 * @sizeOf(T));
+            try expectEqual(@as(Abi, @bitCast(@as(Ext, value))), asm ("movaps %[in], %[out]"
+                : [out] "=x" (-> Abi),
+                : [in] "x" (value),
+            ));
+        }
+    };
+    try S.check(u1, 1);
+    try S.check(u8, 0);
+    try S.check(u8, 0x7f);
+    try S.check(u8, 0xff);
+    try S.check(i8, -1);
+    try S.check(i8, -2);
+    try S.check(u16, 0x1234);
+    try S.check(i16, -1);
+    try S.check(u24, std.math.maxInt(u24));
+    try S.check(i24, -1);
+    try S.check(u32, 5);
+    try S.check(u32, 0x80000000);
+    try S.check(u32, std.math.maxInt(u32));
+    try S.check(i32, -1);
+    try S.check(i32, std.math.minInt(i32));
+    try S.check(u48, std.math.maxInt(u48));
+    try S.check(u64, 0x80000000);
+    try S.check(u64, 0x123456789abcdef0);
+    try S.check(u64, std.math.maxInt(u64));
+    try S.check(i64, -1);
+    try S.check(i64, -2);
+}

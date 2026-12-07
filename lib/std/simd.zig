@@ -308,6 +308,11 @@ pub fn firstTrue(vec: anytype) ?VectorIndex(@TypeOf(vec)) {
     if (!@reduce(.Or, vec)) {
         return null;
     }
+    if (comptime builtin.cpu.arch == .x86_64) {
+        const bit_mask: @Int(.unsigned, len) = @bitCast(vec);
+        const index = @ctz(bit_mask);
+        return @intCast(index);
+    }
     const all_max: @Vector(len, IndexInt) = @splat(~@as(IndexInt, 0));
     const indices = @select(IndexInt, vec, iota(IndexInt, len), all_max);
     return @reduce(.Min, indices);
@@ -321,6 +326,11 @@ pub fn lastTrue(vec: anytype) ?VectorIndex(@TypeOf(vec)) {
         return null;
     }
 
+    if (comptime builtin.cpu.arch == .x86_64) {
+        const bit_mask: @Int(.unsigned, len) = @bitCast(vec);
+        const index = @clz(bit_mask);
+        return @intCast(len - index - 1);
+    }
     const all_zeroes: @Vector(len, IndexInt) = @splat(0);
     const indices = @select(IndexInt, vec, iota(IndexInt, len), all_zeroes);
     return @reduce(.Max, indices);

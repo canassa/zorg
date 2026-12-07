@@ -1222,11 +1222,9 @@ pub const indexOfSentinel = findSentinel;
 /// Returns the index of the sentinel value in a sentinel-terminated pointer.
 /// Linear search through memory until the sentinel is found.
 pub fn findSentinel(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T) usize {
-    var i: usize = 0;
-    while (p[i] != sentinel) {
-        i += 1;
-    }
-    return i;
+    var r = p;
+    while (r[0] != sentinel) : (r += 1) {}
+    return r - p;
 }
 
 test "findSentinel vector paths" {

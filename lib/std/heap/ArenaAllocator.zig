@@ -336,7 +336,7 @@ fn alloc(ctx: *anyopaque, n: usize, alignment: Alignment, ret_addr: usize) ?[*]u
     assert(n > 0);
 
     const node = arena.loadFirstNode() orelse
-        return @call(.never_inline, allocSlow, .{ arena, n, alignment, null, false });
+        return allocSlow(arena, n, alignment, null, false);
 
     const buf = node.loadBuf();
     const end_index = @atomicLoad(usize, &node.end_index, .monotonic);
@@ -359,10 +359,10 @@ fn alloc(ctx: *anyopaque, n: usize, alignment: Alignment, ret_addr: usize) ?[*]u
 
         // Nope. Someone else is probably trying to do the same thing, go to the
         // slow path and fix things there.
-        return @call(.never_inline, allocSlow, .{ arena, n, alignment, node, true });
+        return allocSlow(arena, n, alignment, node, true);
     }
 
-    return @call(.never_inline, allocSlow, .{ arena, n, alignment, node, false });
+    return allocSlow(arena, n, alignment, node, false);
 }
 
 fn allocSlow(
@@ -372,6 +372,8 @@ fn allocSlow(
     initial_first_node: ?*Node,
     initial_contended: bool,
 ) ?[*]u8 {
+    @branchHint(.unlikely);
+
     var cur_first_node = initial_first_node;
     var try_first_node = initial_contended;
 

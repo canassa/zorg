@@ -40,6 +40,8 @@ pub fn RegisterManager(
         allocated_registers: RegisterBitSet = .empty,
         /// Tracks registers which are locked from being allocated
         locked_registers: RegisterBitSet = .empty,
+        /// Tracks registers that the function keeps for itself: never allocated
+        reserved_registers: RegisterBitSet = .empty,
 
         const Self = @This();
 
@@ -102,6 +104,15 @@ pub fn RegisterManager(
         }
         pub inline fn indexOfKnownRegIntoTracked(comptime reg: Register) ?TrackedIndex {
             return comptime indexOfRegIntoTracked(reg);
+        }
+
+        /// Keeps the register out of allocation for the whole function,
+        /// and has it saved if it is callee-saved.
+        pub fn reserveReg(self: *Self, reg: Register) void {
+            const tracked_index = indexOfRegIntoTracked(reg).?;
+            assert(self.isRegIndexFree(tracked_index));
+            self.reserved_registers.set(tracked_index);
+            self.markRegIndexAllocated(tracked_index);
         }
 
         pub fn regAtTrackedIndex(tracked_index: TrackedIndex) Register {
@@ -223,7 +234,7 @@ pub fn RegisterManager(
         ) ?[count]Register {
             comptime assert(count > 0 and count <= tracked_registers.len);
 
-            var free_and_unlocked_registers = self.locked_registers;
+            var free_and_unlocked_registers = self.locked_registers.unionWith(self.reserved_registers);
             free_and_unlocked_registers.toggleAll();
             free_and_unlocked_registers.setIntersection(self.free_registers);
             free_and_unlocked_registers.setIntersection(register_class);
@@ -272,7 +283,7 @@ pub fn RegisterManager(
             comptime assert(count > 0 and count <= tracked_registers.len);
 
             const result = self.tryAllocRegs(count, insts, register_class) orelse blk: {
-                var unlocked_registers = self.locked_registers;
+                var unlocked_registers = self.locked_registers.unionWith(self.reserved_registers);
                 unlocked_registers.toggleAll();
                 unlocked_registers.setIntersection(register_class);
 

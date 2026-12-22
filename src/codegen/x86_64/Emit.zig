@@ -570,6 +570,11 @@ pub fn emitMir(emit: *Emit) Error!void {
                                 loc_buf[0] = .{ .constu = mir_inst.data.i64 };
                                 break :stack_value &loc_buf[0];
                             } },
+                            // The variable is the register itself.
+                            .pseudo_dbg_arg_ro, .pseudo_dbg_var_ro => {
+                                assert(mir_inst.data.ro.off == 0);
+                                break :loc .{ .reg = mir_inst.data.ro.reg.dwarfNum() };
+                            },
                             .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => {
                                 const reg_off = emit.lower.mir.resolveFrameAddr(mir_inst.data.fa);
                                 break :loc .{ .plus = .{

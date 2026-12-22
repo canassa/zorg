@@ -13,6 +13,7 @@ const Allocator = std.mem.Allocator;
 const Emit = @import("Emit.zig");
 const Lower = @import("Lower.zig");
 const Mir = @import("Mir.zig");
+const Promotion = @import("Promotion.zig");
 const Zcu = @import("../../Zcu.zig");
 const Module = @import("../../Module.zig");
 const InternPool = @import("../../InternPool.zig");
@@ -144,6 +145,7 @@ body_inst_tracking_start: usize = 0,
 blocks: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockData) = .empty,
 
 register_manager: RegisterManager = .{},
+promotion: Promotion = .{},
 
 /// Generation of the current scope, increments by 1 for every entered scope.
 scope_generation: u32 = 0,
@@ -977,6 +979,23 @@ pub fn generate(
     air: *const Air,
     liveness: *const ?Air.Liveness,
 ) codegen.Error!Mir {
+    return generateInner(bin_file, pt, func_index, air, liveness, true) catch |err| switch (err) {
+        error.RetryWithoutPromotion => generateInner(bin_file, pt, func_index, air, liveness, false) catch |retry_err| switch (retry_err) {
+            error.RetryWithoutPromotion => unreachable,
+            else => |e| e,
+        },
+        else => |e| e,
+    };
+}
+
+fn generateInner(
+    bin_file: *link.File,
+    pt: Zcu.PerThread,
+    func_index: InternPool.Index,
+    air: *const Air,
+    liveness: *const ?Air.Liveness,
+    promote: bool,
+) (codegen.Error || error{RetryWithoutPromotion})!Mir {
     _ = bin_file;
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
@@ -1012,6 +1031,7 @@ pub fn generate(
         while (block_it.next()) |block| block.deinit(gpa);
         function.blocks.deinit(gpa);
         function.inst_tracking.deinit(gpa);
+        function.promotion.deinit(gpa);
         function.epilogue_relocs.deinit(gpa);
         function.mir_instructions.deinit(gpa);
         function.mir_string_bytes.deinit(gpa);
@@ -1084,8 +1104,17 @@ pub fn generate(
         );
     }
 
+    if (promote and fn_info.cc != .naked) {
+        try function.promotion.analyze(gpa, &function.air, zcu);
+        var it = function.promotion.registers.valueIterator();
+        while (it.next()) |reg| function.register_manager.reserveReg(reg.*);
+    }
+
     function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
-        error.OutOfRegisters => return function.fail("ran out of registers (Zig compiler bug)", .{}),
+        error.OutOfRegisters => return if (function.promotion.registers.count() > 0)
+            error.RetryWithoutPromotion
+        else
+            function.fail("ran out of registers (Zig compiler bug)", .{}),
         else => |e| return e,
     };
 
@@ -60932,7 +60961,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 try res[0].withOverflow(&res[1], ty_pl.ty, cg);
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .alloc => {
+            .alloc => if (cg.promotion.registers.contains(inst)) {
+                cg.inst_tracking.putAssumeCapacityNoClobber(inst, .init(.none));
+            } else {
                 const ty = air_datas[@backingInt(inst)].ty;
                 const slot = try cg.tempInit(ty, .{ .lea_frame = .{
                     .index = try cg.allocMemPtr(inst),
@@ -89171,7 +89202,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .data = .{ .ip_index = old_inline_func },
                 });
             },
-            .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => |air_tag| if (!cg.mod.strip) {
+            .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => |air_tag| if (!cg.mod.strip) dbg_var: {
                 const pl_op = air_datas[@backingInt(inst)].pl_op;
                 const air_name: Air.NullTerminatedString = @fromBackingInt(@intCast(pl_op.payload));
                 const op_ty = cg.typeOf(pl_op.operand);
@@ -89180,6 +89211,19 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .dbg_var_ptr => op_ty.childType(zcu),
                     .dbg_var_val, .dbg_arg_inline => op_ty,
                 };
+                if (cg.promotedLocal(pl_op.operand)) |local_reg| {
+                    try cg.mir_locals.append(cg.gpa, .{
+                        .name = try cg.addString(air_name.toSlice(cg.air)),
+                        .type = local_ty.toIntern(),
+                    });
+                    _ = try cg.addInst(.{
+                        .tag = .pseudo,
+                        .ops = .pseudo_dbg_var_ro,
+                        .data = .{ .ro = .{ .reg = local_reg } },
+                    });
+                    try cg.finishAir(inst, .none, .{ pl_op.operand, .none, .none });
+                    break :dbg_var;
+                }
                 const ops = try cg.tempsFromOperands(inst, .{pl_op.operand});
                 try cg.mir_locals.append(cg.gpa, .{
                     .name = switch (air_name) {
@@ -89415,7 +89459,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const is_non_err = try cg.tempInit(.bool, .{ .eflags = .e });
                 try is_non_err.finish(inst, &.{un_op}, &ops, cg);
             },
-            .load => {
+            .load => if (cg.promotedLocal(air_datas[@backingInt(inst)].ty_op.operand)) |local_reg| {
+                const ty_op = air_datas[@backingInt(inst)].ty_op;
+                const reg = try cg.register_manager.allocReg(inst, abi.RegisterClass.gp);
+                const result: MCValue = .{ .register = registerAlias(reg, @intCast(ty_op.ty.abiSize(zcu))) };
+                try cg.genCopy(ty_op.ty, result, .{ .register = local_reg }, .{});
+                try cg.finishAir(inst, result, .{ ty_op.operand, .none, .none });
+            } else {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
                 const val_ty = ty_op.ty;
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
@@ -89478,7 +89528,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             .ret => try cg.airRet(inst, false),
             .ret_safe => try cg.airRet(inst, true),
             .ret_load => try cg.airRetLoad(inst),
-            .store, .store_safe => |air_tag| {
+            .store, .store_safe => |air_tag| if (cg.promotedLocal(air_datas[@backingInt(inst)].bin_op.lhs)) |local_reg| {
+                const bin_op = air_datas[@backingInt(inst)].bin_op;
+                try cg.genCopy(cg.typeOf(bin_op.rhs), .{ .register = local_reg }, try cg.resolveInst(bin_op.rhs), .{
+                    .safety = air_tag == .store_safe,
+                });
+                try cg.finishAir(inst, .none, .{ bin_op.lhs, bin_op.rhs, .none });
+            } else {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 switch (ops[1].tracking(cg).short) {
@@ -176596,6 +176652,12 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier, 
 
     const result = if (cg.liveness.isUnused(inst)) .unreach else ret;
     return cg.finishAirResult(inst, result);
+}
+
+/// The register of a promoted local, given its pointer.
+fn promotedLocal(cg: *CodeGen, ptr: Air.Inst.Ref) ?Register {
+    if (cg.promotion.registers.count() == 0) return null;
+    return cg.promotion.registers.get(ptr.toIndex() orelse return null);
 }
 
 fn isRegInSet(set: RegisterManager.RegisterBitSet, reg: Register) bool {

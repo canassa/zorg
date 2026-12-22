@@ -14,7 +14,7 @@ pub const Error = Allocator.Error;
 
 /// The threshold of `Mode` unless `--debug-auto-inline` overrides it.
 pub const default_threshold = 12;
-/// The same for `-Osafe` and `-Ofast`. A higher value gains less than it adds to compile time.
+/// The same for `-Osafe` and `-Ofast`, except on aarch64. A higher value gains less than it adds to compile time.
 pub const optimized_threshold = 18;
 
 /// The `-f[no-]auto-inline` or `--debug-auto-inline` setting, which overrides whether and how the
@@ -70,7 +70,8 @@ pub const Mode = union(enum) {
     /// The mode for the functions of `mod`, or `null` to not run the pass.
     pub fn init(zcu: *const Zcu, mod: *const Module) ?Mode {
         const config = &zcu.comp.config;
-        const debug_default = switch (target_util.zigBackend(&mod.resolved_target.result, config.use_llvm)) {
+        const backend = target_util.zigBackend(&mod.resolved_target.result, config.use_llvm);
+        const debug_default = switch (backend) {
             // An inlined function has to look like a called one in a debugger and in a stack trace.
             // `codegen/x86_64/InlineDebug.zig` and `link/Dwarf.zig` see to that. The debug info that the
             // new linker writes (`link/Dwarf2.zig`) loses the caller of an inlined call in stack traces,
@@ -87,7 +88,9 @@ pub const Mode = union(enum) {
         } else debug_default;
         return switch (mod.optimize_mode) {
             .debug => if (run_debug) .{ .tiny = default_threshold } else null,
-            .safe, .fast => .{ .threshold = optimized_threshold },
+            // TODO: raise this for aarch64 as well once `merge` in `codegen/aarch64/Select.zig` is fixed,
+            // which crashes on or miscompiles some inlined calls.
+            .safe, .fast => .{ .threshold = if (backend == .stage2_aarch64) default_threshold else optimized_threshold },
             .small => .{ .threshold = default_threshold },
         };
     }

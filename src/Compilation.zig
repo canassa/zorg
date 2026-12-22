@@ -38,6 +38,7 @@ const Cache = std.Build.Cache;
 const c_codegen = @import("codegen/c.zig");
 const libtsan = @import("libs/libtsan.zig");
 const Zir = std.zig.Zir;
+const SlotsMode = @import("codegen/x86_64/Slots.zig").Mode;
 const Air = @import("Air.zig");
 const Builtin = @import("Builtin.zig");
 const LlvmObject = @import("codegen/llvm.zig").Object;
@@ -180,6 +181,8 @@ debug_incremental: bool,
 auto_inline: ?Air.Inline.Override,
 /// `--debug-inline-stats`. Always `false` without debug extensions.
 debug_inline_stats: bool,
+/// `--debug-slots`
+debug_slots: SlotsMode,
 alloc_failure_occurred: bool = false,
 last_update_was_cache_hit: bool = false,
 
@@ -1568,6 +1571,7 @@ pub const CreateOptions = struct {
     debug_incremental: bool = false,
     auto_inline: ?Air.Inline.Override = null,
     debug_inline_stats: bool = false,
+    debug_slots: SlotsMode = .on,
     /// Normally when you create a `Compilation`, Zig will automatically build
     /// and link in required dependencies, such as compiler-rt and libc. When
     /// building such dependencies themselves, this flag must be set to avoid
@@ -2142,6 +2146,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .debug_compile_errors = options.debug_compile_errors,
             .debug_incremental = options.debug_incremental,
             .auto_inline = options.auto_inline,
+            .debug_slots = options.debug_slots,
             .debug_inline_stats = options.debug_inline_stats,
             .root_name = root_name,
             .sysroot = sysroot,
@@ -2301,6 +2306,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 hash.add(options.emit_h != .no);
                 hash.add(error_limit);
                 hash.add(Air.Inline.Override.cacheKey(options.auto_inline));
+                hash.add(options.debug_slots);
 
                 // Here we put the root source file path name, but *not* with addFile.
                 // We want the hash to be the same regardless of the contents of the
@@ -3387,6 +3393,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
         //man.hash.add(zcu.emit_h != .no);
         man.hash.add(zcu.error_limit);
         man.hash.add(Air.Inline.Override.cacheKey(comp.auto_inline));
+        man.hash.add(comp.debug_slots);
     } else {
         cache_helpers.addModule(&man.hash, comp.root_mod);
     }
@@ -7484,6 +7491,7 @@ fn buildOutputFromZig(
         .environ_map = comp.environ_map,
         // Only for `--debug-rt`: a flag of the root module does not change optimized libraries.
         .auto_inline = if (optimize_mode == .debug) comp.auto_inline else null,
+        .debug_slots = comp.debug_slots,
     }) catch |err| switch (err) {
         error.CreateFail => {
             comp.lockAndSetMiscFailure(misc_task_tag, "sub-compilation of {t} failed: {f}", .{ misc_task_tag, sub_create_diag });

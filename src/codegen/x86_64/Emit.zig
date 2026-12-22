@@ -286,6 +286,8 @@ pub fn emitMir(emit: *Emit) Error!void {
                 },
                 .branch, .tls => unreachable,
                 .tlv => |target| {
+                    // These are the only instructions which write registers that MIR does not name.
+                    // `Slots.usesThreadLocal` and `SlotCheck.isThreadLocal` know about them.
                     if (emit.bin_file.cast(.elf) != null or emit.bin_file.cast(.elf2) != null) {
                         // TODO handle extern TLS vars, i.e., emit GD model
                         if (emit.pic) switch (lowered_inst.encoding.mnemonic) {

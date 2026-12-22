@@ -449,7 +449,9 @@ pub fn emitMir(emit: *Emit) Error!void {
                     continue :lowered_inst;
                 },
             };
+            const relocs_len = emit.relocs.items.len;
             try emit.encodeInst(lowered_inst, reloc_info);
+            if (emit.relocs.items.len > relocs_len) emit.shortenJump(mir_index);
         }
         assert(lowered_relocs.len == 0);
 
@@ -958,6 +960,29 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
     };
 }
 
+/// Encodes the jump that was just emitted for `mir_index` with a one byte offset if that is sure to
+/// reach its target.
+fn shortenJump(emit: *Emit, mir_index: Mir.Inst.Index) void {
+    const reloc = &emit.relocs.items[emit.relocs.items.len - 1];
+    const inst_bytes = emit.w.buffered()[reloc.inst_offset..];
+    const short_opcode = switch (inst_bytes[0]) {
+        0xe9 => 0xeb,
+        0x0f => if (inst_bytes[1] & 0xf0 == 0x80) inst_bytes[1] - 0x10 else return,
+        else => return,
+    };
+    const short_length = 2;
+    if (reloc.target > mir_index) {
+        if (JumpDistance.max(&emit.lower.mir, mir_index, reloc.target) > std.math.maxInt(i8)) return;
+    } else if (reloc.inst_offset + short_length - emit.code_offset_mapping.items[reloc.target] >
+        -std.math.minInt(i8)) return;
+    assert(reloc.target_offset == 0);
+    inst_bytes[0] = short_opcode;
+    emit.w.undo(inst_bytes.len - short_length);
+    reloc.inst_length = short_length;
+    reloc.source_offset = 1;
+    reloc.source_length = 1;
+}
+
 fn fail(emit: *Emit, comptime format: []const u8, args: anytype) Error {
     return switch (emit.lower.fail(format, args)) {
         error.LowerFail => error.EmitFail,
@@ -1018,6 +1043,7 @@ const encoder = @import("encoder.zig");
 const Instruction = encoder.Instruction;
 const InternPool = @import("../../InternPool.zig");
 const link = @import("../../link.zig");
+const JumpDistance = @import("JumpDistance.zig");
 const log = std.log.scoped(.emit);
 const Lower = @import("Lower.zig");
 const Mir = @import("Mir.zig");

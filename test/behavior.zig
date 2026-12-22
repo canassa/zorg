@@ -55,6 +55,7 @@ test {
     _ = @import("behavior/int128.zig");
     _ = @import("behavior/int_comparison_elision.zig");
     _ = @import("behavior/int_immediate.zig");
+    _ = @import("behavior/jump_distances.zig");
     _ = @import("behavior/narrow_int_uses.zig");
     _ = @import("behavior/ptrfromint.zig");
     _ = @import("behavior/ir_block_deps.zig");

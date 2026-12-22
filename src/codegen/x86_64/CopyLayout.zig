@@ -9,9 +9,14 @@
 //!
 //! A part that fits in a general purpose register is one piece, because values
 //! of its type are moved through such a register, whatever they contain.
-//! Padding is not copied.
+//!
+//! The pieces cover the whole value. Zig does not say what padding holds, but
+//! programs hash and compare the bytes of zeroed memory that has typed values in
+//! it. Without the padding, a copy on the stack picks up what was there before.
+//! Padding is a piece of its own: a load of a field and the padding behind it
+//! would wait for the store of the field.
 
-pieces: [max_pieces]Piece,
+pieces: [2 * max_pieces + 1]Piece,
 len: u8,
 
 pub const Piece = struct {
@@ -20,7 +25,7 @@ pub const Piece = struct {
     size: u32,
 };
 
-/// Beyond this many pieces, waiting is not slower than all the copies.
+/// Without the padding. Beyond this many pieces, waiting is not slower than all the copies.
 const max_pieces = 8;
 /// Larger parts are blocks. They are copied with the widest moves.
 const max_split_size = 8 * max_pieces;
@@ -31,7 +36,9 @@ pub fn init(ty: Type, zcu: *Zcu) ?CopyLayout {
     layout.add(ty, 0, zcu) catch |err| switch (err) {
         error.TooManyPieces => return null,
     };
-    return if (layout.len > 1) layout else null;
+    if (layout.len <= 1) return null;
+    layout.addPadding(@intCast(ty.abiSize(zcu)));
+    return layout;
 }
 
 pub fn slice(layout: *const CopyLayout) []const Piece {
@@ -130,8 +137,36 @@ fn append(layout: *CopyLayout, off: u64, size: u64) Error!void {
     layout.len += 1;
 }
 
+/// Sorts the pieces and fills the gaps between them.
+fn addPadding(layout: *CopyLayout, size: u32) void {
+    const parts = layout.*;
+    var sorted = parts.pieces;
+    std.mem.sortUnstable(Piece, sorted[0..parts.len], {}, struct {
+        fn lessThan(_: void, lhs: Piece, rhs: Piece) bool {
+            return lhs.off < rhs.off;
+        }
+    }.lessThan);
+    layout.len = 0;
+    var end: u32 = 0;
+    for (sorted[0..parts.len]) |piece| {
+        layout.appendGap(end, piece.off);
+        layout.pieces[layout.len] = piece;
+        layout.len += 1;
+        end = piece.off + piece.size;
+    }
+    layout.appendGap(end, size);
+}
+
+fn appendGap(layout: *CopyLayout, start: u32, end: u32) void {
+    assert(start <= end); // the parts of a value do not overlap
+    if (start == end) return;
+    layout.pieces[layout.len] = .{ .off = start, .size = end - start };
+    layout.len += 1;
+}
+
 const codegen = @import("../../codegen.zig");
 const std = @import("std");
+const assert = std.debug.assert;
 const Type = @import("../../Type.zig");
 const Zcu = @import("../../Zcu.zig");
 

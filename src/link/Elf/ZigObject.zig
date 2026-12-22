@@ -1016,7 +1016,7 @@ pub fn uavSymbol(
         // A type layout may have changed since an earlier update. Everything which uses this UAV
         // depends on the same layouts, so gets the new symbol.
         const outdated = metadata.generation != zcu.generation and
-            Zcu.value_layout_deps.dependsOnLayout(&zcu.intern_pool, uav);
+            zcu.layout_changes.affect(zcu.comp.io, &zcu.intern_pool, uav, metadata.generation);
         if (!outdated and uav_alignment.order(existing_alignment).compare(.lte))
             return @fromBackingInt(@intCast(metadata.symbol_index));
     }

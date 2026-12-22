@@ -1373,7 +1373,10 @@ pub fn ensureTypeLayoutUpToDate(
     assert(!zcu.analysis_in_progress.contains(anal_unit));
 
     const was_outdated: bool = outdated: {
-        if (zcu.clearOutdatedState(anal_unit)) break :outdated true;
+        if (zcu.clearOutdatedState(anal_unit)) {
+            try zcu.layout_changes.add(gpa, comp.io, ty.toIntern(), zcu.generation);
+            break :outdated true;
+        }
         if (ip.setWantTypeLayout(comp.io, ty.toIntern())) {
             // We'll analyze the layout for the first time, but if this is a struct type then its
             // default field values also need to be analyzed.

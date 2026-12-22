@@ -100,26 +100,63 @@ fn visitType(ip: *const InternPool, ty: InternPool.Index, visitor: anytype) @Typ
     }
 }
 
-/// Whether the bytes of `val`, or of a constant it points to, can differ between two incremental
-/// updates. Returns `true` if finding out takes too long.
-pub fn dependsOnLayout(ip: *const InternPool, val: InternPool.Index) bool {
+/// The updates in which existing layouts changed, for the linker. It runs in parallel to the analysis,
+/// but uses a constant only after the layouts in it are up to date.
+pub const Changes = struct {
+    mutex: std.Io.Mutex,
+    /// The last `Zcu.generation` in which the layout was analyzed again.
+    generations: std.array_hash_map.Auto(InternPool.Index, u32),
+    latest: u32,
+
+    pub const empty: Changes = .{ .mutex = .init, .generations = .empty, .latest = 0 };
+
+    pub fn deinit(changes: *Changes, gpa: Allocator) void {
+        changes.generations.deinit(gpa);
+        changes.* = undefined;
+    }
+
+    pub fn add(changes: *Changes, gpa: Allocator, io: std.Io, ty: InternPool.Index, generation: u32) Allocator.Error!void {
+        changes.mutex.lockUncancelable(io);
+        defer changes.mutex.unlock(io);
+        try changes.generations.put(gpa, ty, generation);
+        changes.latest = generation;
+    }
+
+    /// Whether the bytes of `val`, or of a constant it points to, may have changed after they were
+    /// generated in the update `generation`.
+    pub fn affect(changes: *Changes, io: std.Io, ip: *const InternPool, val: InternPool.Index, generation: u32) bool {
+        changes.mutex.lockUncancelable(io);
+        defer changes.mutex.unlock(io);
+        if (changes.latest < generation or changes.generations.count() == 0) return false;
+        var remaining_pointees: u32 = 1000;
+        visit(ip, val, Find{
+            .ip = ip,
+            .changes = changes,
+            .generation = generation,
+            .remaining_pointees = &remaining_pointees,
+        }) catch return true;
+        return false;
+    }
+
     const Find = struct {
         ip: *const InternPool,
+        changes: *const Changes,
+        generation: u32,
         remaining_pointees: *u32,
+
         pub const Error = error{Found};
-        pub fn container(_: @This(), _: InternPool.Index) Error!void {
-            return error.Found;
+        pub fn container(find: Find, ty: InternPool.Index) Error!void {
+            const changed = find.changes.generations.get(ty) orelse return;
+            if (changed >= find.generation) return error.Found;
         }
-        pub fn pointee(find: @This(), pointee_val: InternPool.Index) Error!void {
+        pub fn pointee(find: Find, val: InternPool.Index) Error!void {
+            // Generating the constant again is better than visiting a huge or shared one for long.
             if (find.remaining_pointees.* == 0) return error.Found;
             find.remaining_pointees.* -= 1;
-            try visit(find.ip, pointee_val, find);
+            try visit(find.ip, val, find);
         }
     };
-    var remaining_pointees: u32 = 1000;
-    visit(ip, val, Find{ .ip = ip, .remaining_pointees = &remaining_pointees }) catch return true;
-    return false;
-}
+};
 
 pub const Set = std.array_hash_map.Auto(InternPool.Index, void);
 

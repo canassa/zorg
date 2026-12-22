@@ -1,0 +1,340 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn p(comptime fmt: []const u8, args: anytype) void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt ++ "\n", args) catch {};
+}
+pub fn main() void {
+    @import("field_global.zig").go();
+    @import("field_global_write.zig").go();
+    @import("field_nested.zig").go();
+    @import("array_index.zig").go();
+    @import("ret_struct_ptr.zig").go();
+    @import("opt_struct.zig").go();
+    @import("eu_struct.zig").go();
+    @import("zero_size.zig").go();
+    @import("field_parent.zig").go();
+}
+#}
+
+#write field_global.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+pub fn go() void { p("{d}", .{h()}); }
+fn h() u32 { return state.b; }
+#}
+
+#write field_global_write.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+pub fn go() void { set(5); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+fn set(x: u32) void { state.b = x; }
+#}
+
+#write field_nested.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const Out = struct { x: u8, s: State, z: u64 };
+var o: Out = .{ .x = 1, .s = .{ .a = undefined, .b = 7 }, .z = 9 };
+pub fn go() void { o.s.b += 1; o.z += 1; p("{d} {d}", .{h(&o.s), k(&o)}); }
+fn h(s: *const State) u32 { return s.b; }
+fn k(s: *const Out) u64 { return s.z; }
+#}
+
+#write array_index.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const Q = struct { a: A, c: u8 };
+var o = [_]Q{ .{ .a = 1, .c = 3 }, .{ .a = 1, .c = 4 }, .{ .a = 1, .c = 5 } };
+fn g(i: usize) u8 { return o[i].c; }
+fn k() u8 { return o[2].c; }
+const z = &o[1];
+pub fn go() void { var i: usize = 2; i += 0; p("{d} {d} {d}", .{g(i), k(), z.c}); }
+#}
+
+#write ret_struct_ptr.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const Q = struct { a: A, b: u32 };
+var q: Q = .{ .a = undefined, .b = 4 };
+fn f() *Q { return &q; }
+pub fn go() void { f().b += 1; p("{d}", .{q.b}); }
+#}
+
+#write opt_struct.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const Q = struct { a: A, c: u8 };
+var o: ?Q = null;
+fn set() void { o = .{ .a = 1, .c = 3 }; }
+fn has() bool { return o != null; }
+pub fn go() void { p("{}", .{has()}); set(); p("{} {d}", .{has(), o.?.c}); }
+#}
+
+#write eu_struct.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const Q = struct { a: A, c: u8 };
+var o: error{X}!Q = error.X;
+fn set() void { o = .{ .a = 1, .c = 3 }; }
+fn has() bool { return if (o) |_| true else |_| false; }
+pub fn go() void { p("{}", .{has()}); set(); p("{} {d}", .{has(), (o catch unreachable).c}); }
+#}
+
+#write zero_size.zig {
+const p = @import("main.zig").p;
+const A = u0;
+var g: A = undefined;
+var k: u32 = 3;
+const Q = struct { a: A, b: u32 };
+var q: Q = .{ .a = undefined, .b = 4 };
+pub fn go() void { p("{d} {d} {}", .{k, q.b, @intFromPtr(&g) != 0}); }
+#}
+
+#write field_parent.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32, c: u16 };
+var s: State = .{ .a = undefined, .b = 2, .c = 9 };
+fn f(b: *u32) u16 { const q: *State = @fieldParentPtr("b", b); return q.c; }
+pub fn go() void { p("{d}", .{f(&s.b)}); }
+#}
+
+#update
+#check stdout {
+2
+5
+8 10
+5 5 4
+5
+false
+true 3
+false
+true 3
+3 4 true
+9
+#}
+
+#write field_global.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+pub fn go() void { p("{d}", .{h()}); }
+fn h() u32 { return state.b; }
+#}
+
+#write field_global_write.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+pub fn go() void { set(5); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+fn set(x: u32) void { state.b = x; }
+#}
+
+#write field_nested.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const Out = struct { x: u8, s: State, z: u64 };
+var o: Out = .{ .x = 1, .s = .{ .a = undefined, .b = 7 }, .z = 9 };
+pub fn go() void { o.s.b += 1; o.z += 1; p("{d} {d}", .{h(&o.s), k(&o)}); }
+fn h(s: *const State) u32 { return s.b; }
+fn k(s: *const Out) u64 { return s.z; }
+#}
+
+#write array_index.zig {
+const p = @import("main.zig").p;
+const A = u64;
+const Q = struct { a: A, c: u8 };
+var o = [_]Q{ .{ .a = 1, .c = 3 }, .{ .a = 1, .c = 4 }, .{ .a = 1, .c = 5 } };
+fn g(i: usize) u8 { return o[i].c; }
+fn k() u8 { return o[2].c; }
+const z = &o[1];
+pub fn go() void { var i: usize = 2; i += 0; p("{d} {d} {d}", .{g(i), k(), z.c}); }
+#}
+
+#write ret_struct_ptr.zig {
+const p = @import("main.zig").p;
+const A = [9]u64;
+const Q = struct { a: A, b: u32 };
+var q: Q = .{ .a = undefined, .b = 4 };
+fn f() *Q { return &q; }
+pub fn go() void { f().b += 1; p("{d}", .{q.b}); }
+#}
+
+#write opt_struct.zig {
+const p = @import("main.zig").p;
+const A = u64;
+const Q = struct { a: A, c: u8 };
+var o: ?Q = null;
+fn set() void { o = .{ .a = 1, .c = 3 }; }
+fn has() bool { return o != null; }
+pub fn go() void { p("{}", .{has()}); set(); p("{} {d}", .{has(), o.?.c}); }
+#}
+
+#write eu_struct.zig {
+const p = @import("main.zig").p;
+const A = u64;
+const Q = struct { a: A, c: u8 };
+var o: error{X}!Q = error.X;
+fn set() void { o = .{ .a = 1, .c = 3 }; }
+fn has() bool { return if (o) |_| true else |_| false; }
+pub fn go() void { p("{}", .{has()}); set(); p("{} {d}", .{has(), (o catch unreachable).c}); }
+#}
+
+#write zero_size.zig {
+const p = @import("main.zig").p;
+const A = u64;
+var g: A = undefined;
+var k: u32 = 3;
+const Q = struct { a: A, b: u32 };
+var q: Q = .{ .a = undefined, .b = 4 };
+pub fn go() void { p("{d} {d} {}", .{k, q.b, @intFromPtr(&g) != 0}); }
+#}
+
+#write field_parent.zig {
+const p = @import("main.zig").p;
+const A = [4]u32;
+const State = struct { a: A, b: u32, c: u16 };
+var s: State = .{ .a = undefined, .b = 2, .c = 9 };
+fn f(b: *u32) u16 { const q: *State = @fieldParentPtr("b", b); return q.c; }
+pub fn go() void { p("{d}", .{f(&s.b)}); }
+#}
+
+#update {
+change#}
+#check stdout {
+2
+5
+8 10
+5 5 4
+5
+false
+true 3
+false
+true 3
+3 4 true
+9
+#}
+
+#write field_global.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+pub fn go() void { p("{d}", .{h()}); }
+fn h() u32 { return state.b; }
+#}
+
+#write field_global_write.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+pub fn go() void { set(5); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+fn set(x: u32) void { state.b = x; }
+#}
+
+#write field_nested.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const Out = struct { x: u8, s: State, z: u64 };
+var o: Out = .{ .x = 1, .s = .{ .a = undefined, .b = 7 }, .z = 9 };
+pub fn go() void { o.s.b += 1; o.z += 1; p("{d} {d}", .{h(&o.s), k(&o)}); }
+fn h(s: *const State) u32 { return s.b; }
+fn k(s: *const Out) u64 { return s.z; }
+#}
+
+#write array_index.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const Q = struct { a: A, c: u8 };
+var o = [_]Q{ .{ .a = 1, .c = 3 }, .{ .a = 1, .c = 4 }, .{ .a = 1, .c = 5 } };
+fn g(i: usize) u8 { return o[i].c; }
+fn k() u8 { return o[2].c; }
+const z = &o[1];
+pub fn go() void { var i: usize = 2; i += 0; p("{d} {d} {d}", .{g(i), k(), z.c}); }
+#}
+
+#write ret_struct_ptr.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const Q = struct { a: A, b: u32 };
+var q: Q = .{ .a = undefined, .b = 4 };
+fn f() *Q { return &q; }
+pub fn go() void { f().b += 1; p("{d}", .{q.b}); }
+#}
+
+#write opt_struct.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const Q = struct { a: A, c: u8 };
+var o: ?Q = null;
+fn set() void { o = .{ .a = 1, .c = 3 }; }
+fn has() bool { return o != null; }
+pub fn go() void { p("{}", .{has()}); set(); p("{} {d}", .{has(), o.?.c}); }
+#}
+
+#write eu_struct.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const Q = struct { a: A, c: u8 };
+var o: error{X}!Q = error.X;
+fn set() void { o = .{ .a = 1, .c = 3 }; }
+fn has() bool { return if (o) |_| true else |_| false; }
+pub fn go() void { p("{}", .{has()}); set(); p("{} {d}", .{has(), (o catch unreachable).c}); }
+#}
+
+#write zero_size.zig {
+const p = @import("main.zig").p;
+const A = u0;
+var g: A = undefined;
+var k: u32 = 3;
+const Q = struct { a: A, b: u32 };
+var q: Q = .{ .a = undefined, .b = 4 };
+pub fn go() void { p("{d} {d} {}", .{k, q.b, @intFromPtr(&g) != 0}); }
+#}
+
+#write field_parent.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32, c: u16 };
+var s: State = .{ .a = undefined, .b = 2, .c = 9 };
+fn f(b: *u32) u16 { const q: *State = @fieldParentPtr("b", b); return q.c; }
+pub fn go() void { p("{d}", .{f(&s.b)}); }
+#}
+
+#update {
+change again#}
+#check stdout {
+2
+5
+8 10
+5 5 4
+5
+false
+true 3
+false
+true 3
+3 4 true
+9
+#}

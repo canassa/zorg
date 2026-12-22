@@ -366,6 +366,9 @@ inline_stats: if (build_options.enable_debug_extensions) Air.Inline.Stats else v
 
 generation: u32 = 0,
 
+/// Only used for incremental compilation. Only access from the Sema thread.
+value_layout_deps_cache: value_layout_deps.Cache = .empty,
+
 /// Only access from the Sema thread.
 anon_name_counter: u32,
 
@@ -394,6 +397,8 @@ pub const TransitiveFailureReason = union(enum) {
     lost_tracking: InternPool.TrackedInst.Index,
     failed_unit: AnalUnit,
     func_nav_val_changed: InternPool.Index,
+    /// The unit was made for this comptime-known value, which does not fit its type anymore.
+    stale_value: InternPool.Index,
 };
 
 pub const IncrementalDebugState = struct {
@@ -442,6 +447,7 @@ pub const IncrementalDebugState = struct {
 };
 
 pub const PerThread = @import("Zcu/PerThread.zig");
+pub const value_layout_deps = @import("Zcu/value_layout_deps.zig");
 
 pub const ImportTableAdapter = struct {
     zcu: *const Zcu,
@@ -2957,6 +2963,7 @@ pub fn deinit(zcu: *Zcu) void {
 
         for (zcu.inline_cache.values()) |cached| cached.destroy(gpa);
         zcu.inline_cache.deinit(gpa);
+        zcu.value_layout_deps_cache.deinit(gpa);
         for (zcu.inline_deferred.items) |*deferred| deferred.air.deinit(gpa);
         zcu.inline_deferred.deinit(gpa);
         if (build_options.enable_debug_extensions) zcu.inline_stats.deinit(gpa);

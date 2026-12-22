@@ -3555,6 +3555,7 @@ fn analyzeFuncBodyInner(
         ) |inst, comptime_arg| {
             if (comptime_arg == .none) continue;
             sema.inst_map.putAssumeCapacityNoClobber(inst, Air.internedToRef(comptime_arg));
+            try sema.declareValueLayoutDependencies(comptime_arg, inner_block.nodeOffset(.zero));
         }
     }
 
@@ -3581,6 +3582,7 @@ fn analyzeFuncBodyInner(
         const param_ty_src = inner_block.src(.{ .func_decl_param_ty = @intCast(zir_param_index) });
 
         try sema.ensureLayoutResolved(param_ty, param_ty_src, .parameter);
+        try sema.declareValueLayoutDependencies(param_ty.toIntern(), param_ty_src);
         if (try param_ty.onePossibleValue(pt)) |opv| {
             gop.value_ptr.* = .fromValue(opv);
             continue;

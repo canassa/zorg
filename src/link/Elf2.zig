@@ -195,6 +195,8 @@ uavs: std.array_hash_map.Auto(InternPool.Index, struct {
     /// The start index of the contiguous sequence of symbol relocations in this UAV.
     first_symbol_reloc: SymbolReloc.Index,
     // No `first_got_reloc` field because a UAV never contains GOT relocations.
+    /// The `Zcu.generation` in which the contents of this UAV were last generated.
+    generation: u32,
 }),
 lazy: std.EnumArray(link.File.LazySymbol.Kind, struct {
     map: std.array_hash_map.Auto(InternPool.Index, struct {
@@ -7159,11 +7161,22 @@ fn uavMapIndex(
                 .shndx = shndx,
             }),
             .first_symbol_reloc = .none,
+            .generation = zcu.generation,
         };
         elf.const_prog_node.increaseEstimatedTotalItems(1);
         elf.pending_uavs.appendAssumeCapacity(umi);
     } else {
         const node = uav_gop.value_ptr.lsi.index().ptr(elf).node.unwrap().?;
+        if (uav_gop.value_ptr.generation != zcu.generation) {
+            uav_gop.value_ptr.generation = zcu.generation;
+            if (Zcu.value_layout_deps.dependsOnLayout(&zcu.intern_pool, uav_val)) {
+                // A type layout may have changed since. Everything which uses this UAV depends on the
+                // same layouts, so if one did change then we are certain to get here.
+                try node.moved(gpa, &elf.mf); // see assert at end of `genUav`
+                elf.const_prog_node.increaseEstimatedTotalItems(1);
+                elf.pending_uavs.appendAssumeCapacity(umi);
+            }
+        }
         const shndx = elf.getNodeShndx(node);
         try shndx.ensureAligned(elf, resolved_align);
         if (resolved_align.order(node.alignment(&elf.mf)).compare(.gt)) {

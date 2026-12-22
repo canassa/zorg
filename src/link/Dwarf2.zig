@@ -2570,6 +2570,10 @@ fn updateConstInner(
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const di_w = &di_nw.interface;
+    if (zcu.comp.config.incremental and Zcu.value_layout_deps.isStale(ip, @"const")) {
+        try dwarf.lostTracking(di_nw);
+        return dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
+    }
     switch (ip.indexToKey(@"const")) {
         .int_type => |int_type| {
             const ty: Type = .fromInterned(@"const");

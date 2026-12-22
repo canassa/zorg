@@ -1,0 +1,337 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn p(comptime fmt: []const u8, args: anytype) void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt ++ "\n", args) catch {};
+}
+pub fn main() void {
+    @import("uav_aggregate.zig").go();
+    @import("uav_align.zig").go();
+    @import("uav_align_opt.zig").go();
+    @import("uav_order.zig").go();
+    @import("extern_order.zig").go();
+    @import("packed_layout.zig").go();
+    @import("union_payload.zig").go();
+    @import("union_order.zig").go();
+    @import("enum_uav.zig").go();
+}
+#}
+
+#write uav_aggregate.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A align(8) = 1, b: u32 = 2, c: u8 = 3 };
+const arr = &[_]State{ .{}, .{ .b = 9 } };
+pub fn go() void { for (arr) |s| p("{d} {d} {d}", .{s.a, s.b, s.c}); }
+#}
+
+#write uav_align.zig {
+const p = @import("main.zig").p;
+const AL = 1;
+const State = struct { a: u8 align(AL), b: u32, c: u8 align(AL) };
+fn sl() []const State { return &.{ .{ .a = 1, .b = 2, .c = 3 }, .{ .a = 4, .b = 5, .c = 6 } }; }
+pub fn go() void { for (sl()) |*s| p("{d} {d} {d}", .{s.a, s.b, s.c}); p("{d}", .{@sizeOf(State)}); }
+#}
+
+#write uav_align_opt.zig {
+const p = @import("main.zig").p;
+const AL = 1;
+const State = struct { a: u8 align(AL), b: u32, c: u8 align(AL) };
+const Q = struct { s: ?State, t: error{X}!State, u: union(enum) { x: State, y: u8 } };
+var q: *const Q = undefined;
+pub fn go() void { q = &.{ .s = .{ .a = 1, .b = 2, .c = 3 }, .t = .{ .a = 1, .b = 4, .c = 3 }, .u = .{ .x = .{ .a = 1, .b = 2, .c = 5 } } }; pr(q); }
+fn pr(x: *const Q) void { p("{d} {d} {d}", .{x.s.?.b, (x.t catch unreachable).b, x.u.x.c}); }
+#}
+
+#write uav_order.zig {
+const p = @import("main.zig").p;
+const State = struct { a: u32, b: u32, c: u32 };
+fn sl() []const State { return &.{ .{ .a = 1, .b = 2, .c = 3 }, .{ .a = 4, .b = 5, .c = 6 } }; }
+pub fn go() void { for (sl()) |*s| p("{d} {d} {d}", .{s.a, s.b, s.c}); }
+#}
+
+#write extern_order.zig {
+const p = @import("main.zig").p;
+const State = extern struct { a: u32, b: u32, c: u32 };
+var st: State = .{ .a = 1, .b = 2, .c = 3 };
+fn sl() []const State { return &.{ .{ .a = 1, .b = 2, .c = 3 }, .{ .a = 4, .b = 5, .c = 6 } }; }
+fn g() u32 { return st.c; }
+pub fn go() void { for (sl()) |*s| p("{d} {d} {d}", .{s.a, s.b, s.c}); p("{d}", .{g()}); }
+#}
+
+#write packed_layout.zig {
+const p = @import("main.zig").p;
+const State = packed struct { a: u8, b: u8, c: u8, d: u8 = 0 };
+var st: State = .{ .a = 1, .b = 2, .c = 3 };
+fn g() u8 { return st.c; }
+fn s(x: u8) void { st.b = @truncate(x); }
+const k: State = .{ .a = 1, .b = 2, .c = 3 };
+pub fn go() void { s(1); p("{d} {d} {d} {d} {x}", .{g(), st.a, st.b, k.c, @as(u32, @bitCast(k))}); }
+#}
+
+#write union_payload.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const U = union(enum) { a: A, b: u32 };
+var u: U = .{ .b = 7 };
+fn g() u32 { return u.b; }
+fn tag() bool { return u == .b; }
+pub fn go() void { p("{d} {}", .{g(), tag()}); }
+#}
+
+#write union_order.zig {
+const p = @import("main.zig").p;
+const U = union(enum) { a: u8, b: u32, c: u16 };
+var u: U = .{ .b = 7 };
+const k: U = .{ .c = 5 };
+fn sl() []const U { return &.{ .{ .a = 1 }, .{ .b = 2 }, .{ .c = 3 } }; }
+fn f(x: U) u64 { return switch (x) { .a => |v| 10 + @as(u64, v), .b => |v| 20 + @as(u64, v), .c => |v| 30 + @as(u64, v) }; }
+pub fn go() void { p("{d} {d} {t}", .{f(u), f(k), u}); for (sl()) |x| p("{d}", .{f(x)}); }
+#}
+
+#write enum_uav.zig {
+const p = @import("main.zig").p;
+const V = 1;
+const E = enum(u8) { a = V, b = 100, c = V + 1 };
+fn sl() []const E { return &.{ .a, .b, .c }; }
+pub fn go() void { for (sl()) |e| p("{d} {t}", .{@backingInt(e), e}); }
+#}
+
+#update
+#check stdout {
+1 2 3
+1 9 3
+1 2 3
+4 5 6
+8
+2 4 5
+1 2 3
+4 5 6
+1 2 3
+4 5 6
+3
+3 1 1 3 30201
+7 true
+27 35 b
+11
+22
+33
+1 a
+100 b
+2 c
+#}
+
+#write uav_aggregate.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A align(8) = 1, b: u32 = 2, c: u8 = 3 };
+const arr = &[_]State{ .{}, .{ .b = 9 } };
+pub fn go() void { for (arr) |s| p("{d} {d} {d}", .{s.a, s.b, s.c}); }
+#}
+
+#write uav_align.zig {
+const p = @import("main.zig").p;
+const AL = 16;
+const State = struct { a: u8 align(AL), b: u32, c: u8 align(AL) };
+fn sl() []const State { return &.{ .{ .a = 1, .b = 2, .c = 3 }, .{ .a = 4, .b = 5, .c = 6 } }; }
+pub fn go() void { for (sl()) |*s| p("{d} {d} {d}", .{s.a, s.b, s.c}); p("{d}", .{@sizeOf(State)}); }
+#}
+
+#write uav_align_opt.zig {
+const p = @import("main.zig").p;
+const AL = 16;
+const State = struct { a: u8 align(AL), b: u32, c: u8 align(AL) };
+const Q = struct { s: ?State, t: error{X}!State, u: union(enum) { x: State, y: u8 } };
+var q: *const Q = undefined;
+pub fn go() void { q = &.{ .s = .{ .a = 1, .b = 2, .c = 3 }, .t = .{ .a = 1, .b = 4, .c = 3 }, .u = .{ .x = .{ .a = 1, .b = 2, .c = 5 } } }; pr(q); }
+fn pr(x: *const Q) void { p("{d} {d} {d}", .{x.s.?.b, (x.t catch unreachable).b, x.u.x.c}); }
+#}
+
+#write uav_order.zig {
+const p = @import("main.zig").p;
+const State = struct { c: u32, b: u32, a: u32 };
+fn sl() []const State { return &.{ .{ .a = 1, .b = 2, .c = 3 }, .{ .a = 4, .b = 5, .c = 6 } }; }
+pub fn go() void { for (sl()) |*s| p("{d} {d} {d}", .{s.a, s.b, s.c}); }
+#}
+
+#write extern_order.zig {
+const p = @import("main.zig").p;
+const State = extern struct { c: u32, b: u32, a: u32 };
+var st: State = .{ .a = 1, .b = 2, .c = 3 };
+fn sl() []const State { return &.{ .{ .a = 1, .b = 2, .c = 3 }, .{ .a = 4, .b = 5, .c = 6 } }; }
+fn g() u32 { return st.c; }
+pub fn go() void { for (sl()) |*s| p("{d} {d} {d}", .{s.a, s.b, s.c}); p("{d}", .{g()}); }
+#}
+
+#write packed_layout.zig {
+const p = @import("main.zig").p;
+const State = packed struct { c: u8, b: u8, a: u8, d: u8 = 0 };
+var st: State = .{ .a = 1, .b = 2, .c = 3 };
+fn g() u8 { return st.c; }
+fn s(x: u8) void { st.b = @truncate(x); }
+const k: State = .{ .a = 1, .b = 2, .c = 3 };
+pub fn go() void { s(1); p("{d} {d} {d} {d} {x}", .{g(), st.a, st.b, k.c, @as(u32, @bitCast(k))}); }
+#}
+
+#write union_payload.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const U = union(enum) { a: A, b: u32 };
+var u: U = .{ .b = 7 };
+fn g() u32 { return u.b; }
+fn tag() bool { return u == .b; }
+pub fn go() void { p("{d} {}", .{g(), tag()}); }
+#}
+
+#write union_order.zig {
+const p = @import("main.zig").p;
+const U = union(enum) { c: u16, b: u32, a: u8 };
+var u: U = .{ .b = 7 };
+const k: U = .{ .c = 5 };
+fn sl() []const U { return &.{ .{ .a = 1 }, .{ .b = 2 }, .{ .c = 3 } }; }
+fn f(x: U) u64 { return switch (x) { .a => |v| 10 + @as(u64, v), .b => |v| 20 + @as(u64, v), .c => |v| 30 + @as(u64, v) }; }
+pub fn go() void { p("{d} {d} {t}", .{f(u), f(k), u}); for (sl()) |x| p("{d}", .{f(x)}); }
+#}
+
+#write enum_uav.zig {
+const p = @import("main.zig").p;
+const V = 5;
+const E = enum(u8) { a = V, b = 100, c = V + 1 };
+fn sl() []const E { return &.{ .a, .b, .c }; }
+pub fn go() void { for (sl()) |e| p("{d} {t}", .{@backingInt(e), e}); }
+#}
+
+#update {
+change#}
+#check stdout {
+1 2 3
+1 9 3
+1 2 3
+4 5 6
+32
+2 4 5
+1 2 3
+4 5 6
+1 2 3
+4 5 6
+3
+3 1 1 3 10203
+7 true
+27 35 b
+11
+22
+33
+5 a
+100 b
+6 c
+#}
+
+#write uav_aggregate.zig {
+const p = @import("main.zig").p;
+const A = u64;
+const State = struct { a: A align(8) = 1, b: u32 = 2, c: u8 = 3 };
+const arr = &[_]State{ .{}, .{ .b = 9 } };
+pub fn go() void { for (arr) |s| p("{d} {d} {d}", .{s.a, s.b, s.c}); }
+#}
+
+#write uav_align.zig {
+const p = @import("main.zig").p;
+const AL = 4;
+const State = struct { a: u8 align(AL), b: u32, c: u8 align(AL) };
+fn sl() []const State { return &.{ .{ .a = 1, .b = 2, .c = 3 }, .{ .a = 4, .b = 5, .c = 6 } }; }
+pub fn go() void { for (sl()) |*s| p("{d} {d} {d}", .{s.a, s.b, s.c}); p("{d}", .{@sizeOf(State)}); }
+#}
+
+#write uav_align_opt.zig {
+const p = @import("main.zig").p;
+const AL = 4;
+const State = struct { a: u8 align(AL), b: u32, c: u8 align(AL) };
+const Q = struct { s: ?State, t: error{X}!State, u: union(enum) { x: State, y: u8 } };
+var q: *const Q = undefined;
+pub fn go() void { q = &.{ .s = .{ .a = 1, .b = 2, .c = 3 }, .t = .{ .a = 1, .b = 4, .c = 3 }, .u = .{ .x = .{ .a = 1, .b = 2, .c = 5 } } }; pr(q); }
+fn pr(x: *const Q) void { p("{d} {d} {d}", .{x.s.?.b, (x.t catch unreachable).b, x.u.x.c}); }
+#}
+
+#write uav_order.zig {
+const p = @import("main.zig").p;
+const State = struct { b: u32, a: u32, c: u8 };
+fn sl() []const State { return &.{ .{ .a = 1, .b = 2, .c = 3 }, .{ .a = 4, .b = 5, .c = 6 } }; }
+pub fn go() void { for (sl()) |*s| p("{d} {d} {d}", .{s.a, s.b, s.c}); }
+#}
+
+#write extern_order.zig {
+const p = @import("main.zig").p;
+const State = extern struct { b: u32, a: u32, c: u8 };
+var st: State = .{ .a = 1, .b = 2, .c = 3 };
+fn sl() []const State { return &.{ .{ .a = 1, .b = 2, .c = 3 }, .{ .a = 4, .b = 5, .c = 6 } }; }
+fn g() u32 { return st.c; }
+pub fn go() void { for (sl()) |*s| p("{d} {d} {d}", .{s.a, s.b, s.c}); p("{d}", .{g()}); }
+#}
+
+#write packed_layout.zig {
+const p = @import("main.zig").p;
+const State = packed struct { d: u4 = 0, b: u4, a: u8, c: u8, e: u8 = 7 };
+var st: State = .{ .a = 1, .b = 2, .c = 3 };
+fn g() u8 { return st.c; }
+fn s(x: u8) void { st.b = @truncate(x); }
+const k: State = .{ .a = 1, .b = 2, .c = 3 };
+pub fn go() void { s(1); p("{d} {d} {d} {d} {x}", .{g(), st.a, st.b, k.c, @as(u32, @bitCast(k))}); }
+#}
+
+#write union_payload.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const U = union(enum) { a: A, b: u32 };
+var u: U = .{ .b = 7 };
+fn g() u32 { return u.b; }
+fn tag() bool { return u == .b; }
+pub fn go() void { p("{d} {}", .{g(), tag()}); }
+#}
+
+#write union_order.zig {
+const p = @import("main.zig").p;
+const U = union(enum) { b: u64, c: u16, a: u8 };
+var u: U = .{ .b = 7 };
+const k: U = .{ .c = 5 };
+fn sl() []const U { return &.{ .{ .a = 1 }, .{ .b = 2 }, .{ .c = 3 } }; }
+fn f(x: U) u64 { return switch (x) { .a => |v| 10 + @as(u64, v), .b => |v| 20 + @as(u64, v), .c => |v| 30 + @as(u64, v) }; }
+pub fn go() void { p("{d} {d} {t}", .{f(u), f(k), u}); for (sl()) |x| p("{d}", .{f(x)}); }
+#}
+
+#write enum_uav.zig {
+const p = @import("main.zig").p;
+const V = 40;
+const E = enum(u8) { a = V, b = 100, c = V + 1 };
+fn sl() []const E { return &.{ .a, .b, .c }; }
+pub fn go() void { for (sl()) |e| p("{d} {t}", .{@backingInt(e), e}); }
+#}
+
+#update {
+change again#}
+#check stdout {
+1 2 3
+1 9 3
+1 2 3
+4 5 6
+12
+2 4 5
+1 2 3
+4 5 6
+1 2 3
+4 5 6
+3
+3 1 1 3 7030120
+7 true
+27 35 b
+11
+22
+33
+40 a
+100 b
+41 c
+#}

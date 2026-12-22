@@ -1,0 +1,268 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const S = struct { a: u32 };
+const U = union(enum) { a: u32, b: u32 };
+const T = struct { s: S, k: comptime_int };
+fn Gen(comptime s: S) type {
+    return struct {
+        fn get() u32 {
+            return s.a;
+        }
+    };
+}
+noinline fn field(comptime s: S, x: u32) u32 {
+    return s.a + x;
+}
+noinline fn payload(comptime u: U, x: u32) u32 {
+    return switch (u) {
+        inline else => |v| v + x,
+    };
+}
+noinline fn nested(comptime t: T, x: u32) u32 {
+    return t.s.a + t.k + x;
+}
+pub fn main() !void {
+    var x: u32 = 1;
+    _ = &x;
+    const s: S = .{ .a = 5 };
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {d} {d}\n", .{ Gen(s).get(), field(s, x), payload(.{ .b = 6 }, x), nested(.{ .s = s, .k = 7 }, x) });
+}
+#}
+#update
+#check stdout {
+5 6 7 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const S = struct { c: u64, a: u32 };
+const U = union(enum) { c: u64, a: u32, b: u32 };
+const T = struct { s: S, k: comptime_int };
+fn Gen(comptime s: S) type {
+    return struct {
+        fn get() u32 {
+            return s.a;
+        }
+    };
+}
+noinline fn field(comptime s: S, x: u32) u32 {
+    return s.a + x;
+}
+noinline fn payload(comptime u: U, x: u32) u32 {
+    return switch (u) {
+        inline else => |v| v + x,
+    };
+}
+noinline fn nested(comptime t: T, x: u32) u32 {
+    return t.s.a + t.k + x;
+}
+pub fn main() !void {
+    var x: u32 = 1;
+    _ = &x;
+    const s: S = .{ .a = 5, .c = 1 };
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {d} {d}\n", .{ Gen(s).get(), field(s, x), payload(.{ .b = 6 }, x), nested(.{ .s = s, .k = 7 }, x) });
+}
+#}
+#update {
+add fields before#}
+#check stdout {
+5 6 7 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const S = struct { c: u64, a: u32 };
+const U = union(enum) { c: u64, a: u32, b: u32 };
+const T = struct { s: S, k: comptime_int };
+fn Gen(comptime s: S) type {
+    return struct {
+        fn get() u32 {
+            return s.a;
+        }
+    };
+}
+noinline fn field(comptime s: S, x: u32) u32 {
+    return s.a + x + 1;
+}
+noinline fn payload(comptime u: U, x: u32) u32 {
+    return switch (u) {
+        inline else => |v| v + x + 1,
+    };
+}
+noinline fn nested(comptime t: T, x: u32) u32 {
+    return t.s.a + t.k + x + 1;
+}
+pub fn main() !void {
+    var x: u32 = 1;
+    _ = &x;
+    const s: S = .{ .a = 5, .c = 1 };
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {d} {d}\n", .{ Gen(s).get(), field(s, x), payload(.{ .b = 6 }, x), nested(.{ .s = s, .k = 7 }, x) });
+}
+#}
+#update {
+edit the functions which had arguments of the old type#}
+#check stdout {
+5 7 8 14
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const S = struct { a: u32 };
+const U = union(enum) { b: u32 };
+const T = struct { s: S, k: comptime_int };
+fn Gen(comptime s: S) type {
+    return struct {
+        fn get() u32 {
+            return s.a;
+        }
+    };
+}
+noinline fn field(comptime s: S, x: u32) u32 {
+    return s.a + x;
+}
+noinline fn payload(comptime u: U, x: u32) u32 {
+    return switch (u) {
+        inline else => |v| v + x,
+    };
+}
+noinline fn nested(comptime t: T, x: u32) u32 {
+    return t.s.a + t.k + x;
+}
+pub fn main() !void {
+    var x: u32 = 1;
+    _ = &x;
+    const s: S = .{ .a = 5 };
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {d} {d}\n", .{ Gen(s).get(), field(s, x), payload(.{ .b = 6 }, x), nested(.{ .s = s, .k = 7 }, x) });
+}
+#}
+#update {
+remove fields#}
+#check stdout {
+5 6 7 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const S = struct { a: u16 };
+const U = union(enum) { b: u16 };
+const T = struct { s: S, k: comptime_int };
+fn Gen(comptime s: S) type {
+    return struct {
+        fn get() u32 {
+            return s.a;
+        }
+    };
+}
+noinline fn field(comptime s: S, x: u32) u32 {
+    return s.a + x;
+}
+noinline fn payload(comptime u: U, x: u32) u32 {
+    return switch (u) {
+        inline else => |v| v + x,
+    };
+}
+noinline fn nested(comptime t: T, x: u32) u32 {
+    return t.s.a + t.k + x;
+}
+pub fn main() !void {
+    var x: u32 = 1;
+    _ = &x;
+    const s: S = .{ .a = 5 };
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {d} {d}\n", .{ Gen(s).get(), field(s, x), payload(.{ .b = 6 }, x), nested(.{ .s = s, .k = 7 }, x) });
+}
+#}
+#update {
+change the type of the fields#}
+#check stdout {
+5 6 7 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const S = struct { a: comptime_int };
+const U = union(enum) { b: u16 };
+const T = struct { s: S, k: comptime_int };
+fn Gen(comptime s: S) type {
+    return struct {
+        fn get() u32 {
+            return s.a;
+        }
+    };
+}
+noinline fn field(comptime s: S, x: u32) u32 {
+    return s.a + x;
+}
+noinline fn payload(comptime u: U, x: u32) u32 {
+    return switch (u) {
+        inline else => |v| v + x,
+    };
+}
+noinline fn nested(comptime t: T, x: u32) u32 {
+    return t.s.a + t.k + x;
+}
+pub fn main() !void {
+    var x: u32 = 1;
+    _ = &x;
+    const s: S = .{ .a = 5 };
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {d} {d}\n", .{ Gen(s).get(), field(s, x), payload(.{ .b = 6 }, x), nested(.{ .s = s, .k = 7 }, x) });
+}
+#}
+#update {
+make it comptime-only#}
+#check stdout {
+5 6 7 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const S = struct { a: u8, d: bool = true };
+const U = union(enum) { b: u16, e: void };
+const T = struct { s: S, k: comptime_int };
+fn Gen(comptime s: S) type {
+    return struct {
+        fn get() u32 {
+            return s.a;
+        }
+    };
+}
+noinline fn field(comptime s: S, x: u32) u32 {
+    return s.a + x;
+}
+noinline fn payload(comptime u: U, x: u32) u32 {
+    return switch (u) {
+        inline else => |v| v + x,
+    };
+}
+noinline fn nested(comptime t: T, x: u32) u32 {
+    return t.s.a + t.k + x;
+}
+pub fn main() !void {
+    var x: u32 = 1;
+    _ = &x;
+    const s: S = .{ .a = 5 };
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {d} {d}\n", .{ Gen(s).get(), field(s, x), payload(.{ .b = 6 }, x), nested(.{ .s = s, .k = 7 }, x) });
+}
+#}
+#update {
+make it a runtime type again#}
+#check stdout {
+5 6 7 13
+#}

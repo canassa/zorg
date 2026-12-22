@@ -2350,11 +2350,12 @@ fn finishDeferredFuncBody(pt: Zcu.PerThread, func_index: InternPool.Index) (Allo
 }
 
 /// Signals the dependers of `func_index`'s inlinable AIR, whose hash was `old_air_hash` before
-/// the function was analyzed again, mirroring its IES: they are outdated if the AIR changed.
+/// the function was analyzed again, mirroring its IES: they are outdated if the AIR changed, or
+/// if the code generated from it may have (see `Zcu.inline_context_generation`).
 fn signalFuncAir(pt: Zcu.PerThread, func_index: InternPool.Index, old_air_hash: ?u64) Allocator.Error!void {
     const zcu = pt.zcu;
     const new_air_hash: ?u64 = if (zcu.inline_cache.get(func_index)) |cached| cached.hash else null;
-    if (old_air_hash != new_air_hash) {
+    if (old_air_hash != new_air_hash or zcu.inline_context_generation == zcu.generation) {
         try zcu.markDependeeOutdated(.marked_po, .{ .func_air = func_index });
     } else {
         try zcu.markPoDependeeUpToDate(.{ .func_air = func_index });
@@ -2436,7 +2437,9 @@ fn inlineCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, mode:
         zcu.inline_depth += 1;
         defer zcu.inline_depth -= 1;
         for (callees) |callee| {
-            if (callee == func_index or zcu.inline_cache.contains(callee)) continue;
+            if (callee == func_index) continue;
+            // In an incremental update the cached AIR may be from before the update.
+            if (!comp.config.incremental and zcu.inline_cache.contains(callee)) continue;
             pt.ensureFuncBodyUpToDate(callee, &reason) catch |err| switch (err) {
                 // The callee's own analysis reports it.
                 error.AnalysisFail => {},

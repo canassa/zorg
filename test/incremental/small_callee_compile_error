@@ -1,0 +1,118 @@
+#exe {
+-fauto-inline
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d}\n", .{caller(7)});
+}
+fn caller(x: u32) u32 {
+    return helper(x) + helper(x + 1);
+}
+fn helper(x: u32) u32 {
+    return inner(x) * 2;
+}
+fn inner(x: u32) u32 {
+    return x + 1;
+}
+#}
+#update
+#check stdout {
+34
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d}\n", .{caller(7)});
+}
+fn caller(x: u32) u32 {
+    return helper(x) + helper(x + 1);
+}
+fn helper(x: u32) u32 {
+    return inner(x) * 2;
+}
+fn inner(_: u32) u32 {
+    @compileError("broken inner callee");
+}
+#}
+#update {
+introduce a compile error in the inner callee#}
+#check errors {
+main.zig:14:5: error: broken inner callee
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d}\n", .{caller(7)});
+}
+fn caller(x: u32) u32 {
+    return helper(x) + helper(x + 1);
+}
+fn helper(x: u32) u32 {
+    return inner(x) * 2;
+}
+fn inner(x: u32) u32 {
+    return x + 3;
+}
+#}
+#update {
+fix the error with another body#}
+#check stdout {
+42
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d}\n", .{caller(7)});
+}
+fn caller(x: u32) u32 {
+    return helper(x) + helper(x + 1) + missing;
+}
+fn helper(x: u32) u32 {
+    return inner(x) * 3;
+}
+fn inner(x: u32) u32 {
+    return x + 3;
+}
+#}
+#update {
+introduce a compile error in the caller, and change the callee#}
+#check errors {
+main.zig:8:40: error: use of undeclared identifier 'missing'
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d}\n", .{caller(7)});
+}
+fn caller(x: u32) u32 {
+    return helper(x) + helper(x + 1);
+}
+fn helper(x: u32) u32 {
+    return inner(x) * 3;
+}
+fn inner(x: u32) u32 {
+    return x + 3;
+}
+#}
+#update {
+fix the caller#}
+#check stdout {
+63
+#}

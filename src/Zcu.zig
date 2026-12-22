@@ -356,6 +356,10 @@ inline_depth: u32 = 0,
 /// Functions whose inlining and codegen wait until analysis is back at its root, where their
 /// callees can be analyzed first (see `Zcu.PerThread.analyzeFuncBody`). In analysis order.
 inline_deferred: std.ArrayList(DeferredFuncBody) = .empty,
+/// The last `generation` in which a type layout or the type of a `Nav` was outdated. Either can change
+/// the code generated from AIR that is itself unchanged, for example a field offset, and the callers
+/// that hold a copy of the AIR have no dependency on it.
+inline_context_generation: ?u32 = null,
 /// Populated with `--debug-inline-stats`.
 inline_stats: if (build_options.enable_debug_extensions) Air.Inline.Stats else void =
     if (build_options.enable_debug_extensions) .{} else {},
@@ -3248,6 +3252,10 @@ pub fn markDependeeOutdated(
 ) !void {
     const gpa = zcu.comp.gpa;
     deps_log.debug("outdated dependee: {f}", .{zcu.fmtDependee(dependee)});
+    switch (dependee) {
+        .type_layout, .nav_ty => zcu.inline_context_generation = zcu.generation,
+        else => {},
+    }
     var it = zcu.intern_pool.dependencyIterator(dependee);
     if (std.debug.runtime_safety) zcu.outdated_lock.lockUncancelable(zcu.comp.io);
     defer if (std.debug.runtime_safety) zcu.outdated_lock.unlock(zcu.comp.io);

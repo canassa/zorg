@@ -1,4 +1,5 @@
 #exe {
+-fauto-inline
 -Mroot=main.zig
 #}
 

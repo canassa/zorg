@@ -1,0 +1,122 @@
+#exe {
+-fauto-inline
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d}\n", .{caller(7)});
+}
+fn caller(x: u32) u32 {
+    return helper(x) + helper(x + 1);
+}
+fn helper(x: u32) u32 {
+    return x ^ 1;
+}
+#}
+#update
+#check stdout {
+15
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d}\n", .{caller(7)});
+}
+fn caller(x: u32) u32 {
+    return helper(x) + helper(x + 1);
+}
+fn helper(x: u32) u32 {
+    var h = x;
+    h = (h ^ (h >> 1)) *% 3;
+    h = (h ^ (h >> 2)) *% 5;
+    h = (h ^ (h >> 3)) *% 7;
+    h = (h ^ (h >> 4)) *% 9;
+    h = (h ^ (h >> 5)) *% 11;
+    h = (h ^ (h >> 6)) *% 13;
+    h = (h ^ (h >> 7)) *% 15;
+    h = (h ^ (h >> 8)) *% 17;
+    h = (h ^ (h >> 9)) *% 19;
+    h = (h ^ (h >> 10)) *% 21;
+    h = (h ^ (h >> 11)) *% 23;
+    h = (h ^ (h >> 12)) *% 25;
+    h = (h ^ (h >> 13)) *% 27;
+    h = (h ^ (h >> 14)) *% 29;
+    h = (h ^ (h >> 15)) *% 31;
+    return h % 1000;
+}
+#}
+#update {
+add straight code past the limit#}
+#check stdout {
+1086
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d}\n", .{caller(7)});
+}
+fn caller(x: u32) u32 {
+    return helper(x) + helper(x + 1);
+}
+fn helper(x: u32) u32 {
+    return x ^ 16;
+}
+#}
+#update {
+make the callee small again#}
+#check stdout {
+47
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d}\n", .{caller(7)});
+}
+fn caller(x: u32) u32 {
+    return helper(x) + helper(x + 1);
+}
+fn helper(x: u32) u32 {
+    return big(x) + 1;
+}
+noinline fn big(x: u32) u32 {
+    return x * 10;
+}
+#}
+#update {
+call a noinline function in the callee#}
+#check stdout {
+152
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d}\n", .{caller(7)});
+}
+fn caller(x: u32) u32 {
+    return helper(x) + helper(x + 1);
+}
+fn helper(x: u32) u32 {
+    return x ^ 32;
+}
+#}
+#update {
+stop calling it#}
+#check stdout {
+79
+#}

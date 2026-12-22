@@ -164,7 +164,7 @@ pub fn declareValueLayoutDependencies(sema: *Sema, val: InternPool.Index, src: L
         }
         try sema.ensureLayoutResolved(.fromInterned(ty), src, .constant);
     }
-    if (range.len > 0 and !skipped and Zcu.value_layout_deps.isStale(&zcu.intern_pool, val)) {
+    if (range.len > 0 and !skipped and try Zcu.value_layout_deps.isStale(zcu.gpa, &zcu.intern_pool, &cache.fresh, val)) {
         // The value cannot exist anymore, so nothing references this unit.
         return sema.failTransitive(.{ .stale_value = val });
     }

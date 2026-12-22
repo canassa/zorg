@@ -1,0 +1,444 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn p(comptime fmt: []const u8, args: anytype) void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt ++ "\n", args) catch {};
+}
+pub fn main() void {
+    @import("default_ref_var_ptr.zig").go();
+    @import("default_len_var_ptr.zig").go();
+    @import("field_ptr_self_var_ptr.zig").go();
+    @import("mutual_ptr_var_ptr.zig").go();
+    @import("mutual_ptr_const_var_ptr.zig").go();
+    @import("one_way_len_var_ptr.zig").go();
+    @import("one_way_len_ptr_var_ptr.zig").go();
+    @import("len_undef_ptr_var_ptr.zig").go();
+    @import("len_empty_arr_var_ptr.zig").go();
+    @import("len_table_var_ptr.zig").go();
+    @import("len_inline_fn_var_ptr.zig").go();
+}
+#}
+
+#write default_ref_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u8;
+const S = struct { a: A, z: u32 = 7, me: ?*const S = &S.d, pub var d: S = .{ .a = undefined, .z = 7 }; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write default_len_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u8;
+const S = struct { a: A, z: u32 = 7, me: usize = n(&S.d), pub var d: S = .{ .a = undefined, .z = 7 }; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write field_ptr_self_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u8;
+const S = struct { a: A, z: u32 = 7, me: ?*const S = null, pub const q = &S.d; pub var d: S = .{ .a = undefined, .z = 7 }; };
+const w = S.q;
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(w) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write mutual_ptr_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u8;
+const S = struct { a: A, t: ?*const T = &T.d, z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const T = struct { b: A = undefined, s: ?*const S = &S.d, pub var d: T = .{}; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write mutual_ptr_const_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u8;
+const S = struct { a: A, t: ?*const T = tp, z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const T = struct { b: A = undefined, s: ?*const S = sp, pub const d: T = .{}; };
+const tp = &T.d;
+const sp = &S.d;
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write one_way_len_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u8;
+const S = struct { a: A, x: [n(&T.d)]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const T = struct { b: A = undefined, s: ?*const S = null, pub var d: T = .{}; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write one_way_len_ptr_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u8;
+const S = struct { a: A, x: [n(T.d.s)]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const T = struct { b: A = undefined, s: ?*const S = null, pub const d: T = .{}; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write len_undef_ptr_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u8;
+const S = struct { a: A, x: [n(@as(?*const S, null))]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const e: [0]S = .{};
+const l = n(e);
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write len_empty_arr_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u8;
+const S = struct { a: A, x: [n(es)]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const es: []const *const S = &.{};
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write len_table_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u8;
+const S = struct { a: A, x: [n(tab)]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const Row = struct { s: ?*const S, k: u8 };
+const tab = [_]Row{ .{ .s = null, .k = 1 }, .{ .s = null, .k = 2 } };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write len_inline_fn_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u8;
+const S = struct { a: A, x: [l()]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+inline fn l() usize { return n(&T.d); }
+const T = struct { b: A = undefined, s: ?*const S = null, pub var d: T = .{}; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#update
+#check stdout {
+7
+16 8 7
+7
+16 8 7
+7
+16 8 7
+7
+16 8 7
+7
+16 8 7
+7
+8 0 7
+7
+8 0 7
+7
+8 0 7
+7
+8 0 7
+7
+8 0 7
+7
+8 0 7
+#}
+
+#write default_ref_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = [4]u64;
+const S = struct { a: A, z: u32 = 7, me: ?*const S = &S.d, pub var d: S = .{ .a = undefined, .z = 7 }; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write default_len_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = [4]u64;
+const S = struct { a: A, z: u32 = 7, me: usize = n(&S.d), pub var d: S = .{ .a = undefined, .z = 7 }; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write field_ptr_self_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = [4]u64;
+const S = struct { a: A, z: u32 = 7, me: ?*const S = null, pub const q = &S.d; pub var d: S = .{ .a = undefined, .z = 7 }; };
+const w = S.q;
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(w) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write mutual_ptr_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = [4]u64;
+const S = struct { a: A, t: ?*const T = &T.d, z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const T = struct { b: A = undefined, s: ?*const S = &S.d, pub var d: T = .{}; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write mutual_ptr_const_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = [4]u64;
+const S = struct { a: A, t: ?*const T = tp, z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const T = struct { b: A = undefined, s: ?*const S = sp, pub const d: T = .{}; };
+const tp = &T.d;
+const sp = &S.d;
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write one_way_len_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = [4]u64;
+const S = struct { a: A, x: [n(&T.d)]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const T = struct { b: A = undefined, s: ?*const S = null, pub var d: T = .{}; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write one_way_len_ptr_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = [4]u64;
+const S = struct { a: A, x: [n(T.d.s)]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const T = struct { b: A = undefined, s: ?*const S = null, pub const d: T = .{}; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write len_undef_ptr_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = [4]u64;
+const S = struct { a: A, x: [n(@as(?*const S, null))]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const e: [0]S = .{};
+const l = n(e);
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write len_empty_arr_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = [4]u64;
+const S = struct { a: A, x: [n(es)]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const es: []const *const S = &.{};
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write len_table_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = [4]u64;
+const S = struct { a: A, x: [n(tab)]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const Row = struct { s: ?*const S, k: u8 };
+const tab = [_]Row{ .{ .s = null, .k = 1 }, .{ .s = null, .k = 2 } };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write len_inline_fn_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = [4]u64;
+const S = struct { a: A, x: [l()]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+inline fn l() usize { return n(&T.d); }
+const T = struct { b: A = undefined, s: ?*const S = null, pub var d: T = .{}; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#update {
+change#}
+#check stdout {
+7
+48 40 7
+7
+48 40 7
+7
+48 40 7
+7
+48 40 7
+7
+48 40 7
+7
+40 32 7
+7
+40 32 7
+7
+40 32 7
+7
+40 32 7
+7
+40 32 7
+7
+40 32 7
+#}
+
+#write default_ref_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u0;
+const S = struct { a: A, z: u32 = 7, me: ?*const S = &S.d, pub var d: S = .{ .a = undefined, .z = 7 }; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write default_len_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u0;
+const S = struct { a: A, z: u32 = 7, me: usize = n(&S.d), pub var d: S = .{ .a = undefined, .z = 7 }; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write field_ptr_self_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u0;
+const S = struct { a: A, z: u32 = 7, me: ?*const S = null, pub const q = &S.d; pub var d: S = .{ .a = undefined, .z = 7 }; };
+const w = S.q;
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(w) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write mutual_ptr_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u0;
+const S = struct { a: A, t: ?*const T = &T.d, z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const T = struct { b: A = undefined, s: ?*const S = &S.d, pub var d: T = .{}; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write mutual_ptr_const_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u0;
+const S = struct { a: A, t: ?*const T = tp, z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const T = struct { b: A = undefined, s: ?*const S = sp, pub const d: T = .{}; };
+const tp = &T.d;
+const sp = &S.d;
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write one_way_len_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u0;
+const S = struct { a: A, x: [n(&T.d)]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const T = struct { b: A = undefined, s: ?*const S = null, pub var d: T = .{}; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write one_way_len_ptr_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u0;
+const S = struct { a: A, x: [n(T.d.s)]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const T = struct { b: A = undefined, s: ?*const S = null, pub const d: T = .{}; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write len_undef_ptr_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u0;
+const S = struct { a: A, x: [n(@as(?*const S, null))]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const e: [0]S = .{};
+const l = n(e);
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write len_empty_arr_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u0;
+const S = struct { a: A, x: [n(es)]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const es: []const *const S = &.{};
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write len_table_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u0;
+const S = struct { a: A, x: [n(tab)]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+const Row = struct { s: ?*const S, k: u8 };
+const tab = [_]Row{ .{ .s = null, .k = 1 }, .{ .s = null, .k = 2 } };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#write len_inline_fn_var_ptr.zig {
+const p = @import("main.zig").p;
+fn n(x: anytype) usize { _ = x; return 3; }
+const A = u0;
+const S = struct { a: A, x: [l()]u8 = @splat(1), z: u32 = 7, pub var d: S = .{ .a = undefined, .z = 7 }; };
+inline fn l() usize { return n(&T.d); }
+const T = struct { b: A = undefined, s: ?*const S = null, pub var d: T = .{}; };
+pub fn go() void { p("{d}", .{S.d.z}); p("{d} {d} {d}", .{ @sizeOf(S), @offsetOf(S, "z"), use(&S.d) }); }
+fn use(s: *const S) u32 { return s.z; }
+#}
+
+#update {
+change again#}
+#check stdout {
+7
+16 8 7
+7
+16 8 7
+7
+16 8 7
+7
+16 8 7
+7
+16 8 7
+7
+8 0 7
+7
+8 0 7
+7
+8 0 7
+7
+8 0 7
+7
+8 0 7
+7
+8 0 7
+#}

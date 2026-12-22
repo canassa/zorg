@@ -1,0 +1,138 @@
+#exe {
+-fauto-inline
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d} {d} {d}\n", .{ before(7), user(7), after(7) });
+}
+noinline fn before(x: u32) u32 {
+    return x;
+}
+fn helper(x: u32) u32 {
+    return x * factor;
+}
+const factor = 2;
+noinline fn user(x: u32) u32 {
+    return helper(x) + 1;
+}
+noinline fn after(x: u32) u32 {
+    return x;
+}
+#}
+#update
+#check stdout {
+7 15 7
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d} {d} {d}\n", .{ before(7), user(7), after(7) });
+}
+noinline fn before(x: u32) u32 {
+    return helper(x);
+}
+fn helper(x: u32) u32 {
+    return x * factor;
+}
+const factor = 3;
+noinline fn user(x: u32) u32 {
+    return helper(x) + 1;
+}
+noinline fn after(x: u32) u32 {
+    return helper(x) + 2;
+}
+#}
+#update {
+call the callee from more functions, and change what it returns#}
+#check stdout {
+21 22 23
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d} {d} {d}\n", .{ before(7), user(7), after(7) });
+}
+noinline fn before(x: u32) u32 {
+    return helper(x);
+}
+fn helper(x: u32) u32 {
+    return x * factor;
+}
+const factor = 4;
+noinline fn user(x: u32) u32 {
+    return helper(x) + 1;
+}
+noinline fn after(x: u32) u32 {
+    return helper(x) + 2;
+}
+#}
+#update {
+change only what the callee returns#}
+#check stdout {
+28 29 30
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d} {d} {d}\n", .{ before(7), user(7), after(7) });
+}
+noinline fn before(x: u32) u32 {
+    return helper(x);
+}
+fn helper(x: u32) u32 {
+    return x * factor;
+}
+const factor = 5;
+noinline fn user(x: u32) u32 {
+    return helper(x) + 1;
+}
+noinline fn after(x: u32) u32 {
+    return x;
+}
+#}
+#update {
+stop calling it in one function#}
+#check stdout {
+35 36 7
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout_writer.interface.print("{d} {d} {d}\n", .{ before(7), user(7), after(7) });
+}
+noinline fn before(x: u32) u32 {
+    return helper(x) + 3;
+}
+fn helper(x: u32) u32 {
+    return x * factor;
+}
+const factor = 6;
+noinline fn user(x: u32) u32 {
+    return helper(x) + 1;
+}
+noinline fn after(x: u32) u32 {
+    return helper(x);
+}
+#}
+#update {
+call it there again#}
+#check stdout {
+45 43 42
+#}

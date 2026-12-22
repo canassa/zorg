@@ -13,7 +13,8 @@ pub fn build(b: *std.Build) void {
     if (target.result.ofmt != .elf) return;
 
     for ([_]struct { std.builtin.Optimize, ?bool, bool }{
-        .{ .debug, null, false },
+        // Only the x86_64 backend writes the debug info that this needs.
+        .{ .debug, null, target.result.cpu.arch == .x86_64 },
         .{ .debug, true, true },
         .{ .debug, false, false },
         .{ .safe, null, true },

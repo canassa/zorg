@@ -1,4 +1,5 @@
 #exe {
+-fno-auto-inline
 --name types
 -Mroot=types.zig
 #}

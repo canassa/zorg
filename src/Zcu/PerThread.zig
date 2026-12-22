@@ -2405,9 +2405,7 @@ fn finishFuncBody(pt: Zcu.PerThread, func_index: InternPool.Index, air_arg: Air,
 
 /// How `Air.Inline` should run on the functions of `nav`'s module, or `null` if it should not.
 fn inlineMode(pt: Zcu.PerThread, nav: InternPool.Nav.Index) ?Air.Inline.Mode {
-    const zcu = pt.zcu;
-    if (!codegen.wantsInlining(pt, nav)) return null;
-    return .init(zcu.comp.auto_inline, zcu.navFileScope(nav).mod.?.optimize_mode);
+    return .init(pt.zcu, pt.zcu.navFileScope(nav).mod.?);
 }
 
 /// The deepest that `inlineCalls` analyzes callees ahead of their callers, which bounds its

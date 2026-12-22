@@ -1,4 +1,5 @@
 #exe {
+-fno-auto-inline
 --name strings
 -Mroot=strings.zig
 #}

@@ -5,6 +5,7 @@ implement inline line info in lldb
 #skip x86_64-linux-none-incremental-selfhosted-new-pic
 
 #exe {
+-fno-auto-inline
 --name inline_call
 --dep module -Mroot=root0.zig
 -Mmodule=mod0.zig

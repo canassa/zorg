@@ -176728,7 +176728,12 @@ fn placeDyingArgs(
             const tracking = &cg.inst_tracking.values()[tracking_index];
             const src = tracking.short;
             const dst: MCValue = switch (src) {
-                else => unreachable,
+                // Clearing its parameter register needed a scratch register and spilled it.
+                else => {
+                    _ = moves.swapRemove(move_index);
+                    progress = true;
+                    continue;
+                },
                 .register => |src_reg| .{ .register = switch (src_reg.class()) {
                     .general_purpose => move.dst.register.toSize(src_reg.size(), cg.target),
                     else => move.dst.register,

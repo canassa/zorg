@@ -7229,8 +7229,9 @@ fn uavMapIndex(
     } else {
         const node = uav_gop.value_ptr.lsi.index().ptr(elf).node.unwrap().?;
         if (uav_gop.value_ptr.generation != zcu.generation) {
+            const generation = uav_gop.value_ptr.generation;
             uav_gop.value_ptr.generation = zcu.generation;
-            if (Zcu.value_layout_deps.dependsOnLayout(&zcu.intern_pool, uav_val)) {
+            if (zcu.layout_changes.affect(zcu.comp.io, &zcu.intern_pool, uav_val, generation)) {
                 // A type layout may have changed since. Everything which uses this UAV depends on the
                 // same layouts, so if one did change then we are certain to get here.
                 try node.moved(gpa, &elf.mf); // see assert at end of `genUav`

@@ -5585,7 +5585,7 @@ pub fn uavSymbol(
     // the same layouts, so if one did change then we are certain to get here.
     const generation = &coff.uavs.values()[@backingInt(umi)].generation;
     const outdated = generation.* != zcu.generation and
-        Zcu.value_layout_deps.dependsOnLayout(&zcu.intern_pool, uav_val);
+        zcu.layout_changes.affect(zcu.comp.io, &zcu.intern_pool, uav_val, generation.*);
     generation.* = zcu.generation;
     const need_update: bool = outdated or update: {
         const existing_ni = si.get(coff).ni.unwrap() orelse break :update true;

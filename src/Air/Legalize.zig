@@ -263,6 +263,15 @@ pub const Feature = enum {
     /// a splat, which is then replaced by its scalar as `unsplat_shift_rhs` does. The backend
     /// lowers these operations on the whole vector.
     keep_simd_int_vectors,
+    /// Exempts these operations on vectors of 128 bits from scalarization:
+    /// * shifts of all elements by the same constant, for integers of 16, 32 and 64 bits, except the
+    ///   right shift of signed integers of 64 bits
+    /// * comparisons of integers of 8, 16, 32 and 64 bits, and of floats of 32 and 64 bits
+    /// * `select` with a constant condition, for elements of 32 and 64 bits
+    keep_vector_ops_128,
+    /// `keep_vector_ops_128` for vectors of 256 bits. Also exempts shifts by a vector, constant or
+    /// not, for vectors of both sizes and elements of 32 and 64 bits, with the same exception.
+    keep_vector_ops_256,
 
     fn scalarize(tag: Air.Inst.Tag) Feature {
         return switch (tag) {
@@ -625,7 +634,9 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                             }
                         }
                     }
-                    if (l.features.has(comptime .scalarize(air_tag))) {
+                    if (l.features.has(comptime .scalarize(air_tag)) and
+                        (air_tag == .shl_sat or !l.keepVectorShift(air_tag, l.typeOf(bin_op.lhs), bin_op.rhs)))
+                    {
                         continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .bin_op));
                     }
                 }
@@ -909,11 +920,11 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             inline .cmp_vector, .cmp_vector_optimized => |air_tag| {
                 const ty_pl = l.air_instructions.items(.data)[@backingInt(inst)].ty_pl;
                 const payload = l.extraData(Air.VectorCmp, ty_pl.payload).data;
-                switch (l.wantScalarizeOrSoftFloat(air_tag, l.typeOf(payload.lhs))) {
+                if (!l.keepVectorCompare(l.typeOf(payload.lhs))) switch (l.wantScalarizeOrSoftFloat(air_tag, l.typeOf(payload.lhs))) {
                     .none => {},
                     .scalarize => continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .cmp_vector)),
                     .soft_float => unreachable, // the operand is not a scalar
-                }
+                };
             },
             .cond_br => {
                 const pl_op = l.air_instructions.items(.data)[@backingInt(inst)].pl_op;
@@ -1093,11 +1104,11 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .select => {
                 const pl_op = l.air_instructions.items(.data)[@backingInt(inst)].pl_op;
                 const bin = l.extraData(Air.Bin, pl_op.payload).data;
-                switch (l.wantScalarizeOrSoftFloat(.select, l.typeOf(bin.lhs))) {
+                if (!l.keepConstantSelect(l.typeOf(bin.lhs), pl_op.operand)) switch (l.wantScalarizeOrSoftFloat(.select, l.typeOf(bin.lhs))) {
                     .none => {},
                     .scalarize => continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .select)),
                     .soft_float => unreachable, // the operand is not a scalar
-                }
+                };
             },
             .memset,
             .memset_safe,
@@ -4273,6 +4284,64 @@ fn keepSimdIntVector(l: *const Legalize, ty: Type) bool {
             64, 128 => true,
             else => false,
         },
+        else => false,
+    };
+}
+
+fn keepVectorOps(l: *const Legalize, ty: Type) bool {
+    if (!l.features.hasAny(&.{ .keep_vector_ops_128, .keep_vector_ops_256 })) return false;
+    const zcu = l.pt.zcu;
+    return switch (ty.vectorLen(zcu) * ty.childType(zcu).bitSize(zcu)) {
+        128 => l.features.has(.keep_vector_ops_128),
+        256 => l.features.has(.keep_vector_ops_256),
+        else => false,
+    };
+}
+
+/// Whether `keep_vector_ops_128` or `_256` exempts the shift of a vector of type `ty` by `rhs`.
+fn keepVectorShift(l: *const Legalize, tag: Air.Inst.Tag, ty: Type, rhs: Air.Inst.Ref) bool {
+    if (!l.keepVectorOps(ty)) return false;
+    const zcu = l.pt.zcu;
+    const elem_ty = ty.childType(zcu);
+    if (!elem_ty.isInt(zcu)) return false;
+    const info = elem_ty.intInfo(zcu);
+    switch (info.bits) {
+        16, 32 => {},
+        64 => if (info.signedness == .signed and (tag == .shr or tag == .shr_exact)) return false,
+        else => return false,
+    }
+    if (rhs.toInterned()) |amounts| if (Value.fromInterned(amounts).isUndef(zcu)) return false;
+    if (info.bits != 16 and l.features.has(.keep_vector_ops_256)) return true;
+    return switch (zcu.intern_pool.indexToKey(rhs.toInterned() orelse return false)) {
+        else => false,
+        .aggregate => |aggregate| switch (aggregate.storage) {
+            else => false,
+            .repeated_elem => |elem| !Value.fromInterned(elem).isUndef(zcu),
+        },
+    };
+}
+
+/// Whether `keep_vector_ops_128` or `_256` exempts the comparison of vectors of type `ty`.
+fn keepVectorCompare(l: *const Legalize, ty: Type) bool {
+    if (!l.keepVectorOps(ty)) return false;
+    const zcu = l.pt.zcu;
+    const elem_ty = ty.childType(zcu);
+    return switch (elem_ty.bitSize(zcu)) {
+        8, 16 => elem_ty.isInt(zcu),
+        32, 64 => elem_ty.isInt(zcu) or elem_ty.isRuntimeFloat(),
+        else => false,
+    };
+}
+
+/// Whether `keep_vector_ops_128` or `_256` exempts the `select` of a vector of type `ty` by `cond`.
+fn keepConstantSelect(l: *const Legalize, ty: Type, cond: Air.Inst.Ref) bool {
+    const zcu = l.pt.zcu;
+    const cond_val: Value = .fromInterned(cond.toInterned() orelse return false);
+    if (cond_val.isUndef(zcu) or !l.keepVectorOps(ty)) return false;
+    const elem_ty = ty.childType(zcu);
+    if (!elem_ty.isInt(zcu) and !elem_ty.isRuntimeFloat()) return false;
+    return switch (elem_ty.bitSize(zcu)) {
+        32, 64 => true,
         else => false,
     };
 }

@@ -1,0 +1,37 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Tag = enum(u128) { first = 5, second = 1 << 90, last = 9 };
+var tag: Tag = .last;
+
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{s}\n", .{@tagName(tag)}) catch {};
+}
+#}
+#update
+#check stdout {
+last
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Tag = enum(u128) { first = 5, second = 1 << 90, third = 3 << 100, last = 9 };
+var tag: Tag = .third;
+
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{s}\n", .{@tagName(tag)}) catch {};
+}
+#}
+#update
+#check stdout {
+third
+#}

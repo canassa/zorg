@@ -174678,10 +174678,15 @@ pub fn spillEflagsIfOccupied(self: *CodeGen) !void {
     }
 }
 
-pub fn spillCallerPreservedRegs(self: *CodeGen, cc: std.lang.CallingConvention.Tag, ignore_reg: Register) !void {
+pub fn spillCallerPreservedRegs(
+    self: *CodeGen,
+    cc: std.lang.CallingConvention.Tag,
+    ignore_reg: Register,
+    ignore_set: RegisterManager.RegisterBitSet,
+) !void {
     switch (cc) {
         inline .auto, .x86_64_sysv, .x86_64_win => |tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg|
-            if (reg != ignore_reg) try self.register_manager.getKnownReg(reg, null),
+            if (reg != ignore_reg and !isRegInSet(ignore_set, reg)) try self.register_manager.getKnownReg(reg, null),
         else => unreachable,
     }
 }
@@ -176583,7 +176588,7 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier, 
     defer allocator.free(arg_vals);
     for (arg_vals, arg_refs) |*arg_val, arg_ref| arg_val.* = .{ .air_ref = arg_ref };
 
-    const ret = try cg.genCall(.{ .air = call.callee }, arg_tys, arg_vals, opts);
+    const ret = try cg.genCall(.{ .air = call.callee }, arg_tys, arg_vals, opts, inst);
 
     var bt = cg.liveness.iterateBigTomb(inst);
     try cg.feed(&bt, call.callee);
@@ -176593,6 +176598,102 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier, 
     return cg.finishAirResult(inst, result);
 }
 
+fn isRegInSet(set: RegisterManager.RegisterBitSet, reg: Register) bool {
+    return set.isSet(RegisterManager.indexOfRegIntoTracked(reg) orelse return false);
+}
+
+/// Moves the arguments that die at the call `inst` and are in registers to their parameter
+/// registers, so that they need not be spilled and reloaded. Returns the registers they are in.
+fn placeDyingArgs(
+    cg: *CodeGen,
+    inst: Air.Inst.Index,
+    dst_args: []const MCValue,
+) !RegisterManager.RegisterBitSet {
+    var placed_regs: RegisterManager.RegisterBitSet = .empty;
+    const call = cg.air.unwrapCall(inst);
+
+    const Move = struct { inst: Air.Inst.Index, dst: MCValue };
+    var moves_buf: [16]Move = undefined;
+    var moves: std.ArrayList(Move) = .initBuffer(&moves_buf);
+    var bt = cg.liveness.iterateBigTomb(inst);
+    _ = bt.feed();
+    for (call.args, dst_args[0..call.args.len], 0..) |arg_ref, dst_arg, arg_index| {
+        if (!bt.feed()) continue;
+        const arg_inst = arg_ref.toIndex() orelse continue;
+        const src_arg = cg.inst_tracking.get(arg_inst).?.short;
+        switch (dst_arg) {
+            .register => |dst_reg| if (src_arg != .register or
+                src_arg.register.class() != dst_reg.class()) continue,
+            .register_pair => if (src_arg != .register_pair) continue,
+            else => continue,
+        }
+        for (dst_arg.getRegs(), src_arg.getRegs()) |dst_reg, src_reg| {
+            if (dst_reg.class() != src_reg.class()) break;
+            if (!dst_reg.isClass(.general_purpose) and !dst_reg.isClass(.sse)) break;
+            if (dst_arg == .register_pair and !dst_reg.isClass(.general_purpose)) break;
+        } else {
+            if (call.callee == arg_ref) continue;
+            for (call.args, 0..) |other_ref, other_index| {
+                if (other_index != arg_index and other_ref == arg_ref) break;
+            } else moves.appendBounded(.{ .inst = arg_inst, .dst = dst_arg }) catch break;
+        }
+    }
+
+    // Each round places the arguments whose parameter registers no other pending argument is in.
+    // Arguments that wait for each other in a cycle are left to be spilled.
+    var progress = true;
+    while (progress) {
+        progress = false;
+        var move_index: usize = 0;
+        next_move: while (move_index < moves.items.len) {
+            const move = moves.items[move_index];
+            for (move.dst.getRegs()) |dst_reg| {
+                if (cg.register_manager.isRegFree(dst_reg)) continue;
+                const owner = cg.register_manager.registers[RegisterManager.indexOfRegIntoTracked(dst_reg).?];
+                if (owner == move.inst) continue;
+                for (moves.items) |other_move| if (owner == other_move.inst) {
+                    move_index += 1;
+                    continue :next_move;
+                };
+            }
+            for (move.dst.getRegs()) |dst_reg| {
+                if (cg.register_manager.isRegFree(dst_reg)) continue;
+                const tracked_index = RegisterManager.indexOfRegIntoTracked(dst_reg).?;
+                if (cg.register_manager.registers[tracked_index] != move.inst)
+                    try cg.register_manager.getRegIndex(tracked_index, null);
+            }
+            const tracking_index = cg.inst_tracking.getIndex(move.inst).?;
+            const tracking = &cg.inst_tracking.values()[tracking_index];
+            const src = tracking.short;
+            const dst: MCValue = switch (src) {
+                else => unreachable,
+                .register => |src_reg| .{ .register = switch (src_reg.class()) {
+                    .general_purpose => move.dst.register.toSize(src_reg.size(), cg.target),
+                    else => move.dst.register,
+                } },
+                .register_pair => move.dst,
+            };
+            try cg.genCopy(cg.typeOfIndex(move.inst), dst, src, .{});
+            for (src.getRegs()) |src_reg| cg.register_manager.freeReg(src_reg);
+            // A sibling branch resurrects the value where it died. Two values can die in the same
+            // parameter register, so that must be a slot, as if the value had been spilled.
+            if (tracking_index < cg.body_inst_tracking_start and tracking.long == .none)
+                tracking.long = .{ .reserved_frame = try cg.allocFrameIndex(.initSpill(
+                    cg.typeOfIndex(move.inst),
+                    cg.pt.zcu,
+                )) };
+            tracking.short = dst;
+            for (dst.getRegs()) |dst_reg| {
+                cg.register_manager.getRegAssumeFree(dst_reg, move.inst);
+                placed_regs.set(RegisterManager.indexOfRegIntoTracked(dst_reg).?);
+            }
+            _ = moves.swapRemove(move_index);
+            progress = true;
+        }
+    }
+    return placed_regs;
+}
+
 fn genCall(cg: *CodeGen, info: union(enum) {
     air: Air.Inst.Ref,
     extern_func: struct {
@@ -176600,7 +176701,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
         param_types: []const InternPool.Index,
         sym: []const u8,
     },
-}, arg_types: []const Type, args: []const MCValue, opts: CopyOptions) !MCValue {
+}, arg_types: []const Type, args: []const MCValue, opts: CopyOptions, maybe_inst: ?Air.Inst.Index) !MCValue {
     const pt = cg.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
@@ -176662,7 +176763,11 @@ fn genCall(cg: *CodeGen, info: union(enum) {
     }
 
     try cg.spillEflagsIfOccupied();
-    try cg.spillCallerPreservedRegs(fn_info.cc, call_info.err_ret_trace_reg);
+    const placed_regs: RegisterManager.RegisterBitSet = if (maybe_inst) |inst|
+        try cg.placeDyingArgs(inst, call_info.args)
+    else
+        .empty;
+    try cg.spillCallerPreservedRegs(fn_info.cc, call_info.err_ret_trace_reg, placed_regs);
 
     // set stack arguments first because this can clobber registers
     // also clobber spill arguments as we go
@@ -176674,11 +176779,11 @@ fn genCall(cg: *CodeGen, info: union(enum) {
     for (call_info.args, arg_types, args, frame_indices) |dst_arg, arg_ty, src_arg, *frame_index| switch (dst_arg) {
         .none => {},
         .register => |reg| {
-            try cg.register_manager.getReg(reg, null);
+            if (!isRegInSet(placed_regs, reg)) try cg.register_manager.getReg(reg, null);
             try reg_locks.append(allocator, cg.register_manager.lockReg(reg));
         },
         inline .register_pair, .register_triple, .register_quadruple => |regs| {
-            for (regs) |reg| try cg.register_manager.getReg(reg, null);
+            for (regs) |reg| if (!isRegInSet(placed_regs, reg)) try cg.register_manager.getReg(reg, null);
             try reg_locks.appendSlice(allocator, &cg.register_manager.lockRegs(regs.len, regs));
         },
         .register_mask => |reg_mask| {

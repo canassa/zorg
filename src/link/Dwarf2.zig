@@ -11,6 +11,8 @@ globals: std.array_hash_map.Auto(InternPool.Nav.Index, Global),
 funcs: std.array_hash_map.Auto(InternPool.Nav.Index, Func),
 decls: std.array_hash_map.Auto(InternPool.TrackedInst.Index, Decl),
 pending_decl: struct { di: Decl.Index, instance: Decl.Instance },
+/// Only used for incremental compilation.
+line_refs: LineRefs,
 
 debug_abbrev: Abbrev,
 debug_addr: Addr,
@@ -126,6 +128,10 @@ pub const Func = struct {
     fde_ni: link.MappedFile.Node.Index.Optional,
     debug_info_ni: link.MappedFile.Node.Index.Optional,
     debug_line_ni: link.MappedFile.Node.Index.Optional,
+    /// The offset of this function's length in the range list of its unit, once it has a range.
+    range_length_offset: ?u32,
+    /// Only populated for incremental compilation.
+    line_refs: std.ArrayList(LineRefs.Ref),
 
     pub const State = enum { unresolved, resolved };
 
@@ -727,9 +733,13 @@ pub const WipFunc = struct {
         info_writer: link.MappedFile.Node.Writer,
         info_func_length_offset: usize,
         line_writer: link.MappedFile.Node.Writer,
+        /// Points to the `Func` of the function being generated.
+        fi: Func.Index,
 
-        pub fn init(debug: *Debug, pt: Zcu.PerThread) void {
+        pub fn init(debug: *Debug, pt: Zcu.PerThread, fi: Func.Index) void {
             debug.pt = pt;
+            debug.fi = fi;
+            fi.get(debug.wip_func.dwarf).line_refs.clearRetainingCapacity();
             debug.is_empty = true;
             debug.blocks = .empty;
         }
@@ -819,30 +829,42 @@ pub const WipFunc = struct {
             const dl_nw = &debug.line_writer;
             const dl_w = &dl_nw.interface;
             try dl_w.writeByte(DW.LNS.extended_op);
+            try dl_w.writeUleb128(1 + @backingInt(dwarf.address_size));
+            try dl_w.writeByte(DW.LNE.set_address);
+            try dwarf.addrSym(dl_nw, debug.wip_func.func_si, 0);
+
+            const ui = dwarf.getUnit(zf.mod.?);
+            _, const fi = try ui.get(dwarf).getFile(zcu.gpa, ui, inst_info.file);
+            try dl_w.writeByte(DW.LNS.set_file);
+            try dl_w.writeUleb128(@backingInt(fi));
+
+            try dl_w.writeByte(DW.LNS.set_column);
+            try dl_w.writeUleb128(func.lbrace_column + 1);
+
             if (zcu.comp.config.incremental) {
-                try dl_w.writeUleb128(1 + dwarf.secOffsetSize());
-                try dl_w.writeByte(DW.LNE.ZIG_set_decl);
-                try dwarf.secOffset(dl_nw, debug.info_writer.ni, 0);
-
-                try dl_w.writeByte(DW.LNS.set_column);
-                try dl_w.writeUleb128(func.lbrace_column + 1);
-
+                try dl_w.writeByte(DW.LNS.advance_line);
+                try debug.lineRef(dl_nw, .{
+                    .offset = undefined,
+                    .kind = .advance_line,
+                    .decl = .{ .inst = ip.getNav(func.owner_nav).srcInst(ip), .line = decl.src_line },
+                    .from = null,
+                    .addend = 0,
+                });
                 try debug.advanceLineAndPc(func.lbrace_line, 0, false);
-            } else {
-                try dl_w.writeUleb128(1 + @backingInt(dwarf.address_size));
-                try dl_w.writeByte(DW.LNE.set_address);
-                try dwarf.addrSym(dl_nw, debug.wip_func.func_si, 0);
+            } else try debug.advanceLineAndPc(decl.src_line + func.lbrace_line, 0, false);
+        }
 
-                const ui = dwarf.getUnit(zf.mod.?);
-                _, const fi = try ui.get(dwarf).getFile(zcu.gpa, ui, inst_info.file);
-                try dl_w.writeByte(DW.LNS.set_file);
-                try dl_w.writeUleb128(@backingInt(fi));
-
-                try dl_w.writeByte(DW.LNS.set_column);
-                try dl_w.writeUleb128(func.lbrace_column + 1);
-
-                try debug.advanceLineAndPc(decl.src_line + func.lbrace_line, 0, false);
-            }
+        /// Writes a line number which can be changed later without generating the function again.
+        fn lineRef(debug: *Debug, nw: *link.MappedFile.Node.Writer, ref: LineRefs.Ref) link.EmitError!void {
+            const dwarf = debug.wip_func.dwarf;
+            var new_ref = ref;
+            new_ref.offset = @intCast(nw.interface.end);
+            _ = try nw.interface.writableSlice(switch (ref.kind) {
+                .call_line => LineRefs.Ref.call_line_size,
+                .advance_line => LineRefs.Ref.advance_line_size,
+            });
+            new_ref.write(nw.interface.buffered(), dwarf.endian);
+            try debug.fi.get(dwarf).line_refs.append(debug.pt.zcu.gpa, new_ref);
         }
 
         pub fn finish(debug: *Debug, func_length: u64) link.Error!void {
@@ -1154,10 +1176,21 @@ pub const WipFunc = struct {
             block.abbrev_code_offset = di_w.end;
             try dwarf.abbrevCode(di_nw, .inlined_func);
             try dwarf.refConst(pt, di_nw, .fromInterned(func));
-            try di_w.writeUleb128((if (zcu.comp.config.incremental)
-                0
-            else
-                zcu.navSrcLine(zcu.funcInfo(debug.wip_func.func).owner_nav) + 1) + line);
+            const caller_nav = zcu.intern_pool.getNav(zcu.funcInfo(debug.wip_func.func).owner_nav);
+            const caller_inst = caller_nav.srcInst(&zcu.intern_pool);
+            const caller_inst_info = caller_inst.resolveFull(&zcu.intern_pool).?;
+            const caller_zf = zcu.fileByIndex(caller_inst_info.file);
+            const caller_line = caller_zf.zir.?.getDeclaration(caller_inst_info.inst).src_line;
+            _, const call_fi = try debug.wip_func.unit.get(dwarf)
+                .getFile(zcu.gpa, dwarf.getUnit(caller_zf.mod.?), caller_inst_info.file);
+            try di_w.writeUleb128(@backingInt(call_fi));
+            if (zcu.comp.config.incremental) try debug.lineRef(di_nw, .{
+                .offset = undefined,
+                .kind = .call_line,
+                .decl = .{ .inst = caller_inst, .line = caller_line },
+                .from = null,
+                .addend = line,
+            }) else try di_w.writeInt(u32, caller_line + 1 + line, dwarf.endian);
             try di_w.writeUleb128(column + 1);
             block.low_pc = code_offset;
             try dwarf.addrSym(di_nw, debug.wip_func.func_si, code_offset);
@@ -1218,19 +1251,12 @@ pub const WipFunc = struct {
             const dl_nw = &debug.line_writer;
             const dl_w = &dl_nw.interface;
             const new_owner_nav = zcu.funcInfo(func).owner_nav;
-            if (zcu.comp.config.incremental) {
-                const new_func = try dwarf.getFunc(new_owner_nav);
-                try dl_w.writeByte(DW.LNS.extended_op);
-                try dl_w.writeUleb128(1 + dwarf.secOffsetSize());
-                try dl_w.writeByte(DW.LNE.ZIG_set_decl);
-                try dwarf.secOffset(dl_nw, new_func.get(dwarf).debug_info_ni.unwrap().?, 0);
-                return;
-            }
-
             const old_owner_nav = zcu.funcInfo(debug.wip_func.func).owner_nav;
-            const old_inst_info = ip.getNav(old_owner_nav).srcInst(ip).resolveFull(ip).?;
+            const old_inst = ip.getNav(old_owner_nav).srcInst(ip);
+            const old_inst_info = old_inst.resolveFull(ip).?;
             const old_zf = zcu.fileByIndex(old_inst_info.file);
-            const new_inst_info = ip.getNav(new_owner_nav).srcInst(ip).resolveFull(ip).?;
+            const new_inst = ip.getNav(new_owner_nav).srcInst(ip);
+            const new_inst_info = new_inst.resolveFull(ip).?;
             const new_zf = zcu.fileByIndex(new_inst_info.file);
             if (old_inst_info.file != new_inst_info.file) {
                 const new_ui = dwarf.getUnit(new_zf.mod.?);
@@ -1243,7 +1269,16 @@ pub const WipFunc = struct {
 
             const old_src_line: i33 = old_zf.zir.?.getDeclaration(old_inst_info.inst).src_line;
             const new_src_line: i33 = new_zf.zir.?.getDeclaration(new_inst_info.inst).src_line;
-            if (new_src_line != old_src_line) {
+            if (zcu.comp.config.incremental) {
+                try dl_w.writeByte(DW.LNS.advance_line);
+                try debug.lineRef(dl_nw, .{
+                    .offset = undefined,
+                    .kind = .advance_line,
+                    .decl = .{ .inst = new_inst, .line = @intCast(new_src_line) },
+                    .from = .{ .inst = old_inst, .line = @intCast(old_src_line) },
+                    .addend = 0,
+                });
+            } else if (new_src_line != old_src_line) {
                 try dl_w.writeByte(DW.LNS.advance_line);
                 try dl_w.writeSleb128(new_src_line - old_src_line);
             }
@@ -1348,6 +1383,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         .funcs = .empty,
         .decls = .empty,
         .pending_decl = .{ .di = undefined, .instance = .none },
+        .line_refs = .empty,
 
         .debug_abbrev = .{
             .ni = .none,
@@ -1438,8 +1474,10 @@ pub fn deinit(dwarf: *Dwarf) void {
     gpa.free(dwarf.units);
     dwarf.consts.deinit(gpa);
     dwarf.globals.deinit(gpa);
+    for (dwarf.funcs.values()) |*func| func.line_refs.deinit(gpa);
     dwarf.funcs.deinit(gpa);
     dwarf.decls.deinit(gpa);
+    dwarf.line_refs.deinit(gpa);
     dwarf.debug_addr.map.deinit(gpa);
     dwarf.debug_line_str.map.deinit(gpa);
     dwarf.debug_str.map.deinit(gpa);
@@ -1541,6 +1579,8 @@ pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
         .fde_ni = .none,
         .debug_info_ni = .none,
         .debug_line_ni = .none,
+        .range_length_offset = null,
+        .line_refs = .empty,
     };
     const fi: Func.Index = @fromBackingInt(@intCast(func_gop.index));
     if (func_gop.value_ptr.debug_info_ni != .none) return fi;
@@ -1723,6 +1763,24 @@ pub fn genUnitPadding(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void
     try w.writeInt(u16, 0, dwarf.endian);
 }
 
+/// Unused space in `.debug_info`. Unlike the other sections, readers visit every unit of this one, so
+/// it must be a valid unit. It has no content, which readers have to accept and ignore.
+pub fn genDebugInfoUnitPadding(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try dwarf.genUnitLength(w);
+    try w.writeInt(u16, 5, dwarf.endian);
+    try w.writeAll(&.{ DW.UT.compile, @backingInt(dwarf.address_size) });
+    try w.splatByteAll(0, dwarf.secOffsetSize()); // the offset of the only abbreviation table
+    try w.writeUleb128(@backingInt(AbbrevCode.null));
+}
+/// Hides whatever is left over in the rest of the unit from `genDebugInfoUnitPadding`.
+pub fn finishDebugInfoUnitPadding(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    const size = w.unusedCapacityLen();
+    if (dwarf.refAbbrevCodeIfExists(.pad_1) == null or dwarf.refAbbrevCodeIfExists(.pad_n) == null)
+        try w.splatByteAll(@backingInt(AbbrevCode.null), size)
+    else
+        try dwarf.genDebugInfoPadding(w, size);
+}
+
 pub fn genDebugAddrHeader(dwarf: *Dwarf, dah_w: *std.Io.Writer) std.Io.Writer.Error!void {
     try dwarf.genUnitLength(dah_w);
     try dah_w.writeInt(u16, 5, dwarf.endian);
@@ -1866,7 +1924,10 @@ pub fn genDebugInfoHeader(
 ) link.EmitError!void {
     const comp = zcu.comp;
     const dih_w = &dih_nw.interface;
-    if (!unit.alive) return dwarf.genUnitPadding(dih_w);
+    if (!unit.alive) {
+        try dwarf.genDebugInfoUnitPadding(dih_w);
+        return dwarf.finishDebugInfoUnitPadding(dih_w);
+    }
     try dwarf.genUnitLength(dih_w);
     try dih_w.writeInt(u16, 5, dwarf.endian);
     try dih_w.writeAll(&.{ DW.UT.compile, @backingInt(dwarf.address_size) });
@@ -2104,14 +2165,23 @@ pub fn genDebugRnglistsRange(
     dwarf: *Dwarf,
     unit: *Unit,
     dr_nw: *link.MappedFile.Node.Writer,
+    fi: Func.Index,
     func_si: link.File.SymbolId,
     func_length: u64,
 ) link.EmitError!void {
     const dr_w = &dr_nw.interface;
+    const func = fi.get(dwarf);
+    if (func.range_length_offset) |offset| {
+        // Another range would be wrong as soon as the function shrinks.
+        dr_w.end = unit.debug_rnglists_end + 1;
+        std.leb.writeUnsignedFixed(5, dr_w.buffered()[offset..][0..5], @intCast(func_length));
+        return;
+    }
     dr_w.end = unit.debug_rnglists_end;
     try dr_w.writeByte(DW.RLE.startx_length);
     try dwarf.addrxSym(dr_w, func_si);
-    try dr_w.writeUleb128(func_length);
+    func.range_length_offset = @intCast(dr_w.end);
+    std.leb.writeUnsignedFixed(5, (try dr_w.writableSlice(5))[0..5], @intCast(func_length));
     unit.debug_rnglists_end = dr_w.end;
     try dr_w.writeByte(DW.RLE.end_of_list);
 }
@@ -4452,23 +4522,13 @@ fn genDeclInner(
     try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
 }
 
+/// Takes effect in `LineRefs.apply`.
 pub fn updateLineNumber(
     dwarf: *Dwarf,
-    mf: *link.MappedFile,
     inst: InternPool.TrackedInst.Index,
     line: u32,
-) void {
-    const di = dwarf.getDeclIfExists(inst) orelse return;
-    const decl_ni = di.get(dwarf).debug_info_ni.unwrap().?;
-    comptime assert(AbbrevCode.common_decl_attrs[0][1] == .ref_addr);
-    comptime assert(AbbrevCode.common_decl_attrs[1][0] == .decl_line);
-    comptime assert(AbbrevCode.common_decl_attrs[1][1] == .data4);
-    std.mem.writeInt(
-        u32,
-        decl_ni.slice(mf)[AbbrevCode.decl_size + dwarf.secOffsetSize() ..][0..4],
-        line + 1,
-        dwarf.endian,
-    );
+) std.mem.Allocator.Error!void {
+    try dwarf.line_refs.moved.put(dwarf.lf.comp.gpa, inst, line);
 }
 
 pub fn lostTracking(dwarf: *Dwarf, di_nw: *link.MappedFile.Node.Writer) link.EmitError!void {
@@ -4524,17 +4584,14 @@ fn genDebugAbbrev(
     try da_w.writeUleb128(@backingInt(abbrev.tag));
     try da_w.writeByte(if (abbrev.children) DW.CHILDREN.yes else DW.CHILDREN.no);
     for (abbrev.attrs) |*attr| {
-        try da_w.writeUleb128(@backingInt(switch (attr[0]) {
-            else => |at| at,
-            .ZIG_call_line_relative => |at| if (dwarf.lf.comp.config.incremental) at else .call_line,
-        }));
+        try da_w.writeUleb128(@backingInt(attr[0]));
         try da_w.writeUleb128(@backingInt(attr[1]));
     }
     for (0..2) |_| try da_w.writeUleb128(0);
     dwarf.debug_abbrev.end = da_w.end;
 }
 
-fn secOffsetSize(dwarf: *Dwarf) usize {
+pub fn secOffsetSize(dwarf: *Dwarf) usize {
     return switch (dwarf.format) {
         .@"32" => 4,
         .@"64" => 8,
@@ -5015,6 +5072,16 @@ pub const AbbrevCode = enum {
     const type_decl_instance_attrs = decl_instance_attrs ++ .{
         .{ .name, .strx },
     };
+
+    /// Whether a DIE with this code starts with the attributes in `common_decl_attrs`.
+    pub fn hasDeclLine(code: u16) bool {
+        comptime assert(common_decl_attrs[0][1] == .ref_addr);
+        comptime assert(common_decl_attrs[1][1] == .data4);
+        const abbrev_code = std.enums.fromInt(AbbrevCode, code) orelse return false;
+        if (abbrev_code == .null) return false;
+        const attrs = abbrevs.get(abbrev_code).attrs;
+        return attrs.len > 1 and attrs[0][0] == .ZIG_parent and attrs[1][0] == .decl_line;
+    }
 
     const abbrevs = std.EnumArray(AbbrevCode, struct {
         tag: DeclValEnum(DW.TAG),
@@ -6082,7 +6149,8 @@ pub const AbbrevCode = enum {
             .tag = .inlined_subroutine,
             .attrs = &.{
                 .{ .abstract_origin, .ref_addr },
-                .{ .ZIG_call_line_relative, .udata },
+                .{ .call_file, .udata },
+                .{ .call_line, .data4 },
                 .{ .call_column, .udata },
                 .{ .low_pc, .addr },
                 .{ .high_pc, .data4 },
@@ -6093,7 +6161,8 @@ pub const AbbrevCode = enum {
             .children = true,
             .attrs = &.{
                 .{ .abstract_origin, .ref_addr },
-                .{ .ZIG_call_line_relative, .udata },
+                .{ .call_file, .udata },
+                .{ .call_line, .data4 },
                 .{ .call_column, .udata },
                 .{ .low_pc, .addr },
                 .{ .high_pc, .data4 },
@@ -6357,6 +6426,7 @@ const line_padding_opcode = DW.LNE.hi_user;
 const Dwarf = @This();
 const InternPool = @import("../InternPool.zig");
 const link = @import("../link.zig");
+const LineRefs = @import("Dwarf2/LineRefs.zig");
 const log = std.log.scoped(.dwarf);
 const Module = @import("../Module.zig");
 const std = @import("std");

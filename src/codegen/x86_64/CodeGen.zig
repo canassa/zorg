@@ -180806,9 +180806,8 @@ fn useConstMemcpyForSize(cg: *CodeGen, len: u64) bool {
     };
 }
 /// If we can trivially copy `len` bytes from `orig_src_ptr` to `dst_ptr` using simple loads and
-/// stored through already-free register[s] (i.e. without spilling anything), emits that code and
-/// returns `true`. Otherwise, returns `false`, and the caller must lower the operation themselves,
-/// for instance with `rep movsb`.
+/// stores, emits that code and returns `true`. Otherwise, returns `false`, and the caller must
+/// lower the operation themselves, for instance with `rep movsb`. Spills a register if none is free.
 fn genConstMemcpy(
     cg: *CodeGen,
     dst_ptr: MCValue,
@@ -180825,6 +180824,13 @@ fn genConstMemcpy(
         .register, .register_offset, .lea_frame => {},
     }
     if (!dst_ptr.isAddress()) return false;
+
+    // Finding a scratch register must not spill the addresses.
+    var ptr_locks: [2]?RegisterLock = @splat(null);
+    defer for (ptr_locks) |ptr_lock| if (ptr_lock) |lock| cg.register_manager.unlockReg(lock);
+    for (&ptr_locks, [_]MCValue{ dst_ptr, orig_src_ptr }) |*ptr_lock, ptr| if (ptr.getReg()) |reg| {
+        ptr_lock.* = cg.register_manager.lockReg(reg);
+    };
 
     const layout: ?CopyLayout = switch (orig_src_ptr) {
         // Constants were not just stored.
@@ -180857,8 +180863,8 @@ fn genConstMemcpy(
         }
         // To "hack around linker relocation bugs", a `lea_uav` isn't considered an address, but
         // we want to avoid pessimising that case because it's common (e.g. returning constant
-        // values over 8 bytes). So if there's a register free, load the source address into it.
-        if (cg.register_manager.tryAllocReg(null, abi.RegisterClass.gp)) |src_reg| {
+        // values over 8 bytes). So load the source address into a register.
+        if (try cg.allocScratchReg()) |src_reg| {
             // We'll actually do the load a little later, in case another register alloc fails.
             break :src_reg src_reg;
         }
@@ -180870,7 +180876,7 @@ fn genConstMemcpy(
     defer if (src_lock) |l| cg.register_manager.unlockReg(l);
 
     const gp_reg = if (need_gp or sse_reg == null)
-        cg.register_manager.tryAllocReg(null, abi.RegisterClass.gp) orelse return false
+        try cg.allocScratchReg() orelse return false
     else
         null;
 
@@ -180912,6 +180918,13 @@ fn genConstMemcpy(
 
     return true;
 }
+/// Returns `null` if all of the registers are locked.
+fn allocScratchReg(cg: *CodeGen) !?Register {
+    return cg.register_manager.allocReg(null, abi.RegisterClass.gp) catch |err| switch (err) {
+        error.OutOfRegisters => null,
+        else => |e| return e,
+    };
+}
 fn memcpyPart(
     cg: *CodeGen,
     dst_ptr: MCValue,
@@ -180945,11 +180958,95 @@ fn genInlineMemset(
     len: MCValue,
     opts: CopyOptions,
 ) InnerError!void {
+    if (len == .immediate) if (@as(?u8, switch (value) {
+        .undef => if (opts.safety) 0xaa else null,
+        .immediate => |imm| @truncate(imm),
+        else => null,
+    })) |byte| if (try self.genConstMemset(dst_ptr, byte, len.immediate)) return;
+
     try self.spillRegisters(&.{ .rdi, .al, .rcx });
     try self.genSetReg(.rdi, .usize, dst_ptr, .{});
     try self.genSetReg(.al, .u8, value, opts);
     try self.genSetReg(.rcx, .usize, len, .{});
     try self.asmOpOnly(.{ .@"rep _sb", .sto });
+}
+
+/// If `len` is small enough, sets the bytes with plain stores and returns `true`.
+/// Starting `rep stosb` costs more than all of them. LLVM's limit is 16 stores.
+fn genConstMemset(cg: *CodeGen, orig_dst_ptr: MCValue, byte: u8, len: u64) InnerError!bool {
+    if (cg.target.cpu.arch != .x86_64) return false;
+    if (len > @as(u64, if (cg.hasFeature(.sse2)) 256 else 128)) return false;
+    if (len == 0) return true;
+
+    const orig_dst_lock = if (orig_dst_ptr.getReg()) |reg| cg.register_manager.lockReg(reg) else null;
+    defer if (orig_dst_lock) |lock| cg.register_manager.unlockReg(lock);
+    const dst_ptr: MCValue = switch (orig_dst_ptr) {
+        .register, .register_offset, .lea_frame => orig_dst_ptr,
+        else => dst_ptr: {
+            const reg = try cg.allocScratchReg() orelse return false;
+            try cg.genSetReg(reg, .usize, orig_dst_ptr, .{});
+            break :dst_ptr .{ .register = reg };
+        },
+    };
+    const dst_lock = if (dst_ptr.getReg()) |reg| cg.register_manager.lockReg(reg) else null;
+    defer if (dst_lock) |lock| cg.register_manager.unlockReg(lock);
+    const dst = dst_ptr.deref();
+
+    const pattern = @as(u64, byte) * 0x0101010101010101;
+    var offset: u64 = 0;
+    if (len > 16) {
+        const word_reg = try cg.allocScratchReg() orelse return false;
+        const word_lock = cg.register_manager.lockReg(word_reg);
+        defer if (word_lock) |lock| cg.register_manager.unlockReg(lock);
+        try cg.asmRegisterImmediate(.{ ._, .mov }, word_reg.to64(), .u(pattern));
+
+        const maybe_vec_reg = if (len >= 32 and cg.hasFeature(.sse2))
+            cg.register_manager.tryAllocReg(null, abi.RegisterClass.sse)
+        else
+            null;
+        if (maybe_vec_reg) |vec_reg| {
+            if (cg.hasFeature(.avx)) {
+                try cg.asmRegisterRegister(.{ .v_q, .mov }, vec_reg.to128(), word_reg.to64());
+                if (cg.hasFeature(.avx2)) {
+                    try cg.asmRegisterRegister(.{ .vp_q, .broadcast }, vec_reg.to256(), vec_reg.to128());
+                    while (len - offset >= 32) : (offset += 32) try cg.asmMemoryRegister(
+                        .{ .v_dqu, .mov },
+                        try dst.mem(cg, .{ .size = .yword, .disp = @intCast(offset) }),
+                        vec_reg.to256(),
+                    );
+                } else try cg.asmRegisterRegisterRegister(
+                    .{ .vp_, .unpcklqdq },
+                    vec_reg.to128(),
+                    vec_reg.to128(),
+                    vec_reg.to128(),
+                );
+            } else {
+                try cg.asmRegisterRegister(.{ ._q, .mov }, vec_reg.to128(), word_reg.to64());
+                try cg.asmRegisterRegister(.{ .p_, .unpcklqdq }, vec_reg.to128(), vec_reg.to128());
+            }
+            while (len - offset >= 16) : (offset += 16) try cg.asmMemoryRegister(
+                if (cg.hasFeature(.avx)) .{ .v_dqu, .mov } else .{ ._dqu, .mov },
+                try dst.mem(cg, .{ .size = .xword, .disp = @intCast(offset) }),
+                vec_reg.to128(),
+            );
+        }
+        while (offset < len) : (offset += 8) try cg.asmMemoryRegister(
+            .{ ._, .mov },
+            // The last store can overlap the one before it.
+            try dst.mem(cg, .{ .size = .qword, .disp = @intCast(@min(offset, len - 8)) }),
+            word_reg.to64(),
+        );
+        return true;
+    }
+    for ([_]Memory.Size{ .dword, .word, .byte }) |size| {
+        const store_len = @divExact(size.bitSize(cg.target), 8);
+        while (len - offset >= store_len) : (offset += store_len) try cg.asmMemoryImmediate(
+            .{ ._, .mov },
+            try dst.mem(cg, .{ .size = size, .disp = @intCast(offset) }),
+            .u(pattern >> @intCast(64 - 8 * store_len)),
+        );
+    }
+    return true;
 }
 
 fn airBitCast(self: *CodeGen, inst: Air.Inst.Index) !void {
@@ -181550,6 +181647,11 @@ fn airMemset(self: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
 
         if (elem_abi_size == 1) {
             try self.genInlineMemset(dst_ptr, src_val, len, .{ .safety = safety });
+            break :result;
+        }
+        if (src_val == .undef and len == .immediate) {
+            // Every byte is the same.
+            try self.genInlineMemset(dst_ptr, src_val, .{ .immediate = elem_abi_size * len.immediate }, .{ .safety = safety });
             break :result;
         }
 
@@ -184184,7 +184286,11 @@ const Temp = struct {
             const val_mcv = val.tracking(cg).short;
             switch (val_mcv) {
                 else => |mcv| std.debug.panic("{s}: {f}\n", .{ @src().fn_name, mcv }),
-                .undef => if (opts.safe) {
+                .undef => if (opts.safe and !try cg.genConstMemset(
+                    ptr.tracking(cg).short,
+                    0xaa,
+                    val_ty.abiSize(zcu),
+                )) {
                     var pat = try cg.tempInit(.u8, .{ .immediate = 0xaa });
                     var len = try cg.tempInit(.usize, .{ .immediate = val_ty.abiSize(zcu) });
                     try ptr.memset(&pat, &len, cg);
@@ -184368,7 +184474,11 @@ const Temp = struct {
             switch (val_mcv) {
                 else => |mcv| std.debug.panic("{s}: {f}\n", .{ @src().fn_name, mcv }),
                 .none => {},
-                .undef => if (opts.safe) {
+                .undef => if (opts.safe and !try cg.genConstMemset(
+                    dst.tracking(cg).short.address().offset(opts.disp),
+                    0xaa,
+                    val_ty.abiSize(zcu),
+                )) {
                     var dst_ptr = try cg.tempInit(.usize, dst.tracking(cg).short.address().offset(opts.disp));
                     var pat = try cg.tempInit(.u8, .{ .immediate = 0xaa });
                     var len = try cg.tempInit(.usize, .{ .immediate = val_ty.abiSize(zcu) });

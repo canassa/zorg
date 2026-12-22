@@ -19,6 +19,7 @@ const Mir = @import("Mir.zig");
 const CopyLayout = @import("CopyLayout.zig");
 const InlineDebug = @import("InlineDebug.zig");
 const Promotion = @import("Promotion.zig");
+const Slots = @import("Slots.zig");
 const Zcu = @import("../../Zcu.zig");
 const Module = @import("../../Module.zig");
 const InternPool = @import("../../InternPool.zig");
@@ -1157,6 +1158,17 @@ fn generateInner(
             .data = .{ .ri = .{ .r1 = .rbp, .i = 16 } },
         });
         Jumps.simplify(function.mir_instructions.slice(), function.mir_table.items);
+    }
+
+    if (zcu.comp.debug_slots != .off and fn_info.cc != .naked and Slots.isSupported(&function.air, zcu)) {
+        const insts = function.mir_instructions.slice();
+        const extra = function.mir_extra.items;
+        const table = function.mir_table.items;
+        const frames_len = function.frame_allocs.len;
+        if (zcu.comp.debug_slots == .verify) Slots.runVerified(gpa, ip, insts, extra, table, frames_len, function.target, fn_info.cc) catch |err| switch (err) {
+            error.SlotCheckFailed => return function.fail("wrong use of a stack slot in '{f}' (Zig compiler bug)", .{fmtNav(func.owner_nav, ip)}),
+            else => |e| return e,
+        } else try Slots.run(gpa, ip, insts, extra, table, frames_len);
     }
 
     try function.mir_extra.shrinkToLen(gpa);

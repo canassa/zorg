@@ -14,6 +14,8 @@ pub const Error = Allocator.Error;
 
 /// The threshold of `Mode` unless `--debug-auto-inline` overrides it.
 pub const default_threshold = 12;
+/// The same for `-Osafe` and `-Ofast`. A higher value gains less than it adds to compile time.
+pub const optimized_threshold = 18;
 
 /// The `-f[no-]auto-inline` or `--debug-auto-inline` setting, which overrides whether and how the
 /// pass runs. The pass still only runs for the backends that `Mode.init` lists.
@@ -85,7 +87,8 @@ pub const Mode = union(enum) {
         } else debug_default;
         return switch (mod.optimize_mode) {
             .debug => if (run_debug) .{ .tiny = default_threshold } else null,
-            .safe, .fast, .small => .{ .threshold = default_threshold },
+            .safe, .fast => .{ .threshold = optimized_threshold },
+            .small => .{ .threshold = default_threshold },
         };
     }
 

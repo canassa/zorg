@@ -218,6 +218,7 @@ pub fn write(b: *std.Build, wc: *Configuration.Wip, writer: *std.Io.Writer) !voi
                             .generated_llvm_ir = c.generated_llvm_ir != .none,
                             .generated_h = c.generated_h != .none,
                             .incremental = .init(c.incremental),
+                            .auto_inline = .init(c.auto_inline),
                         },
                         .root_module = try s.addModule(c.root_module),
                         .root_name = try wc.addString(c.name),

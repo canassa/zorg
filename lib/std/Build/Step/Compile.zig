@@ -202,6 +202,10 @@ use_llvm: ?bool,
 use_lld: ?bool,
 use_new_linker: ?bool,
 
+/// Corresponds to the `-fauto-inline` / `-fno-auto-inline` CLI flags. `true` also inlines tiny
+/// functions in debug builds made with a self-hosted backend, which run faster for it.
+auto_inline: ?bool = null,
+
 /// Corresponds to the `-fallow-so-scripts` / `-fno-allow-so-scripts` CLI
 /// flags, overriding the global user setting provided to the `zig build`
 /// command.

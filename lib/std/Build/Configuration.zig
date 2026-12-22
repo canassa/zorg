@@ -1033,7 +1033,8 @@ pub const Step = extern struct {
             generated_llvm_ir: bool,
             generated_h: bool,
             incremental: DefaultingBool,
-            _: u7 = 0,
+            auto_inline: DefaultingBool,
+            _: u5 = 0,
         };
 
         pub fn isDynamicLibrary(compile: *const Compile) bool {

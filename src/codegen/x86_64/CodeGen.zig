@@ -13,6 +13,7 @@ const Allocator = std.mem.Allocator;
 const Emit = @import("Emit.zig");
 const Jumps = @import("Jumps.zig");
 const Lower = @import("Lower.zig");
+const LeaFold = @import("LeaFold.zig");
 const Mir = @import("Mir.zig");
 const Promotion = @import("Promotion.zig");
 const Zcu = @import("../../Zcu.zig");
@@ -136,6 +137,8 @@ mir_table: std.ArrayList(Mir.Inst.Index) = .empty,
 /// To perform the reloc, write 32-bit signed little-endian integer
 /// which is a relative jump, based on the address following the reloc.
 epilogue_relocs: std.ArrayList(Mir.Inst.Index) = .empty,
+/// The last target of a forward jump.
+last_label: Mir.Inst.Index = 0,
 
 reused_operands: std.bit_set.Static(Air.Liveness.bpi - 1) = undefined,
 inst_tracking: InstTrackingMap = .empty,
@@ -89473,6 +89476,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             } else {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
                 const val_ty = ty_op.ty;
+                const lea = cg.dyingLea(inst, ty_op.operand);
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 var res: [1]Temp = undefined;
                 cg.select(&res, &.{val_ty}, &ops, comptime &.{ .{
@@ -89528,6 +89532,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }, cg),
                     else => |e| return e,
                 };
+                if (lea) |index| LeaFold.fold(cg.mir_instructions.slice(), cg.mir_extra.items, index);
                 try res[0].finish(inst, &.{ty_op.operand}, &ops, cg);
             },
             .ret => try cg.airRet(inst, false),
@@ -89541,6 +89546,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 try cg.finishAir(inst, .none, .{ bin_op.lhs, bin_op.rhs, .none });
             } else {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
+                const lea = cg.dyingLea(inst, bin_op.lhs);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 switch (ops[1].tracking(cg).short) {
                     else => {},
@@ -89800,6 +89806,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     }, cg),
                     else => |e| return e,
                 };
+                if (lea) |index| LeaFold.fold(cg.mir_instructions.slice(), cg.mir_extra.items, index);
                 for (ops) |op| try op.die(cg);
             },
             .unreach => {},
@@ -104506,12 +104513,23 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     if (hack_around_sema_opv_bugs and elem_size == 0) break :elem_ptr;
                     if (ops[1].elemDisplacement(elem_size, cg)) |disp| {
                         if (disp == 0) break :elem_ptr;
+                        switch (ops[0].tracking(cg).short) {
+                            else => {},
+                            .register, .register_offset, .lea_frame => {
+                                try ops[0].toOffset(disp, cg);
+                                break :elem_ptr;
+                            },
+                        }
                         while (try ops[0].toRegClass(true, .general_purpose, cg)) {}
                         const base_reg = ops[0].tracking(cg).short.getReg().?.to64();
                         try cg.asmRegisterMemory(.{ ._, .lea }, base_reg, .{
                             .base = .{ .reg = base_reg },
                             .mod = .{ .rm = .{ .disp = disp } },
                         });
+                        break :elem_ptr;
+                    }
+                    if (elem_size <= 8 and std.math.isPowerOfTwo(elem_size)) {
+                        try ops[0].toElemPtr(&ops[1], .fromFactor(@intCast(elem_size)), cg);
                         break :elem_ptr;
                     }
                     while (true) for (&ops) |*op| {
@@ -176659,6 +176677,16 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier, 
     return cg.finishAirResult(inst, result);
 }
 
+/// If the pointer `ptr` is operand 0 of `inst` and dies there, returns its `lea` for `LeaFold.fold`.
+fn dyingLea(cg: *CodeGen, inst: Air.Inst.Index, ptr: Air.Inst.Ref) ?Mir.Inst.Index {
+    if (!cg.liveness.operandDies(inst, 0)) return null;
+    return LeaFold.find(cg.mir_instructions.slice(), cg.last_label, switch (cg.inst_tracking.get(ptr.toIndex() orelse return null).?.short) {
+        .register => |reg| reg,
+        .register_offset => |reg_off| reg_off.reg,
+        else => return null,
+    });
+}
+
 /// The register of a promoted local, given its pointer.
 fn promotedLocal(cg: *CodeGen, ptr: Air.Inst.Ref) ?Register {
     if (cg.promotion.registers.count() == 0) return null;
@@ -178208,6 +178236,7 @@ fn airSwitchDispatch(self: *CodeGen, inst: Air.Inst.Index) !void {
 
 fn performReloc(self: *CodeGen, reloc: Mir.Inst.Index) void {
     const next_inst: u32 = @intCast(self.mir_instructions.len);
+    self.last_label = next_inst;
     switch (self.mir_instructions.items(.tag)[reloc]) {
         .j => {},
         .pseudo => switch (self.mir_instructions.items(.ops)[reloc]) {
@@ -183469,6 +183498,46 @@ const Temp = struct {
         const new_temp = try temp.getOffset(off, cg);
         try temp.die(cg);
         temp.* = new_temp;
+    }
+
+    /// Adds `index * scale` to a pointer with a single `lea`.
+    fn toElemPtr(ptr: *Temp, index: *Temp, scale: Memory.Scale, cg: *CodeGen) InnerError!void {
+        while (try index.toRegClass(false, .general_purpose, cg) or switch (ptr.tracking(cg).short) {
+            else => try ptr.toRegClass(false, .general_purpose, cg),
+            .register_offset, .lea_frame => false,
+        }) {}
+        const index_reg = switch (index.tracking(cg).short) {
+            else => unreachable,
+            .register => |reg| reg,
+            .register_offset => |reg_off| reg_off.reg,
+        };
+        const base: Memory.Base, const disp = switch (ptr.tracking(cg).short) {
+            else => unreachable,
+            .register => |reg| .{ .{ .reg = reg.to64() }, 0 },
+            .register_offset => |reg_off| .{ .{ .reg = reg_off.reg.to64() }, reg_off.off },
+            .lea_frame => |frame_addr| .{ .{ .frame = frame_addr.index }, frame_addr.off },
+        };
+        const new_ptr = new_ptr: {
+            const index_lock = cg.register_manager.lockReg(index_reg);
+            defer if (index_lock) |lock| cg.register_manager.unlockReg(lock);
+            const base_lock = if (base == .reg) cg.register_manager.lockReg(base.reg) else null;
+            defer if (base_lock) |lock| cg.register_manager.unlockReg(lock);
+            if (base == .reg and ptr.unwrap(cg) == .temp) break :new_ptr ptr.*;
+            break :new_ptr try cg.tempAllocReg(ptr.typeOf(cg), abi.RegisterClass.gp);
+        };
+        const new_reg = if (new_ptr.index == ptr.index) base.reg else new_ptr.tracking(cg).short.register;
+        try cg.asmRegisterMemory(.{ ._, .lea }, new_reg.to64(), .{
+            .base = base,
+            .mod = .{ .rm = .{ .index = index_reg.to64(), .scale = scale, .disp = disp } },
+        });
+        if (new_ptr.index == ptr.index) {
+            const ptr_tracking = ptr.unwrap(cg).temp.tracking(cg);
+            try cg.freeValue(ptr_tracking.long, .{});
+            ptr_tracking.* = .init(.{ .register = new_reg });
+        } else {
+            try ptr.die(cg);
+            ptr.* = new_ptr;
+        }
     }
 
     fn getLimb(temp: Temp, limb_ty: Type, limb_index: u28, cg: *CodeGen) InnerError!Temp {

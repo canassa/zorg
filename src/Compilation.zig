@@ -176,8 +176,8 @@ debug_compiler_runtime_libs: ?std.lang.Optimize,
 debug_compile_errors: bool,
 /// Do not check this field directly. Instead, use the `debugIncremental` wrapper function.
 debug_incremental: bool,
-/// `--debug-auto-inline`. Always `null` without debug extensions.
-debug_auto_inline: ?Air.Inline.Override,
+/// `-fauto-inline`, `-fno-auto-inline` or `--debug-auto-inline`.
+auto_inline: ?Air.Inline.Override,
 /// `--debug-inline-stats`. Always `false` without debug extensions.
 debug_inline_stats: bool,
 alloc_failure_occurred: bool = false,
@@ -1566,7 +1566,7 @@ pub const CreateOptions = struct {
     debug_compiler_runtime_libs: ?std.lang.Optimize = null,
     debug_compile_errors: bool = false,
     debug_incremental: bool = false,
-    debug_auto_inline: ?Air.Inline.Override = null,
+    auto_inline: ?Air.Inline.Override = null,
     debug_inline_stats: bool = false,
     /// Normally when you create a `Compilation`, Zig will automatically build
     /// and link in required dependencies, such as compiler-rt and libc. When
@@ -2141,7 +2141,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .debug_compiler_runtime_libs = options.debug_compiler_runtime_libs,
             .debug_compile_errors = options.debug_compile_errors,
             .debug_incremental = options.debug_incremental,
-            .debug_auto_inline = options.debug_auto_inline,
+            .auto_inline = options.auto_inline,
             .debug_inline_stats = options.debug_inline_stats,
             .root_name = root_name,
             .sysroot = sysroot,
@@ -2300,7 +2300,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 hash.add(options.skip_linker_dependencies);
                 hash.add(options.emit_h != .no);
                 hash.add(error_limit);
-                hashDebugAutoInline(&hash, options.debug_auto_inline);
+                hash.add(Air.Inline.Override.cacheKey(options.auto_inline));
 
                 // Here we put the root source file path name, but *not* with addFile.
                 // We want the hash to be the same regardless of the contents of the
@@ -3371,21 +3371,6 @@ fn renameTmpIntoCache(
 /// anything from the link cache manifest.
 pub const link_hash_implementation_version = 14;
 
-/// The inliner setting changes the generated code, so it is part of the cache hash.
-fn hashDebugAutoInline(hash: *Cache.HashHelper, debug_auto_inline: ?Air.Inline.Override) void {
-    hash.add(debug_auto_inline != null);
-    switch (debug_auto_inline orelse return) {
-        .off => hash.add(false),
-        .on => |mode| {
-            hash.add(true);
-            switch (mode) {
-                .threshold => |threshold| hash.add(threshold),
-                .all => hash.add(@as(u32, std.math.maxInt(u32))),
-            }
-        },
-    }
-}
-
 fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifest) !void {
     comptime assert(link_hash_implementation_version == 14);
 
@@ -3401,7 +3386,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
         man.hash.add(comp.skip_linker_dependencies);
         //man.hash.add(zcu.emit_h != .no);
         man.hash.add(zcu.error_limit);
-        hashDebugAutoInline(&man.hash, comp.debug_auto_inline);
+        man.hash.add(Air.Inline.Override.cacheKey(comp.auto_inline));
     } else {
         cache_helpers.addModule(&man.hash, comp.root_mod);
     }

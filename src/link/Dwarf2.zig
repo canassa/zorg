@@ -2640,7 +2640,11 @@ fn updateConstInner(
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const di_w = &di_nw.interface;
-    if (zcu.comp.config.incremental and Zcu.value_layout_deps.isStale(ip, @"const")) {
+    var fresh: Zcu.value_layout_deps.Set = .empty;
+    defer fresh.deinit(zcu.gpa);
+    if (zcu.comp.config.incremental and
+        try Zcu.value_layout_deps.isStale(zcu.gpa, ip, &fresh, @"const"))
+    {
         try dwarf.lostTracking(di_nw);
         return dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
     }

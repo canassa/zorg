@@ -6,7 +6,10 @@
 //! such a value must declare dependencies on these layouts, because the value itself never compares
 //! as changed; and the linker must not reuse the bytes it emitted in an earlier update.
 
-/// Calls `visitor.container(ty)` for every struct, union and enum type found, possibly repeatedly.
+/// Calls `visitor.container(ty)` for every struct, union and enum type found, possibly repeatedly, and
+/// `visitor.pointee(val)` for every anonymous constant which `val` points to. The visitor decides
+/// whether to visit that one too: constants can share the ones they point to, so a walk which does not
+/// remember them can take exponential time.
 /// Types nested in a container are not visited, because its layout already depends on theirs.
 /// `val` may be a type, in which case only the comptime-known fields of tuple types matter.
 pub fn visit(ip: *const InternPool, val: InternPool.Index, visitor: anytype) @TypeOf(visitor).Error!void {
@@ -64,7 +67,7 @@ pub fn visit(ip: *const InternPool, val: InternPool.Index, visitor: anytype) @Ty
             .nav => |nav| if (ip.getNav(nav).resolved) |r| try visitType(ip, r.type, visitor),
             .uav => |uav| {
                 try visitType(ip, ip.typeOf(uav.val), visitor);
-                try visit(ip, uav.val, visitor);
+                try visitor.pointee(uav.val);
             },
             .eu_payload, .opt_payload => |base| try visitBase(ip, base, visitor),
             .arr_elem, .field => |base| try visitBase(ip, base.base, visitor),
@@ -97,28 +100,40 @@ fn visitType(ip: *const InternPool, ty: InternPool.Index, visitor: anytype) @Typ
     }
 }
 
-/// Whether the bytes of `val` can differ between two incremental updates.
+/// Whether the bytes of `val`, or of a constant it points to, can differ between two incremental
+/// updates. Returns `true` if finding out takes too long.
 pub fn dependsOnLayout(ip: *const InternPool, val: InternPool.Index) bool {
     const Find = struct {
+        ip: *const InternPool,
+        remaining_pointees: *u32,
         pub const Error = error{Found};
         pub fn container(_: @This(), _: InternPool.Index) Error!void {
             return error.Found;
         }
+        pub fn pointee(find: @This(), pointee_val: InternPool.Index) Error!void {
+            if (find.remaining_pointees.* == 0) return error.Found;
+            find.remaining_pointees.* -= 1;
+            try visit(find.ip, pointee_val, find);
+        }
     };
-    visit(ip, val, Find{}) catch return true;
+    var remaining_pointees: u32 = 1000;
+    visit(ip, val, Find{ .ip = ip, .remaining_pointees = &remaining_pointees }) catch return true;
     return false;
 }
 
+pub const Set = std.array_hash_map.Auto(InternPool.Index, void);
+
 /// Whether `val`, interned in an earlier update, does not fit its type anymore, for example because
 /// a struct has another number of fields now. Only units and constants which nothing references
-/// anymore can have such values. Asserts that the layouts found by `visit` are up to date.
-pub fn isStale(ip: *const InternPool, val: InternPool.Index) bool {
+/// anymore can have such values. Asserts that the layouts of the containers in `val` are up to date.
+/// `fresh` remembers constants which are not stale. It is valid for one update.
+pub fn isStale(gpa: Allocator, ip: *const InternPool, fresh: *Set, val: InternPool.Index) Allocator.Error!bool {
     return switch (ip.indexToKey(val)) {
-        .slice => |slice| isStale(ip, slice.ptr),
-        .opt => |opt| opt.val != .none and isStale(ip, opt.val),
+        .slice => |slice| try isStale(gpa, ip, fresh, slice.ptr),
+        .opt => |opt| opt.val != .none and try isStale(gpa, ip, fresh, opt.val),
         .error_union => |eu| switch (eu.val) {
             .err_name => false,
-            .payload => |payload| isStale(ip, payload),
+            .payload => |payload| try isStale(gpa, ip, fresh, payload),
         },
         .enum_tag => |enum_tag| {
             const loaded_enum = ip.loadEnumType(enum_tag.ty);
@@ -126,15 +141,15 @@ pub fn isStale(ip: *const InternPool, val: InternPool.Index) bool {
             return !loaded_enum.nonexhaustive and loaded_enum.tagValueIndex(ip, enum_tag.int) == null;
         },
         .un => |un| {
-            if (un.tag == .none) return isStale(ip, un.val);
+            if (un.tag == .none) return try isStale(gpa, ip, fresh, un.val);
             const loaded_union = ip.loadUnionType(un.ty);
-            if (ip.typeOf(un.tag) != loaded_union.enum_tag_type or isStale(ip, un.tag)) return true;
+            if (ip.typeOf(un.tag) != loaded_union.enum_tag_type or try isStale(gpa, ip, fresh, un.tag)) return true;
             const field_index = ip.loadEnumType(loaded_union.enum_tag_type)
                 .tagValueIndex(ip, ip.indexToKey(un.tag).enum_tag.int) orelse return true;
             const field_types = loaded_union.field_types.get(ip);
             return field_index >= field_types.len or
                 ip.typeOf(un.val) != field_types[field_index] or
-                isStale(ip, un.val);
+                try isStale(gpa, ip, fresh, un.val);
         },
         .aggregate => |aggregate| {
             if (aggregate.storage == .bytes) return false;
@@ -153,14 +168,19 @@ pub fn isStale(ip: *const InternPool, val: InternPool.Index) bool {
                 },
                 else => {},
             }
-            for (elems) |elem| if (isStale(ip, elem)) return true;
+            for (elems) |elem| if (try isStale(gpa, ip, fresh, elem)) return true;
             return false;
         },
         .ptr => |ptr| switch (ptr.base_addr) {
             .nav, .int, .comptime_alloc, .comptime_field => false,
-            .uav => |uav| isStale(ip, uav.val),
-            .eu_payload, .opt_payload => |base| isStale(ip, base),
-            .arr_elem => |elem| isStale(ip, elem.base),
+            .uav => |uav| {
+                if (fresh.contains(uav.val)) return false;
+                if (try isStale(gpa, ip, fresh, uav.val)) return true;
+                try fresh.put(gpa, uav.val, {});
+                return false;
+            },
+            .eu_payload, .opt_payload => |base| try isStale(gpa, ip, fresh, base),
+            .arr_elem => |elem| try isStale(gpa, ip, fresh, elem.base),
             .field => |field| {
                 const fields_len = switch (ip.indexToKey(ip.typeOf(field.base))) {
                     .ptr_type => |base_ptr| switch (ip.indexToKey(base_ptr.child)) {
@@ -170,59 +190,78 @@ pub fn isStale(ip: *const InternPool, val: InternPool.Index) bool {
                     },
                     else => std.math.maxInt(u32),
                 };
-                return field.index >= fields_len or isStale(ip, field.base);
+                return field.index >= fields_len or try isStale(gpa, ip, fresh, field.base);
             },
         },
         else => false,
     };
 }
 
-/// Remembers the result of `visit` during one update, because large tables are used all over a program.
+/// Remembers the results during one update, because large tables are used all over a program.
 pub const Cache = struct {
     generation: u32,
     /// Has the start and length of a part of `containers`.
-    values: std.array_hash_map.Auto(InternPool.Index, struct { u32, u32 }),
+    values: std.array_hash_map.Auto(InternPool.Index, Range),
     containers: std.ArrayList(InternPool.Index),
-    /// The containers of the value being visited.
-    seen: std.array_hash_map.Auto(InternPool.Index, void),
+    /// See `isStale`.
+    fresh: Set,
 
-    pub const empty: Cache = .{ .generation = 0, .values = .empty, .containers = .empty, .seen = .empty };
+    pub const empty: Cache = .{ .generation = 0, .values = .empty, .containers = .empty, .fresh = .empty };
 
     pub fn deinit(cache: *Cache, gpa: Allocator) void {
         cache.values.deinit(gpa);
         cache.containers.deinit(gpa);
-        cache.seen.deinit(gpa);
+        cache.fresh.deinit(gpa);
         cache.* = undefined;
     }
 
     pub const Range = struct { start: u32, len: u32 };
 
+    /// Returns the containers which `visit` finds in `val` and in all constants it points to.
     /// The result indexes `containers.items`, which grows when this is called again.
     pub fn get(cache: *Cache, gpa: Allocator, ip: *const InternPool, generation: u32, val: InternPool.Index) Allocator.Error!Range {
         if (cache.generation != generation) {
             cache.values.clearRetainingCapacity();
             cache.containers.clearRetainingCapacity();
+            cache.fresh.clearRetainingCapacity();
             cache.generation = generation;
         }
-        if (cache.values.get(val)) |range| return .{ .start = range[0], .len = range[1] };
-
-        const Collect = struct {
-            cache: *Cache,
-            gpa: Allocator,
-            pub const Error = Allocator.Error;
-            pub fn container(collect: @This(), ty: InternPool.Index) Error!void {
-                try collect.cache.seen.put(collect.gpa, ty, {});
-            }
-        };
-        cache.seen.clearRetainingCapacity();
-        try visit(ip, val, Collect{ .cache = cache, .gpa = gpa });
-
-        const start: u32 = @intCast(cache.containers.items.len);
-        const len: u32 = @intCast(cache.seen.count());
-        try cache.containers.appendSlice(gpa, cache.seen.keys());
-        try cache.values.put(gpa, val, .{ start, len });
-        return .{ .start = start, .len = len };
+        return cache.getInner(gpa, ip, val);
     }
+
+    fn getInner(cache: *Cache, gpa: Allocator, ip: *const InternPool, val: InternPool.Index) Allocator.Error!Range {
+        if (cache.values.get(val)) |range| return range;
+
+        var found: Set = .empty;
+        defer found.deinit(gpa);
+        try visit(ip, val, Collect{ .cache = cache, .gpa = gpa, .ip = ip, .found = &found });
+
+        const range: Range = .{
+            .start = @intCast(cache.containers.items.len),
+            .len = @intCast(found.count()),
+        };
+        try cache.containers.appendSlice(gpa, found.keys());
+        try cache.values.put(gpa, val, range);
+        return range;
+    }
+
+    const Collect = struct {
+        cache: *Cache,
+        gpa: Allocator,
+        ip: *const InternPool,
+        found: *Set,
+
+        pub const Error = Allocator.Error;
+        pub fn container(collect: Collect, ty: InternPool.Index) Error!void {
+            try collect.found.put(collect.gpa, ty, {});
+        }
+        pub fn pointee(collect: Collect, val: InternPool.Index) Error!void {
+            const range = try collect.cache.getInner(collect.gpa, collect.ip, val);
+            for (collect.cache.containers.items[range.start..][0..range.len]) |ty| {
+                try collect.found.put(collect.gpa, ty, {});
+            }
+        }
+    };
 };
 
 const std = @import("std");

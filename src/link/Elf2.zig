@@ -10077,6 +10077,7 @@ fn updateContainerTypeInner(
         // This type has changed on this incremental update, so update the lazy code/data.
         try elf.genLazy(pt, .{ .kind = lazy.key, .index = @intCast(lmi) });
     };
+    try elf.genPendingUavs(pt);
 }
 
 pub fn addConst(
@@ -10827,18 +10828,16 @@ fn constProgressName(elf: *Elf, buf: []u8, prefix: []const u8, val: InternPool.I
 }
 
 fn genPending(elf: *Elf, pt: Zcu.PerThread) link.Error!void {
-    while (elf.pending_uavs.pop()) |umi| {
-        var prog_name_buf: [std.Progress.Node.max_name_len]u8 = undefined;
-        const prog_name = elf.constProgressName(&prog_name_buf, "", umi.uavValue(elf));
-        const prog_node = elf.const_prog_node.start(prog_name, 0);
-        defer prog_node.end();
-        try elf.genUav(pt, umi);
+    // Lazy code can need more UAVs, such as the wide tag values in the `@tagName` of a wide enum.
+    while (true) {
+        try elf.genPendingUavs(pt);
+        var lazy_it = elf.lazy.iterator();
+        while (lazy_it.next()) |lazy| while (lazy.value.map.count() - lazy.value.pending_index > 0) {
+            try elf.genLazy(pt, .{ .kind = lazy.key, .index = lazy.value.pending_index });
+            lazy.value.pending_index += 1;
+        };
+        if (elf.pending_uavs.items.len == 0) break;
     }
-    var lazy_it = elf.lazy.iterator();
-    while (lazy_it.next()) |lazy| while (lazy.value.map.count() - lazy.value.pending_index > 0) {
-        try elf.genLazy(pt, .{ .kind = lazy.key, .index = lazy.value.pending_index });
-        lazy.value.pending_index += 1;
-    };
     const gpa = elf.base.comp.gpa;
     switch (elf.base.comp.config.debug_format) {
         .strip => {},
@@ -10857,7 +10856,16 @@ fn genPending(elf: *Elf, pt: Zcu.PerThread) link.Error!void {
         .code_view => unreachable,
     }
     try elf.genPendingDebug(gpa);
-    assert(elf.pending_uavs.items.len == 0); // no UAVs added by lazy code/data or by debug info
+    assert(elf.pending_uavs.items.len == 0); // no UAVs added by debug info
+}
+fn genPendingUavs(elf: *Elf, pt: Zcu.PerThread) link.Error!void {
+    while (elf.pending_uavs.pop()) |umi| {
+        var prog_name_buf: [std.Progress.Node.max_name_len]u8 = undefined;
+        const prog_name = elf.constProgressName(&prog_name_buf, "", umi.uavValue(elf));
+        const prog_node = elf.const_prog_node.start(prog_name, 0);
+        defer prog_node.end();
+        try elf.genUav(pt, umi);
+    }
 }
 fn genPendingDebug(elf: *Elf, gpa: std.mem.Allocator) link.Error!void {
     while (elf.dwarf.debug_addr.map.count() - elf.dwarf.debug_addr.pending_index > 0) {

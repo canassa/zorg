@@ -98,6 +98,14 @@ pub fn wantsLiveness(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
     };
 }
 
+/// Whether the backend wants `Air.Forward` to replace locals with their values. Backends that lower to an
+/// optimizing compiler do this better on their own.
+pub fn wantsForwarding(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
+    const zcu = pt.zcu;
+    const target = &zcu.navFileScope(nav_index).mod.?.resolved_target.result;
+    return target_util.zigBackend(target, zcu.comp.config.use_llvm) == .stage2_x86_64;
+}
+
 /// Every code generation backend has a different MIR representation. However, we want to pass
 /// MIR from codegen to the linker *regardless* of which backend is in use. So, we use this: a
 /// union of all MIR types. The active tag is known from the backend in use; see `AnyMir.tag`.

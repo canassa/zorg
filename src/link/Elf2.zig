@@ -7039,6 +7039,113 @@ fn mapInputSection(elf: *Elf, opts: struct {
     }
     return existing_shndx;
 }
+fn navSection(elf: *Elf, nav_resolved: InternPool.Nav.Resolved) Error!Section.Index {
+    const ip = &elf.base.comp.zcu.?.intern_pool;
+    if (nav_resolved.@"linksection".toSlice(ip)) |@"linksection"| {
+        if (elf.mapInputSection(.{
+            .name = @"linksection",
+            .flags = .{
+                .ALLOC = true,
+                .EXECINSTR = ip.isFunctionType(nav_resolved.type),
+                .WRITE = !nav_resolved.@"const",
+                .TLS = elf.base.comp.config.any_non_single_threaded and
+                    nav_resolved.@"threadlocal",
+            },
+            .entsize = 0,
+        })) |shndx| {
+            return shndx;
+        } else |err| switch (err) {
+            else => |e| return e,
+            error.StripSection,
+            error.TlsSectionUnavailable,
+            error.UnsupportedSectionFlags,
+            error.SectionTypeConflict,
+            error.SectionFlagsConflict,
+            => {}, // fall back to default behavior below
+
+        }
+    }
+    if (elf.base.comp.config.any_non_single_threaded and nav_resolved.@"threadlocal") {
+        return elf.shndx.tdata;
+    } else if (!nav_resolved.@"const") {
+        return .data;
+    } else if (ip.isFunctionType(nav_resolved.type)) {
+        return .text;
+    } else {
+        return .data_rel_ro; // TODO: it would be better to use `.rodata` if the NAV value doesn't have relocs
+    }
+}
+fn navAlignment(zcu: *Zcu, nav_index: InternPool.Nav.Index) Alignment {
+    const nav = zcu.intern_pool.getNav(nav_index);
+    return switch (Type.fromInterned(nav.resolved.?.type).zigTypeTag(zcu)) {
+        .@"fn" => a: {
+            const mod = zcu.navFileScope(nav_index).mod.?;
+            const target = &mod.resolved_target.result;
+            break :a .fromIp(switch (nav.resolved.?.@"align") {
+                else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
+                .none => switch (mod.optimize_mode) {
+                    .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
+                    .small => target_util.minFunctionAlignment(target),
+                }.maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
+            });
+        },
+        else => switch (nav.resolved.?.@"align") {
+            .none => .fromIp(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
+            else => |a| .fromIp(a),
+        },
+    };
+}
+/// The properties of an existing NAV which decide its section and its alignment may have changed in
+/// this incremental update.
+fn updateNavPlacement(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index, nmi: Node.NavMapIndex) Error!void {
+    const gpa = zcu.gpa;
+    const nav_resolved = zcu.intern_pool.getNav(nav_index).resolved.?;
+    const symbol = nmi.symbol(elf).index();
+    const old_ni = symbol.ptr(elf).node.unwrap().?;
+    const shndx = try elf.navSection(nav_resolved);
+    const alignment = navAlignment(zcu, nav_index);
+    try shndx.ensureAligned(elf, alignment);
+    if (elf.getNodeShndx(old_ni) == shndx) {
+        if (alignment.order(old_ni.alignment(&elf.mf)).compare(.gt)) {
+            try old_ni.realign(gpa, &elf.mf, alignment);
+        }
+        return;
+    }
+
+    try elf.nodes.ensureUnusedCapacity(gpa, 1);
+    try elf.node_global_symbols.ensureUnusedCapacity(gpa, 1);
+    elf.resetNodeRelocs(old_ni);
+    const new_ni = elf.addNodeAssumeCapacity(try shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{
+        .alignment = alignment,
+    }), .{ .nav = nmi });
+    elf.moveSymbolToNode(symbol, new_ni, shndx, elf.navType(nav_resolved));
+    if (elf.node_global_symbols.fetchSwapRemove(old_ni)) |kv| {
+        elf.node_global_symbols.putAssumeCapacityNoClobber(new_ni, kv.value);
+        var opt_gsi: Symbol.Global.Index.Optional = .wrap(kv.value);
+        while (opt_gsi.unwrap()) |gsi| : (opt_gsi = gsi.ptr(elf).next_in_node) {
+            elf.moveSymbolToNode(gsi.ptr(elf).symtab_index, new_ni, shndx, elf.navType(nav_resolved));
+        }
+    }
+    var old_node = old_ni.toOptional();
+    try elf.deleteNode(&old_node);
+}
+fn moveSymbolToNode(
+    elf: *Elf,
+    symbol: Symbol.Index,
+    ni: MappedFile.Node.Index,
+    shndx: Section.Index,
+    @"type": std.elf.STT,
+) void {
+    symbol.ptr(elf).node = .wrap(ni);
+    switch (elf.symPtr(symbol)) {
+        inline else => |sym| {
+            var info = elf.targetLoad(&sym.info);
+            info.type = @"type";
+            elf.targetStore(&sym.info, info);
+            elf.targetStore(&sym.shndx, shndx.toSection().?);
+        },
+    }
+}
 fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node.NavMapIndex {
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
@@ -7050,58 +7157,8 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
     const nav_gop = elf.navs.getOrPutAssumeCapacity(nav_index);
     const nmi: Node.NavMapIndex = @fromBackingInt(@intCast(nav_gop.index));
     if (!nav_gop.found_existing) {
-        const shndx: Section.Index = section: {
-            if (nav.resolved.?.@"linksection".toSlice(ip)) |@"linksection"| {
-                if (elf.mapInputSection(.{
-                    .name = @"linksection",
-                    .flags = .{
-                        .ALLOC = true,
-                        .EXECINSTR = ip.isFunctionType(nav.resolved.?.type),
-                        .WRITE = !nav.resolved.?.@"const",
-                        .TLS = elf.base.comp.config.any_non_single_threaded and
-                            nav.resolved.?.@"threadlocal",
-                    },
-                    .entsize = 0,
-                })) |shndx| {
-                    break :section shndx;
-                } else |err| switch (err) {
-                    else => |e| return e,
-                    error.StripSection,
-                    error.TlsSectionUnavailable,
-                    error.UnsupportedSectionFlags,
-                    error.SectionTypeConflict,
-                    error.SectionFlagsConflict,
-                    => {}, // fall back to default behavior below
-
-                }
-            }
-            if (elf.base.comp.config.any_non_single_threaded and nav.resolved.?.@"threadlocal") {
-                break :section elf.shndx.tdata;
-            } else if (!nav.resolved.?.@"const") {
-                break :section .data;
-            } else if (ip.isFunctionType(nav.resolved.?.type)) {
-                break :section .text;
-            } else {
-                break :section .data_rel_ro; // TODO: it would be better to use `.rodata` if the NAV value doesn't have relocs
-            }
-        };
-        const alignment: Alignment = switch (Type.fromInterned(nav.resolved.?.type).zigTypeTag(zcu)) {
-            .@"fn" => a: {
-                const mod = zcu.navFileScope(nav_index).mod.?;
-                const target = &mod.resolved_target.result;
-                break :a .fromIp(switch (nav.resolved.?.@"align") {
-                    else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
-                    .none => switch (mod.optimize_mode) {
-                        .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
-                        .small => target_util.minFunctionAlignment(target),
-                    }.maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
-                });
-            },
-            else => switch (nav.resolved.?.@"align") {
-                .none => .fromIp(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
-                else => |a| .fromIp(a),
-            },
-        };
+        const shndx = try elf.navSection(nav.resolved.?);
+        const alignment = navAlignment(zcu, nav_index);
         try shndx.ensureAligned(elf, alignment);
         const node = elf.addNodeAssumeCapacity(try shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{
             .alignment = alignment,
@@ -9925,6 +9982,7 @@ fn updateNavInner(elf: *Elf, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index)
         },
         else => if (Type.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu)) {
             const nmi = try elf.navMapIndex(zcu, nav_index);
+            try elf.updateNavPlacement(zcu, nav_index, nmi);
             const lsi = nmi.symbol(elf);
             const ni = lsi.index().ptr(elf).node.unwrap().?;
 
@@ -10145,6 +10203,7 @@ fn updateFuncInner(
     const nav = ip.getNav(func.owner_nav);
 
     const nmi = try elf.navMapIndex(zcu, func.owner_nav);
+    try elf.updateNavPlacement(zcu, func.owner_nav, nmi);
     log.debug("updateFunc({f}) = {d}", .{ nav.fqn.fmt(ip), nmi.symbol(elf) });
     const lsi = nmi.symbol(elf);
     const ni = lsi.index().ptr(elf).node.unwrap().?;

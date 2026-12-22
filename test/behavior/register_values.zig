@@ -1,0 +1,394 @@
+//! Values that stay in registers or have a single stack slot: slices kept in
+//! two registers, call arguments moved straight between registers, and named
+//! values that are spilled to the slot where the debugger finds them.
+//! Expected results are computed at comptime by the same functions where possible.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualSlices = std.testing.expectEqualSlices;
+
+noinline fn mix(a: u64, b: u64, c: u64, d: u64) u64 {
+    return a *% 3 +% (b ^ 0x55) *% 5 +% (c +% 7) *% 11 +% (d *% d);
+}
+
+noinline fn rotateArgs(a: u64, b: u64, c: u64, d: u64) u64 {
+    return mix(b, c, d, a);
+}
+noinline fn reverseArgs(a: u64, b: u64, c: u64, d: u64) u64 {
+    return mix(d, c, b, a);
+}
+noinline fn swapTwoArgs(a: u64, b: u64, c: u64, d: u64) u64 {
+    return mix(b, a, c, d);
+}
+noinline fn shiftArgs(a: u64, b: u64, c: u64) u64 {
+    return mix(1, a, b, c);
+}
+noinline fn repeatArg(a: u64, b: u64) u64 {
+    return mix(b, b, a, a);
+}
+noinline fn argsUsedAfter(a: u64, b: u64, c: u64, d: u64) u64 {
+    const first = mix(b, a, d, c);
+    return first ^ mix(a, b, c, d) ^ mix(d, d, a, b) +% a +% b *% c -% d;
+}
+
+test "call arguments permuted between parameter registers" {
+    inline for (.{ rotateArgs, reverseArgs, swapTwoArgs, argsUsedAfter }) |f| {
+        try expectEqual(comptime f(1, 20, 300, 4000), f(1, 20, 300, 4000));
+    }
+    try expectEqual(comptime shiftArgs(1, 20, 300), shiftArgs(1, 20, 300));
+    try expectEqual(comptime repeatArg(1, 20), repeatArg(1, 20));
+}
+
+noinline fn mixKinds(s: []const u8, a: u8, x: f32, b: i16, t: []const u8, y: f64, flag: bool) f64 {
+    var sum: f64 = @floatFromInt(s.len * 1000 + t.len * 100 + a);
+    for (s, 0..) |c, i| sum += @floatFromInt(c * (i + 1));
+    for (t, 0..) |c, i| sum -= @floatFromInt(c * (i + 2));
+    return if (flag) sum + x - y * @as(f64, @floatFromInt(b)) else -sum;
+}
+noinline fn swapKinds(s: []const u8, a: u8, x: f32, b: i16, t: []const u8, y: f64, flag: bool) f64 {
+    return mixKinds(t, a +% 1, @floatCast(y), b, s, x, !flag);
+}
+noinline fn swapHalves(ptr: [*]const u8, len: usize, s: []const u8) u64 {
+    return sliceAndTwo(s, len, ptr);
+}
+noinline fn sliceAndTwo(s: []const u8, len: usize, ptr: [*]const u8) u64 {
+    return s.len * 1000 + len * 10 + ptr[len - 1] + s[0];
+}
+
+test "slice, float and small integer arguments permuted" {
+    try expectEqual(comptime swapKinds("abc", 255, 1.5, -3, "defgh", 2.25, false), swapKinds("abc", 255, 1.5, -3, "defgh", 2.25, false));
+    try expectEqual(comptime swapKinds("abc", 7, 1.5, -3, "", 2.25, true), swapKinds("abc", 7, 1.5, -3, "", 2.25, true));
+    try expectEqual(3 * 1000 + 2 * 10 + 'y' + 'a', swapHalves("xy", 2, "abc"));
+}
+
+fn cAdd(a: i8, b: u16, c: i32, d: bool, e: u64, f: i64) callconv(.c) i64 {
+    return a + @as(i64, b) * 2 + c + @intFromBool(d) + @as(i64, @intCast(e)) - f;
+}
+noinline fn callC(f: i64, d: bool, c: i32, a: i8, e: u64, b: u16) i64 {
+    return cAdd(a, b, c, d, e, f);
+}
+fn callZigFromC(a: u64, b: u64, c: u64, d: u64) callconv(.c) u64 {
+    return mix(d, a, b, c);
+}
+
+test "arguments moved between calling conventions" {
+    try expectEqual(@as(i64, -100 + 130000 - 5 + 1 + 40 - 9), callC(9, true, -5, -100, 40, 65000));
+    try expectEqual(mix(4, 1, 2, 3), callZigFromC(1, 2, 3, 4));
+}
+
+noinline fn callThroughPointer(f: *const fn (u64, u64, u64, u64) u64, a: u64, b: u64) u64 {
+    return f(b, a, b, a);
+}
+
+test "call through a function pointer passed in a parameter register" {
+    try expectEqual(mix(2, 1, 2, 1), callThroughPointer(&mix, 1, 2));
+}
+
+const Lists = struct {
+    prefix: u32,
+    a: []const u32,
+    b: []u32,
+    lengths: [3]usize = @splat(0),
+};
+
+noinline fn sliceFields(l: *Lists, which: bool, n: usize) usize {
+    const s = if (which) l.a else l.b;
+    l.a = l.b[0..n];
+    l.a.len -= 1;
+    const t = l.a;
+    l.lengths = .{ s.len, t.len, l.b.len };
+    l.b = l.b[1..];
+    return s.len * 100 + t.len * 10 + l.b.len + s[0] + t[t.len - 1];
+}
+
+test "slices loaded right after their length or pointer was stored" {
+    var items: [6]u32 = .{ 1, 2, 3, 4, 5, 6 };
+    var l: Lists = .{ .prefix = 9, .a = &.{ 7, 8 }, .b = &items };
+    try expectEqual(@as(usize, 200 + 30 + 5 + 7 + 3), sliceFields(&l, true, 4));
+    try expectEqualSlices(usize, &.{ 2, 3, 6 }, &l.lengths);
+    try expectEqual(@as(usize, 500 + 10 + 4 + 2 + 2), sliceFields(&l, false, 2) + 0 * l.prefix);
+}
+
+noinline fn manySlices(all: *const [9][]const u8, order: []const u8) u64 {
+    const a = all[order[0]];
+    const b = all[order[1]];
+    const c = all[order[2]];
+    const d = all[order[3]];
+    const e = all[order[4]];
+    const f = all[order[5]];
+    const g = all[order[6]];
+    const h = all[order[7]];
+    const i = all[order[8]];
+    var hash: u64 = 0;
+    for ([_][]const u8{ a, b, c, d, e, f, g, h, i }) |s| {
+        hash = hash *% 31 +% s.len;
+        for (s) |byte| hash = hash *% 31 +% byte;
+    }
+    return hash +% a.len +% i.len *% @intFromPtr(b.ptr - @intFromPtr(b.ptr) + 1);
+}
+
+test "more slices than register pairs" {
+    const all: [9][]const u8 = .{ "", "a", "bc", "def", "ghij", "klmno", "pqrstu", "vwxyz01", "23456789" };
+    const order = [_]u8{ 8, 0, 7, 1, 6, 2, 5, 3, 4 };
+    var expected: u64 = 0;
+    for (order) |index| {
+        expected = expected *% 31 +% all[index].len;
+        for (all[index]) |byte| expected = expected *% 31 +% byte;
+    }
+    try expectEqual(expected +% 8 +% 4, manySlices(&all, &order));
+}
+
+noinline fn optionalSlice(s: ?[]const u8, e: anyerror![]const u16) usize {
+    const n = if (s) |x| x.len + x[0] else 1;
+    const m = if (e) |x| x.len + x[0] else |err| @intFromBool(err == error.Nope);
+    return n * 1000 + m;
+}
+
+test "slices unwrapped from optionals and error unions" {
+    try expectEqual(@as(usize, (2 + 'x') * 1000 + 3 + 500), optionalSlice("xy", &.{ 500, 1, 2 }));
+    try expectEqual(@as(usize, 1001), optionalSlice(null, error.Nope));
+}
+
+noinline fn get(x: u64) u64 {
+    return x *% 3 +% 1;
+}
+
+/// The names give `a`, `b` and `c` a slot. Operations that consume them must not modify it, and
+/// each path to a merge must have written it.
+noinline fn namedValues(n: u64, which: u8) [4]u64 {
+    const a = get(n);
+    const b = get(a);
+    const alias = a;
+    const c = switch (which) {
+        0 => a +% 1,
+        1 => blk: {
+            const inner = b;
+            if (inner % 2 == 0) break :blk get(inner);
+            const more = inner -% alias;
+            break :blk more;
+        },
+        2 => blk: {
+            for (0..3) |i| if (get(i +% b) % 5 == 0) break :blk a +% i;
+            break :blk get(alias);
+        },
+        else => b,
+    };
+    const d = b +% 1;
+    const e = d ^ c;
+    return .{ get(a), d, e +% alias, get(c) };
+}
+
+test "named values consumed by later operations" {
+    inline for (.{ 0, 1, 2, 7, 1 << 63 }) |n| inline for (.{ 0, 1, 2, 3 }) |which| {
+        try expectEqual(comptime namedValues(n, which), namedValues(n, which));
+    };
+}
+
+noinline fn namedInLoop(items: []const u32, limit: u32) [3]u32 {
+    var sum: u32 = 0;
+    var skipped: u32 = 0;
+    var last: u32 = 0;
+    for (items, 0..) |item, i| {
+        const x = @as(u32, @truncate(get(item)));
+        const name = item;
+        if (x > limit) {
+            const copy = name;
+            skipped += @truncate(get(copy));
+            continue;
+        }
+        const y = x +% @as(u32, @intCast(i));
+        last = @truncate(get(y));
+        sum +%= y ^ name ^ last;
+    }
+    return .{ sum, skipped, last };
+}
+
+test "named values in loops with calls" {
+    const items = [_]u32{ 5, 1, 9, 200, 3, 4, 77 };
+    try expectEqual(comptime namedInLoop(&items, 100), namedInLoop(&items, 100));
+}
+
+noinline fn stackArgs(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u8, k: []const u8) u64 {
+    const x = i +% 1;
+    const y = @as(u64, j) *% 2;
+    const z = k.len +% i;
+    return mix(x, y, z, i) +% mix(i, j, k.len, k[0]) +% (a ^ b ^ c ^ d ^ e ^ f ^ g ^ h);
+}
+
+test "arguments passed on the stack stay unmodified" {
+    try expectEqual(comptime stackArgs(1, 2, 3, 4, 5, 6, 7, 8, 90, 10, "hi"), stackArgs(1, 2, 3, 4, 5, 6, 7, 8, 90, 10, "hi"));
+}
+
+noinline fn wideNamed(p: *const [4]u64, q: *const [4]u64) [4]u64 {
+    const a = p.*;
+    const b = q.*;
+    const va: @Vector(4, u64) = a;
+    const vb: @Vector(4, u64) = b;
+    const sum = va +% vb;
+    const twice = sum +% sum;
+    const mixed = twice ^ va;
+    const big: u256 = @bitCast(p.*);
+    const bigger = big +% 1;
+    const biggest = bigger *% 3;
+    return .{ mixed[0], twice[1] +% sum[1], @truncate(biggest >> 64), @truncate(bigger) };
+}
+
+test "wide named values consumed by later operations" {
+    const p = [4]u64{ std.math.maxInt(u64), 2, 3, 4 };
+    const q = [4]u64{ 10, 20, 30, 40 };
+    const r = wideNamed(&p, &q);
+    try expectEqual(@as(u64, 18) ^ std.math.maxInt(u64), r[0]);
+    try expectEqual(@as(u64, 66), r[1]);
+    try expectEqual(@as(u64, @truncate((@as(u256, @bitCast(p)) +% 1) *% 3 >> 64)), r[2]);
+    try expectEqual(@as(u64, 0), r[3]);
+}
+
+/// `a` and `b` die in the same parameter register in one branch, and are used in the others.
+noinline fn argsDieInBranch(n: u64, which: u8) u64 {
+    const a = get(n);
+    const b = get(n +% 1);
+    const c = get(n +% 2);
+    if (which == 0) {
+        const x = get(a);
+        const y = get(b);
+        return x -% y +% get(c);
+    } else if (which == 1) {
+        return mix(c, a, b, 1);
+    }
+    return switch (which) {
+        2 => get(c) +% get(b) *% get(a),
+        3 => a ^ b *% c,
+        else => a +% (if (n > 3) get(b) else mix(1, b, 2, c)) -% c,
+    };
+}
+
+test "arguments that die in one branch and are used in another" {
+    inline for (.{ 0, 1, 9 }) |n| inline for (.{ 0, 1, 2, 3, 4 }) |which| {
+        try expectEqual(comptime argsDieInBranch(n, which), argsDieInBranch(n, which));
+    };
+}
+
+fn clobberCalleeSaved(x: u64) callconv(.c) u64 {
+    if (builtin.cpu.arch != .x86_64 or builtin.zig_backend == .stage2_c) return get(x);
+    asm volatile (
+        \\ xorl %%r12d, %%r12d
+        \\ xorl %%r13d, %%r13d
+        \\ xorl %%r14d, %%r14d
+        \\ xorl %%r15d, %%r15d
+        :
+        : [x] "{rax}" (x),
+        : .{ .r12 = true, .r13 = true, .r14 = true, .r15 = true, .cc = true });
+    return get(x);
+}
+
+noinline fn loopOverClobbers(n: u64) u64 {
+    var sum: u64 = 1;
+    var i: u64 = 0;
+    var product: u64 = 1;
+    var last: ?*const u64 = null;
+    const seven: u64 = 7;
+    while (i < n) : (i += 1) {
+        sum +%= clobberCalleeSaved(i) *% product;
+        product *%= 3;
+        if (i == 2) last = &seven;
+    }
+    return sum +% product +% i +% if (last) |ptr| ptr.* else 0;
+}
+
+test "locals in loops around calls that use every callee-saved register" {
+    var sum: u64 = 1;
+    var product: u64 = 1;
+    for (0..5) |i| {
+        sum +%= (i * 3 + 1) *% product;
+        product *%= 3;
+    }
+    try expectEqual(sum +% product +% 5 +% 7, loopOverClobbers(5));
+}
+
+fn sumLoop(comptime cc: std.lang.CallingConvention) type {
+    return struct {
+        fn f(items: [*]const u32, len: usize, depth: u32) callconv(cc) u64 {
+            var sum: u64 = 0;
+            var i: usize = 0;
+            while (i < len) : (i += 1) {
+                sum += items[i];
+                if (i == 1 and depth > 0) sum += f(items, len, depth - 1);
+            }
+            return sum;
+        }
+    };
+}
+
+test "locals in loops of functions with other calling conventions" {
+    const items = [_]u32{ 1, 2, 3, 4 };
+    var i: usize = 0;
+    var total: u64 = 0;
+    while (i < 3) : (i += 1) {
+        total += sumLoop(.c).f(&items, items.len, 2);
+        if (builtin.cpu.arch == .x86_64 and builtin.zig_backend != .stage2_c) {
+            total += sumLoop(.{ .x86_64_sysv = .{} }).f(&items, items.len, 1);
+            total += sumLoop(.{ .x86_64_win = .{} }).f(&items, items.len, 1);
+        } else total += 40;
+    }
+    try expectEqual(@as(u64, 3 * (30 + 40)), total);
+}
+
+noinline fn runMachine(code: []const u8) error{ Bad, End }!i64 {
+    var acc: i64 = 0;
+    var pc: usize = 0;
+    var steps: u16 = 0;
+    errdefer acc = -1;
+    run: switch (code[0]) {
+        '+' => {
+            acc += 1;
+            pc += 1;
+            steps += 1;
+            continue :run code[pc];
+        },
+        'd' => {
+            acc *= 2;
+            pc += 1;
+            steps += 1;
+            continue :run code[pc];
+        },
+        'j' => {
+            pc = try target(code, pc);
+            steps += 1;
+            continue :run code[pc];
+        },
+        '.' => return acc * 1000 + steps,
+        else => return error.Bad,
+    }
+}
+noinline fn target(code: []const u8, pc: usize) error{End}!usize {
+    const next = pc + code[pc + 1] - '0';
+    return if (next < code.len) next else error.End;
+}
+
+test "locals in labeled switch loops and error paths" {
+    try expectEqual(comptime runMachine("++d+j4??dd."), runMachine("++d+j4??dd."));
+    try expectEqual(error.Bad, runMachine("++x"));
+    try expectEqual(error.End, runMachine("+j9."));
+}
+
+noinline fn addressTaken(n: u32) u32 {
+    var plain: u32 = 0;
+    var pointed: u32 = 1;
+    var i: u32 = 0;
+    const ptr = &pointed;
+    while (i < n) : (i += 1) {
+        ptr.* += i;
+        plain += pointed;
+        bump(if (i % 2 == 0) &pointed else &i);
+    }
+    return plain * 100 + pointed;
+}
+noinline fn bump(p: *u32) void {
+    p.* += 1;
+}
+
+test "locals in loops whose address is taken" {
+    try expectEqual(comptime addressTaken(9), addressTaken(9));
+}

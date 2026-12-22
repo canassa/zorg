@@ -180397,7 +180397,20 @@ fn genSetMem(
 
                 try cg.genSetMem(base, disp, ty, .{ .register = src_reg }, opts);
             },
-            else => try cg.genInlineMemcpy(dst_ptr_mcv, src_mcv.address(), .{ .immediate = abi_size }, .{ .no_alias = true }),
+            else => {
+                if (cg.isRegPairSlice(ty)) switch (src_mcv) {
+                    // See `tempTryLoadSlice`.
+                    .indirect, .load_frame => {
+                        const src_lock = if (src_mcv.getReg()) |reg| cg.register_manager.lockReg(reg) else null;
+                        defer if (src_lock) |lock| cg.register_manager.unlockReg(lock);
+                        for ([_]i32{ 0, 8 }) |off|
+                            try cg.genSetMem(base, disp + off, .usize, src_mcv.address().offset(off).deref(), opts);
+                        return;
+                    },
+                    else => {},
+                };
+                try cg.genInlineMemcpy(dst_ptr_mcv, src_mcv.address(), .{ .immediate = abi_size }, .{ .no_alias = true });
+            },
         },
         .air_ref => |src_ref| try cg.genSetMem(base, disp, ty, try cg.resolveInst(src_ref), opts),
     }
@@ -183442,8 +183455,18 @@ const Temp = struct {
         try cg.register_manager.getReg(new_reg, new_temp_index.toIndex());
         cg.temp_type[@backingInt(new_temp_index)] = ty;
         new_temp_index.tracking(cg).* = .init(.{ .register = new_reg });
-        while (try temp.toBase(false, cg)) {}
-        try temp.readTo(ty, .{ .register = new_reg }, .{}, cg);
+        const val = temp.tracking(cg).short;
+        if (new_reg.isClass(.general_purpose) and switch (val) {
+            else => false,
+            .immediate, .lea_frame => true,
+            inline .register, .register_offset => |pl, tag| (if (tag == .register) pl else pl.reg).isClass(.general_purpose),
+        }) {
+            // No need to go through memory.
+            try cg.genSetReg(new_reg, ty, val, .{});
+        } else {
+            while (try temp.toBase(false, cg)) {}
+            try temp.readTo(ty, .{ .register = new_reg }, .{}, cg);
+        }
         try temp.die(cg);
         temp.* = .{ .index = new_temp_index.toIndex() };
         return true;
@@ -183465,13 +183488,21 @@ const Temp = struct {
         for (new_regs) |new_reg| try cg.register_manager.getReg(new_reg, new_temp_index.toIndex());
         cg.temp_type[@backingInt(new_temp_index)] = ty;
         new_temp_index.tracking(cg).* = .init(.{ .register_pair = new_regs });
-        while (try temp.toBase(false, cg)) {}
-        for (new_regs, 0..) |new_reg, reg_index| try temp.readTo(
-            .usize,
-            .{ .register = new_reg },
-            .{ .disp = @intCast(8 * reg_index) },
-            cg,
-        );
+        const val = temp.tracking(cg).short;
+        if (val == .register_pair and for (val.register_pair ++ new_regs) |reg| {
+            if (!reg.isClass(.general_purpose)) break false;
+        } else true) {
+            // No need to go through memory.
+            try cg.genCopy(ty, .{ .register_pair = new_regs }, val, .{});
+        } else {
+            while (try temp.toBase(false, cg)) {}
+            for (new_regs, 0..) |new_reg, reg_index| try temp.readTo(
+                .usize,
+                .{ .register = new_reg },
+                .{ .disp = @intCast(8 * reg_index) },
+                cg,
+            );
+        }
         try temp.die(cg);
         temp.* = .{ .index = new_temp_index.toIndex() };
         return true;
@@ -183667,6 +183698,23 @@ const Temp = struct {
     };
 
     fn load(ptr: *Temp, val_ty: Type, opts: AccessOptions, cg: *CodeGen) InnerError!Temp {
+        if (cg.isRegPairSlice(val_ty)) {
+            try ptr.toOffset(opts.disp, cg);
+            while (try ptr.toLea(cg)) {}
+            switch (ptr.tracking(cg).short) {
+                .register, .register_offset, .lea_frame => if (try cg.tempTryLoadSlice(
+                    val_ty,
+                    ptr.tracking(cg).short.deref(),
+                    0,
+                )) |val| return val,
+                else => {},
+            }
+            return ptr.loadMem(val_ty, .{}, cg);
+        }
+        return ptr.loadMem(val_ty, opts, cg);
+    }
+
+    fn loadMem(ptr: *Temp, val_ty: Type, opts: AccessOptions, cg: *CodeGen) InnerError!Temp {
         const val = try cg.tempAlloc(val_ty);
         try ptr.toOffset(opts.disp, cg);
         while (try ptr.toLea(cg)) {}
@@ -183705,6 +183753,7 @@ const Temp = struct {
         const zcu = cg.pt.zcu;
         const val_ty = val.typeOf(cg);
         try ptr.toOffset(opts.disp, cg);
+        try val.preferSliceRegs(cg);
         while (try ptr.toLea(cg)) {}
         val_to_gpr: while (true) : (while (try ptr.toLea(cg) or
             try val.toRegClass(false, .general_purpose, cg))
@@ -183821,7 +183870,31 @@ const Temp = struct {
         }
     }
 
+    /// Before a copy of `val`, see `tempTryLoadSlice`.
+    fn preferSliceRegs(val: *Temp, cg: *CodeGen) InnerError!void {
+        if (!cg.isRegPairSlice(val.typeOf(cg))) return;
+        const val_mcv = val.tracking(cg).short;
+        switch (val_mcv) {
+            .indirect, .load_frame => {},
+            else => return,
+        }
+        const new_val = try cg.tempTryLoadSlice(val.typeOf(cg), val_mcv, 0) orelse return;
+        try val.die(cg);
+        val.* = new_val;
+    }
+
     fn read(src: *Temp, val_ty: Type, opts: AccessOptions, cg: *CodeGen) InnerError!Temp {
+        if (cg.isRegPairSlice(val_ty)) {
+            while (try src.toBase(false, cg)) {}
+            switch (src.tracking(cg).short) {
+                .indirect, .load_frame => if (try cg.tempTryLoadSlice(
+                    val_ty,
+                    src.tracking(cg).short,
+                    opts.disp,
+                )) |val| return val,
+                else => {},
+            }
+        }
         var val = try cg.tempAlloc(val_ty);
         while (try src.toBase(false, cg)) {}
         try src.readTo(val_ty, val.tracking(cg).short, opts, cg);
@@ -183863,6 +183936,7 @@ const Temp = struct {
     fn write(dst: *Temp, val: *Temp, opts: AccessOptions, cg: *CodeGen) InnerError!void {
         const zcu = cg.pt.zcu;
         const val_ty = val.typeOf(cg);
+        try val.preferSliceRegs(cg);
         while (try dst.toBase(false, cg)) {}
         val_to_gpr: while (true) : (while (try dst.toBase(false, cg) or
             try val.toRegClass(false, .general_purpose, cg))
@@ -190247,6 +190321,30 @@ fn tempAlloc(cg: *CodeGen, ty: Type) InnerError!Temp {
     );
     cg.temp_type[@backingInt(temp_index)] = ty;
     cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(temp_index) + 1));
+    return .{ .index = temp_index.toIndex() };
+}
+
+fn isRegPairSlice(cg: *CodeGen, ty: Type) bool {
+    return ty.isSlice(cg.pt.zcu) and ty.abiSize(cg.pt.zcu) == 16;
+}
+
+/// Loads a slice into two registers if two are free. A copy to the stack
+/// through a vector register would wait for the two halves when they were just
+/// stored one by one, and every use of the length or pointer would reload it.
+fn tempTryLoadSlice(cg: *CodeGen, ty: Type, src: MCValue, disp: i32) InnerError!?Temp {
+    const temp_index = cg.next_temp_index;
+    const regs = cg.register_manager.tryAllocRegs(
+        2,
+        @splat(temp_index.toIndex()),
+        abi.RegisterClass.gp,
+    ) orelse return null;
+    temp_index.tracking(cg).* = .init(.{ .register_pair = regs });
+    cg.temp_type[@backingInt(temp_index)] = ty;
+    cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(temp_index) + 1));
+    for (regs, 0..) |reg, reg_index| try cg.asmRegisterMemory(.{ ._, .mov }, reg.to64(), try src.mem(cg, .{
+        .size = .qword,
+        .disp = disp + @as(i32, @intCast(8 * reg_index)),
+    }));
     return .{ .index = temp_index.toIndex() };
 }
 

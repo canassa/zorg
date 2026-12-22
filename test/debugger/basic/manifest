@@ -1,4 +1,5 @@
 #exe {
+-fno-auto-inline
 --name basic
 -Mroot=basic.zig
 #}

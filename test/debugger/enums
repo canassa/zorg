@@ -7,6 +7,7 @@ passes, but prints errors
 #skip x86_64-linux-none-incremental-selfhosted-new-pic
 
 #exe {
+-fno-auto-inline
 --name enums
 -Mroot=enums.zig
 #}

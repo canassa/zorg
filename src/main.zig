@@ -545,7 +545,9 @@ const compile_usage =
     \\  -j<N>                     Limit concurrent jobs (default is to use all CPU cores)
     \\  -fincremental             Enable incremental compilation
     \\  -fno-incremental          Disable incremental compilation
-    \\  -fauto-inline             Also inline tiny functions in debug builds. No effect with LLVM
+    \\  -fauto-inline             Inline tiny functions in debug builds too. The default for the
+    \\                            self-hosted x86_64 backend, except with -fincremental or
+    \\                            -fnew-linker. No effect with LLVM
     \\  -fno-auto-inline          Never inline calls automatically. No effect with LLVM
     \\  -femit-bin[=path]         (default) Output machine code
     \\  -fno-emit-bin             Do not output machine code

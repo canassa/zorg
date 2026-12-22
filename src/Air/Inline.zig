@@ -16,11 +16,12 @@ pub const Error = Allocator.Error;
 pub const default_threshold = 12;
 
 /// The `-f[no-]auto-inline` or `--debug-auto-inline` setting, which overrides whether and how the
-/// pass runs. The pass still only runs for backends that want it (`codegen.wantsInlining`).
+/// pass runs. The pass still only runs for the backends that `Mode.init` lists.
 pub const Override = union(enum) {
     /// `-fno-auto-inline`
     off,
-    /// `-fauto-inline`: run in Debug too, in `Mode.tiny`. The optimized modes run it anyway.
+    /// `-fauto-inline`: run in Debug even where that is not the default, in `Mode.tiny`. The
+    /// optimized modes run it anyway.
     every_mode,
     /// Run in this mode in every optimization mode, Debug included.
     on: Mode,
@@ -36,7 +37,9 @@ pub const Override = union(enum) {
         return .{ .on = .{ .threshold = threshold } };
     }
 
-    /// The setting changes the generated code, so this is part of the cache hash.
+    /// The setting changes the generated code, so this is part of the cache hash. What `null` means
+    /// depends on the target, the optimization mode, the backend and the linker, which are in the
+    /// hash themselves, and on the compiler version, which is too.
     pub fn cacheKey(override: ?Override) u64 {
         const kind: u32, const threshold: u32 = switch (override orelse return 0) {
             .off => .{ 1, 0 },
@@ -62,24 +65,34 @@ pub const Mode = union(enum) {
     /// Only callees of cost up to `all_limit` are cached. For testing the pass.
     all,
 
-    /// The mode for a module built with `optimize_mode`, or `null` to not run the pass.
-    pub fn init(override: ?Override, optimize_mode: std.lang.Optimize) ?Mode {
-        if (override) |o| switch (o) {
-            .off => return null,
-            .every_mode => if (optimize_mode == .debug) return .{ .tiny = default_threshold },
-            .on => |mode| return mode,
+    /// The mode for the functions of `mod`, or `null` to not run the pass.
+    pub fn init(zcu: *const Zcu, mod: *const Module) ?Mode {
+        const config = &zcu.comp.config;
+        const debug_default = switch (target_util.zigBackend(&mod.resolved_target.result, config.use_llvm)) {
+            // An inlined function has to look like a called one in a debugger and in a stack trace.
+            // `codegen/x86_64/InlineDebug.zig` and `link/Dwarf.zig` see to that. The debug info that the
+            // new linker writes (`link/Dwarf2.zig`) loses the caller of an inlined call in stack traces,
+            // and names wrong lines in incremental compilation.
+            .stage2_x86_64 => !config.use_new_linker and !config.incremental,
+            .stage2_aarch64 => false,
+            // LLVM inlines on its own, and the C backend leaves it to the C compiler.
+            else => return null,
         };
-        return switch (optimize_mode) {
-            // Inlining makes stepping through code in a debugger confusing.
-            .debug => null,
+        const run_debug = if (zcu.comp.auto_inline) |override| switch (override) {
+            .off => return null,
+            .every_mode => true,
+            .on => |mode| return mode,
+        } else debug_default;
+        return switch (mod.optimize_mode) {
+            .debug => if (run_debug) .{ .tiny = default_threshold } else null,
             .safe, .fast, .small => .{ .threshold = default_threshold },
         };
     }
 
-    /// Whether an inlined call of `func` in code built with `optimize_mode` may come from the pass,
-    /// not from an `inline fn`. That includes `@call(.always_inline, ...)`, which looks the same in AIR.
-    pub fn mayInline(zcu: *const Zcu, optimize_mode: std.lang.Optimize, func: InternPool.Index) bool {
-        return init(zcu.comp.auto_inline, optimize_mode) != null and
+    /// Whether an inlined call of `func` in the code of `mod` may come from the pass, not from an
+    /// `inline fn`. That includes `@call(.always_inline, ...)`, which looks the same in AIR.
+    pub fn mayInline(zcu: *const Zcu, mod: *const Module, func: InternPool.Index) bool {
+        return init(zcu, mod) != null and
             zcu.typeToFunc(.fromInterned(zcu.funcInfo(func).ty)).?.cc != .@"inline";
     }
 
@@ -1548,3 +1561,4 @@ const InternPool = @import("../InternPool.zig");
 const Module = @import("../Module.zig");
 const Type = @import("../Type.zig");
 const Zcu = @import("../Zcu.zig");
+const target_util = @import("../target.zig");

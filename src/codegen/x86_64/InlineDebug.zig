@@ -15,7 +15,7 @@ const Line = @FieldType(Mir.Inst.Data, "line_column");
 /// Call before the inlined body `body` of `func` starts. In Debug, stores the arguments where the
 /// debugger finds them, as they would be when the prologue of a called function ends.
 pub fn enter(cg: *CodeGen, func: InternPool.Index, body: []const Air.Inst.Index) !InlineDebug {
-    if (cg.mod.strip or !Air.Inline.Mode.mayInline(cg.pt.zcu, cg.mod.optimize_mode, func))
+    if (cg.mod.strip or !Air.Inline.Mode.mayInline(cg.pt.zcu, cg.mod, func))
         return .{ .active = false, .line = null };
     if (cg.mod.optimize_mode == .debug) for (body) |inst| switch (cg.air.instructions.items(.tag)[@backingInt(inst)]) {
         .alloc => {},

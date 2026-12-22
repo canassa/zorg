@@ -1,4 +1,5 @@
 #exe {
+-fno-auto-inline
 --name pointers
 -Mroot=pointers.zig
 #}

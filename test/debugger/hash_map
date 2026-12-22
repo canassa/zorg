@@ -1,4 +1,5 @@
 #exe {
+-fno-auto-inline
 --name hash_map
 -Mroot=main.zig
 #}

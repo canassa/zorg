@@ -1834,8 +1834,8 @@ pub const WipNav = struct {
         const zcu = wip_nav.pt.zcu;
         const ip = &zcu.intern_pool;
         const func_info = zcu.funcInfo(func);
-        const optimize_mode = zcu.navFileScope(zcu.funcInfo(wip_nav.func).owner_nav).mod.?.optimize_mode;
-        if (!Air.Inline.Mode.mayInline(zcu, optimize_mode, func)) return wip_nav.refNav(func_info.owner_nav);
+        const mod = zcu.navFileScope(zcu.funcInfo(wip_nav.func).owner_nav).mod.?;
+        if (!Air.Inline.Mode.mayInline(zcu, mod, func)) return wip_nav.refNav(func_info.owner_nav);
 
         const unit, _ = try dwarf.getNavEntry(func_info.owner_nav);
         const gop = try dwarf.inline_origins.getOrPut(dwarf.gpa, func_info.owner_nav);

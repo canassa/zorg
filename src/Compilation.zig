@@ -7478,6 +7478,8 @@ fn buildOutputFromZig(
         .clang_passthrough_mode = comp.clang_passthrough_mode,
         .skip_linker_dependencies = true,
         .environ_map = comp.environ_map,
+        // Only for `--debug-rt`: a flag of the root module does not change optimized libraries.
+        .auto_inline = if (optimize_mode == .debug) comp.auto_inline else null,
     }) catch |err| switch (err) {
         error.CreateFail => {
             comp.lockAndSetMiscFailure(misc_task_tag, "sub-compilation of {t} failed: {f}", .{ misc_task_tag, sub_create_diag });

@@ -701,8 +701,8 @@ const Survey = struct {
 
 /// The size estimate of `body`, in roughly the number of machine instructions it adds to a caller.
 /// Instructions that generate no code (debug info, blocks, breaks, returns, allocations) are free,
-/// a call costs `call_cost`, and code that a branch hint marks cold is free: it is out of the way
-/// of the hot path and usually ends in a panic.
+/// a call costs `call_cost`, and code that a branch hint marks cold is free, as is the branch to
+/// it: it is out of the way of the hot path and usually ends in a panic.
 pub fn bodyCost(air: *const Air, body: []const Air.Inst.Index) u32 {
     const tags = air.instructions.items(.tag);
     var cost: u32 = 0;
@@ -726,6 +726,11 @@ pub fn bodyCost(air: *const Air, body: []const Air.Inst.Index) u32 {
             .save_err_return_trace_index,
             => 0,
             .call, .call_always_tail, .call_never_tail, .call_never_inline => call_cost,
+            .cond_br => cost: {
+                // The jump to a cold side, such as that of a safety check, is one that is not taken.
+                const hints = air.unwrapCondBr(inst).branch_hints;
+                break :cost @intFromBool(hints.true != .cold and hints.false != .cold);
+            },
             else => 1,
         };
         cost +|= switch (tag) {

@@ -39,7 +39,14 @@ const FrameIndex = bits.FrameIndex;
 
 const InnerError = codegen.Error || error{OutOfRegisters};
 
-pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
+pub fn legalizeFeatures(target: *const std.Target) *const Air.Legalize.Features {
+    const base = comptime legalizeFeaturesBase();
+    if (!target.cpu.has(.x86, .sse4_2)) return base;
+    if (!target.cpu.has(.x86, .avx2)) return comptime &base.unionWith(.initOne(.keep_vector_ops_128));
+    return comptime &base.unionWith(.initMany(&.{ .keep_vector_ops_128, .keep_vector_ops_256 }));
+}
+
+fn legalizeFeaturesBase() *const Air.Legalize.Features {
     return comptime &.initMany(&.{
         .scalarize_mul_sat,
         .scalarize_div_floor,
@@ -2495,7 +2502,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
         cg.reused_operands = .empty;
         try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 1);
         switch (air_tags[@backingInt(inst)]) {
-            .select => try cg.airSelect(inst),
+            .select => if (air_datas[@backingInt(inst)].pl_op.operand.toInterned()) |cond|
+                try cg.airConstantSelect(inst, .fromInterned(cond))
+            else
+                try cg.airSelect(inst),
             .shuffle_one, .shuffle_two => @panic("x86_64 TODO: shuffle_one/shuffle_two"),
 
             .arg => try cg.airArg(inst),
@@ -61459,8 +61469,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .shr, .shr_exact => |air_tag| {
+            .shr, .shr_exact => |air_tag| fallback: {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
+                if (cg.typeOf(bin_op.lhs).isVector(zcu)) break :fallback try cg.airVectorShift(inst, .srl);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
                 cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
@@ -62023,8 +62034,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .shl, .shl_exact => |air_tag| {
+            .shl, .shl_exact => |air_tag| fallback: {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
+                if (cg.typeOf(bin_op.lhs).isVector(zcu)) break :fallback try cg.airVectorShift(inst, .sll);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
                 cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
@@ -82199,9 +82211,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .cmp_vector, .cmp_vector_optimized => |air_tag| {
+            .cmp_vector, .cmp_vector_optimized => |air_tag| fallback: {
                 const ty_pl = air_datas[@backingInt(inst)].ty_pl;
                 const vector_cmp = cg.air.extraData(Air.VectorCmp, ty_pl.payload).data;
+                if (cg.typeOf(vector_cmp.lhs).isVector(zcu)) break :fallback try cg.airVectorCompare(inst);
                 var ops = try cg.tempsFromOperands(inst, .{ vector_cmp.lhs, vector_cmp.rhs });
                 var res: [1]Temp = undefined;
                 (err: switch (vector_cmp.compareOperator()) {
@@ -104277,7 +104290,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const res_ty = array_ty.childType(zcu);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
-                cg.select(&res, &.{res_ty}, &ops, comptime &.{ .{
+                if (try cg.elemOfVectorRegister(&ops[0], bin_op.rhs)) |elem| {
+                    res[0] = elem;
+                } else cg.select(&res, &.{res_ty}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .bool_vec = .dword }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_gpr, .imm32, .none } },
@@ -182341,6 +182356,293 @@ fn airSelect(self: *CodeGen, inst: Air.Inst.Index) !void {
         break :result dst_mcv;
     };
     return self.finishAir(inst, result, .{ pl_op.operand, extra.lhs, extra.rhs });
+}
+
+/// While the register of `temp` is locked, loading something else does not spill it.
+fn lockTemp(cg: *CodeGen, temp: Temp) RegisterLock {
+    return cg.register_manager.lockRegAssumeUnused(temp.tracking(cg).short.register);
+}
+
+/// `dst = lhs <op> rhs`. `rhs` is not `dst`, unless there are instructions with three operands.
+fn asmVectorOp(cg: *CodeGen, avx: Mir.Inst.Fixes, sse: Mir.Inst.Fixes, tag: Mir.Inst.Tag, dst: Register, lhs: Register, rhs: Register) !void {
+    if (cg.hasFeature(.avx)) return cg.asmRegisterRegisterRegister(.{ avx, tag }, dst, lhs, rhs);
+    if (dst != lhs) {
+        assert(dst != rhs);
+        try cg.asmRegisterRegister(.{ ._dqa, .mov }, dst, lhs);
+    }
+    try cg.asmRegisterRegister(.{ sse, tag }, dst, rhs);
+}
+
+fn asmVectorImmediateOp(cg: *CodeGen, avx: Mir.Inst.Fixes, sse: Mir.Inst.Fixes, tag: Mir.Inst.Tag, dst: Register, src: Register, imm: Immediate) !void {
+    if (cg.hasFeature(.avx)) return cg.asmRegisterRegisterImmediate(.{ avx, tag }, dst, src, imm);
+    if (dst != src) try cg.asmRegisterRegister(.{ ._dqa, .mov }, dst, src);
+    try cg.asmRegisterImmediate(.{ sse, tag }, dst, imm);
+}
+
+/// A shift that `Air.Legalize.Feature.keep_vector_ops_128` or `_256` exempts from scalarization.
+fn airVectorShift(cg: *CodeGen, inst: Air.Inst.Index, logical: enum { sll, srl }) !void {
+    const zcu = cg.pt.zcu;
+    const bin_op = cg.air.instructions.items(.data)[@backingInt(inst)].bin_op;
+    const ty = cg.typeOf(bin_op.lhs);
+    const elem_info = ty.childType(zcu).intInfo(zcu);
+    const arithmetic = logical == .srl and elem_info.signedness == .signed;
+    const size: u32 = @intCast(ty.abiSize(zcu));
+    const constant: ?u64 = if (bin_op.rhs.toInterned()) |rhs| switch (zcu.intern_pool.indexToKey(rhs)) {
+        else => null,
+        .aggregate => |aggregate| switch (aggregate.storage) {
+            else => null,
+            .repeated_elem => |elem| if (Value.fromInterned(elem).isUndef(zcu)) null else Value.fromInterned(elem).toUnsignedInt(zcu),
+        },
+    } else null;
+
+    var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
+    var res = try cg.tempAllocReg(ty, abi.RegisterClass.sse);
+    const res_lock = cg.lockTemp(res);
+    defer cg.register_manager.unlockReg(res_lock);
+    if (constant) |amount| {
+        while (try ops[0].toRegClass(false, .sse, cg)) {}
+        const avx: Mir.Inst.Fixes, const sse: Mir.Inst.Fixes = switch (elem_info.bits) {
+            16 => .{ .vp_w, .p_w },
+            32 => .{ .vp_d, .p_d },
+            64 => .{ .vp_q, .p_q },
+            else => unreachable,
+        };
+        try cg.asmVectorImmediateOp(
+            avx,
+            sse,
+            if (arithmetic) .sra else switch (logical) {
+                .sll => .sll,
+                .srl => .srl,
+            },
+            registerAlias(res.tracking(cg).short.register, size),
+            registerAlias(ops[0].tracking(cg).short.getReg().?, size),
+            .u(amount),
+        );
+    } else {
+        // The amounts are integers of 5 or 6 bits, each in a byte.
+        while (try ops[0].toRegClass(false, .sse, cg) or try ops[1].toBase(false, cg)) {}
+        const res_reg = registerAlias(res.tracking(cg).short.register, size);
+        const fixes: Mir.Inst.Fixes = switch (elem_info.bits) {
+            32 => .vp_d,
+            64 => .vp_q,
+            else => unreachable,
+        };
+        try cg.asmRegisterMemory(
+            .{ fixes, .movzxb },
+            res_reg,
+            try ops[1].tracking(cg).short.mem(cg, .{ .size = .fromSize(@intCast(ty.vectorLen(zcu))) }),
+        );
+        try cg.asmRegisterRegisterRegister(
+            .{ fixes, if (arithmetic) .srav else switch (logical) {
+                .sll => .sllv,
+                .srl => .srlv,
+            } },
+            res_reg,
+            registerAlias(ops[0].tracking(cg).short.getReg().?, size),
+            res_reg,
+        );
+    }
+    try res.finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
+}
+
+/// A comparison that `Air.Legalize.Feature.keep_vector_ops_128` or `_256` exempts from scalarization.
+/// The result is in a general purpose register, one bit per element.
+fn airVectorCompare(cg: *CodeGen, inst: Air.Inst.Index) !void {
+    const zcu = cg.pt.zcu;
+    const ty_pl = cg.air.instructions.items(.data)[@backingInt(inst)].ty_pl;
+    const vector_cmp = cg.air.extraData(Air.VectorCmp, ty_pl.payload).data;
+    const ty = cg.typeOf(vector_cmp.lhs);
+    const elem_ty = ty.childType(zcu);
+    const elem_bits = elem_ty.bitSize(zcu);
+    const len = ty.vectorLen(zcu);
+    const size: u32 = @intCast(ty.abiSize(zcu));
+    const has_avx = cg.hasFeature(.avx);
+    const cmp_op = vector_cmp.compareOperator();
+
+    try cg.spillEflagsIfOccupied();
+    var ops = try cg.tempsFromOperands(inst, .{ vector_cmp.lhs, vector_cmp.rhs });
+    var res = try cg.tempAllocReg(ty_pl.ty, abi.RegisterClass.gp);
+    const res_lock = cg.lockTemp(res);
+    defer cg.register_manager.unlockReg(res_lock);
+    var tmps: [2]Temp = undefined;
+    tmps[0] = try cg.tempAllocReg(ty, abi.RegisterClass.sse);
+    const tmp_lock = cg.lockTemp(tmps[0]);
+    defer cg.register_manager.unlockReg(tmp_lock);
+    tmps[1] = try cg.tempAllocReg(ty, abi.RegisterClass.sse);
+    const tmp2_lock = cg.lockTemp(tmps[1]);
+    defer cg.register_manager.unlockReg(tmp2_lock);
+    // Loading one operand can spill the other.
+    while (try ops[0].toRegClass(false, .sse, cg) or try ops[1].toRegClass(false, .sse, cg)) {}
+    const res_reg = res.tracking(cg).short.register.to32();
+    const tmp = registerAlias(tmps[0].tracking(cg).short.register, size);
+    const tmp2 = registerAlias(tmps[1].tracking(cg).short.register, size);
+    var lhs = registerAlias(ops[0].tracking(cg).short.getReg().?, size);
+    var rhs = registerAlias(ops[1].tracking(cg).short.getReg().?, size);
+
+    // Whether the bits of the result are the opposite of the comparison in `tmp`.
+    var invert = false;
+    if (elem_ty.isRuntimeFloat()) {
+        switch (cmp_op) {
+            .gt, .gte => std.mem.swap(Register, &lhs, &rhs),
+            .lt, .lte, .eq, .neq => {},
+        }
+        const predicate: Immediate = .u(switch (cmp_op) {
+            .eq => 0,
+            .lt, .gt => 1,
+            .lte, .gte => 2,
+            .neq => 4, // also if one is NaN
+        });
+        if (has_avx) {
+            try cg.asmRegisterRegisterRegisterImmediate(.{ if (elem_bits == 32) .v_ps else .v_pd, .cmp }, tmp, lhs, rhs, predicate);
+        } else {
+            try cg.asmRegisterRegister(.{ ._ps, .mova }, tmp, lhs);
+            try cg.asmRegisterRegisterImmediate(.{ if (elem_bits == 32) ._ps else ._pd, .cmp }, tmp, rhs, predicate);
+        }
+    } else {
+        const avx: Mir.Inst.Fixes, const sse: Mir.Inst.Fixes = switch (elem_bits) {
+            8 => .{ .vp_b, .p_b },
+            16 => .{ .vp_w, .p_w },
+            32 => .{ .vp_d, .p_d },
+            64 => .{ .vp_q, .p_q },
+            else => unreachable,
+        };
+        invert = switch (cmp_op) {
+            .eq, .gt, .lt => false,
+            .neq, .lte, .gte => true,
+        };
+        switch (cmp_op) {
+            .eq, .neq => try cg.asmVectorOp(avx, sse, .cmpeq, tmp, lhs, rhs),
+            .gt, .lte, .lt, .gte => {
+                // From here on `lhs > rhs`.
+                if (cmp_op == .lt or cmp_op == .gte) std.mem.swap(Register, &lhs, &rhs);
+                if (elem_ty.isSignedInt(zcu)) {
+                    try cg.asmVectorOp(avx, sse, .cmpgt, tmp, lhs, rhs);
+                } else if (elem_bits == 64) {
+                    // There is only a signed comparison. Flip the sign bits.
+                    try cg.asmVectorOp(avx, sse, .cmpeq, tmp2, tmp2, tmp2);
+                    try cg.asmVectorImmediateOp(avx, sse, .sll, tmp2, tmp2, .u(63));
+                    try cg.asmVectorOp(.vp_, .p_, .xor, tmp, lhs, tmp2);
+                    try cg.asmVectorOp(.vp_, .p_, .xor, tmp2, tmp2, rhs);
+                    try cg.asmVectorOp(avx, sse, .cmpgt, tmp, tmp, tmp2);
+                } else {
+                    // `lhs <= rhs` if `lhs` is the lesser one.
+                    try cg.asmVectorOp(avx, sse, .minu, tmp, lhs, rhs);
+                    try cg.asmVectorOp(avx, sse, .cmpeq, tmp, tmp, lhs);
+                    invert = !invert;
+                }
+            },
+        }
+    }
+
+    switch (elem_bits) {
+        8 => try cg.asmRegisterRegister(.{ if (has_avx) .vp_b else .p_b, .movmsk }, res_reg, tmp),
+        16 => {
+            const high = if (size == 32) high: {
+                try cg.asmRegisterRegisterImmediate(.{ .v_i128, .extract }, tmp2.to128(), tmp, .u(1));
+                break :high tmp2;
+            } else tmp;
+            if (has_avx)
+                try cg.asmRegisterRegisterRegister(.{ .vp_b, .ackssw }, tmp.to128(), tmp.to128(), high.to128())
+            else
+                try cg.asmRegisterRegister(.{ .p_b, .ackssw }, tmp.to128(), high.to128());
+            try cg.asmRegisterRegister(.{ if (has_avx) .vp_b else .p_b, .movmsk }, res_reg, tmp.to128());
+            if (size == 16) try cg.asmRegisterRegister(.{ ._, .movzx }, res_reg, res_reg.to8());
+        },
+        32 => try cg.asmRegisterRegister(.{ if (has_avx) .v_ps else ._ps, .movmsk }, res_reg, tmp),
+        64 => try cg.asmRegisterRegister(.{ if (has_avx) .v_pd else ._pd, .movmsk }, res_reg, tmp),
+        else => unreachable,
+    }
+    if (invert) if (len == 32)
+        try cg.asmRegister(.{ ._, .not }, res_reg)
+    else
+        try cg.asmRegisterImmediate(.{ ._, .xor }, res_reg, .u((@as(u32, 1) << @intCast(len)) - 1));
+    for (&tmps) |*t| try t.die(cg);
+    try res.finish(inst, &.{ vector_cmp.lhs, vector_cmp.rhs }, &ops, cg);
+}
+
+/// `@select` with a constant condition (`Air.Legalize.Feature.keep_vector_ops_128`).
+fn airConstantSelect(cg: *CodeGen, inst: Air.Inst.Index, cond: Value) !void {
+    const pt = cg.pt;
+    const zcu = pt.zcu;
+    const pl_op = cg.air.instructions.items(.data)[@backingInt(inst)].pl_op;
+    const bin_op = cg.air.extraData(Air.Bin, pl_op.payload).data;
+    const ty = cg.typeOfIndex(inst);
+    const is_dword = ty.childType(zcu).bitSize(zcu) == 32;
+    var mask: u8 = 0;
+    for (0..@intCast(ty.vectorLen(zcu))) |index| {
+        const elem = try cond.elemValue(pt, index);
+        if (!elem.isUndef(zcu) and elem.toBool()) mask |= @as(u8, 1) << @intCast(index);
+    }
+    var ops = try cg.tempsFromOperands(inst, .{ pl_op.operand, bin_op.lhs, bin_op.rhs });
+    var res = try cg.tempAllocReg(ty, abi.RegisterClass.sse);
+    const res_lock = cg.lockTemp(res);
+    defer cg.register_manager.unlockReg(res_lock);
+    // Loading one operand can spill the other.
+    while (try ops[1].toRegClass(false, .sse, cg) or try ops[2].toRegClass(false, .sse, cg)) {}
+    const size: u32 = @intCast(ty.abiSize(zcu));
+    const res_reg = registerAlias(res.tracking(cg).short.register, size);
+    const lhs_reg = registerAlias(ops[1].tracking(cg).short.getReg().?, size);
+    const rhs_reg = registerAlias(ops[2].tracking(cg).short.getReg().?, size);
+    if (cg.hasFeature(.avx)) {
+        try cg.asmRegisterRegisterRegisterImmediate(
+            .{ if (is_dword) .v_ps else .v_pd, .blend },
+            res_reg,
+            rhs_reg,
+            lhs_reg,
+            .u(mask),
+        );
+    } else {
+        try cg.asmRegisterRegister(.{ ._ps, .mova }, res_reg, rhs_reg);
+        try cg.asmRegisterRegisterImmediate(.{ if (is_dword) ._ps else ._pd, .blend }, res_reg, lhs_reg, .u(mask));
+    }
+    try res.finish(inst, &.{ pl_op.operand, bin_op.lhs, bin_op.rhs }, &ops, cg);
+}
+
+/// The element at a constant index of a vector that is in a register, without a detour through memory.
+fn elemOfVectorRegister(cg: *CodeGen, vector: *Temp, index_ref: Air.Inst.Ref) !?Temp {
+    const zcu = cg.pt.zcu;
+    switch (vector.tracking(cg).short) {
+        .register => |reg| if (!reg.isClass(.sse)) return null,
+        else => return null,
+    }
+    const vector_ty = vector.typeOf(cg);
+    if (!vector_ty.isVector(zcu) or !cg.hasFeature(.sse4_1)) return null;
+    const elem_ty = vector_ty.childType(zcu);
+    const is_float = elem_ty.isRuntimeFloat();
+    if (!is_float and !elem_ty.isInt(zcu)) return null;
+    const elem_size = elem_ty.abiSize(zcu);
+    switch (elem_size) {
+        1, 2 => if (is_float) return null,
+        4, 8 => {},
+        else => return null,
+    }
+    const index = Value.fromInterned(index_ref.toInterned() orelse return null).toUnsignedInt(zcu);
+    if ((index + 1) * elem_size > 16) return null;
+
+    var res = try cg.tempAllocReg(elem_ty, if (is_float) abi.RegisterClass.sse else abi.RegisterClass.gp);
+    const res_lock = cg.lockTemp(res);
+    defer cg.register_manager.unlockReg(res_lock);
+    while (try vector.toRegClass(false, .sse, cg)) {}
+    const res_reg = res.tracking(cg).short.register;
+    const src_reg = vector.tracking(cg).short.getReg().?.to128();
+    const has_avx = cg.hasFeature(.avx);
+    if (is_float) try cg.asmRegisterRegisterImmediate(
+        .{ if (has_avx) .vp_d else .p_d, .shuf },
+        res_reg.to128(),
+        src_reg,
+        .u(switch (elem_size) {
+            4 => index,
+            8 => index * 2 | (index * 2 + 1) << 2,
+            else => unreachable,
+        }),
+    ) else try cg.asmRegisterRegisterImmediate(.{ switch (elem_size) {
+        1 => if (has_avx) .vp_b else .p_b,
+        2 => if (has_avx) .vp_w else .p_w,
+        4 => if (has_avx) .vp_d else .p_d,
+        8 => if (has_avx) .vp_q else .p_q,
+        else => unreachable,
+    }, .extr }, if (elem_size == 8) res_reg.to64() else res_reg.to32(), src_reg, .u(index));
+    return res;
 }
 
 fn airAggregateInitBoolVec(self: *CodeGen, inst: Air.Inst.Index) !void {

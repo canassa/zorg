@@ -8,6 +8,7 @@ test {
     _ = @import("behavior/align.zig");
     _ = @import("behavior/alignof.zig");
     _ = @import("behavior/array.zig");
+    _ = @import("behavior/array_vector.zig");
     _ = @import("behavior/atomics.zig");
     _ = @import("behavior/auto_inline.zig");
     _ = @import("behavior/backing_int.zig");

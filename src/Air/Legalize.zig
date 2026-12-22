@@ -210,6 +210,11 @@ pub const Feature = enum {
     expand_array_splat,
     /// Replace `array_to_vector` with an `array_elem_val` per element followed by an `aggregate_init`.
     expand_array_to_vector,
+    /// Replace conversions between arrays and vectors by a `bit_cast` if the elements have no padding
+    /// bits. That is `array_to_vector`, and an `aggregate_init` of an array from all elements of a
+    /// vector in order. For backends that have both in memory as consecutive elements then.
+    /// Takes precedence over `expand_array_to_vector`.
+    array_vector_to_bit_cast,
     /// Replace `ptr_elem_val` with an `ptr_elem_ptr` followed by a `load`.
     expand_ptr_elem_val,
     /// Replace `array_to_slice` with a `ptr_cast` followed by a `slice`.
@@ -1014,7 +1019,10 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .ptr_elem_val => if (l.features.has(.expand_ptr_elem_val)) {
                 continue :inst l.replaceInst(inst, .block, try l.ptrElemValBlockPayload(inst));
             },
-            .array_to_vector => if (l.features.has(.expand_array_to_vector)) {
+            .array_to_vector => if (l.features.has(.array_vector_to_bit_cast) and l.arrayToVectorIsBitCast(inst)) {
+                const ty_op = l.air_instructions.items(.data)[@backingInt(inst)].ty_op;
+                continue :inst l.replaceInst(inst, .bit_cast, .{ .ty_op = ty_op });
+            } else if (l.features.has(.expand_array_to_vector)) {
                 continue :inst l.replaceInst(inst, .block, try l.arrayToVectorBlockPayload(inst));
             },
             .array_to_slice => if (l.features.has(.expand_array_to_slice)) {
@@ -1113,6 +1121,9 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 const agg_ty = ty_pl.ty;
                 switch (agg_ty.zigTypeTag(zcu)) {
                     else => {},
+                    .array => if (l.features.has(.array_vector_to_bit_cast)) if (l.vectorWithElemsOf(inst)) |vector| {
+                        continue :inst l.replaceInst(inst, .bit_cast, .{ .ty_op = .{ .ty = agg_ty, .operand = vector } });
+                    },
                     .@"union" => unreachable,
                     .@"struct" => switch (agg_ty.containerLayout(zcu)) {
                         .auto, .@"extern" => {},
@@ -3221,6 +3232,42 @@ fn ptrElemValBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Ins
             .payload = try l.addBlockBody(main_block.body()),
         },
     };
+}
+
+/// Whether arrays and vectors of `elem_ty` have the same bits. A vector can still have padding at its end.
+fn elemHasNoPadding(elem_ty: Type, zcu: *const Zcu) bool {
+    return elem_ty.hasRuntimeBits(zcu) and elem_ty.hasBitRepresentation(zcu) and
+        elem_ty.bitSize(zcu) == 8 * elem_ty.abiSize(zcu);
+}
+
+fn arrayToVectorIsBitCast(l: *const Legalize, inst: Air.Inst.Index) bool {
+    const zcu = l.pt.zcu;
+    const array_ty = l.typeOf(l.air_instructions.items(.data)[@backingInt(inst)].ty_op.operand);
+    return array_ty.sentinel(zcu) == null and elemHasNoPadding(array_ty.childType(zcu), zcu);
+}
+
+/// If the `aggregate_init` of an array `inst` has all elements of a vector in order, returns the vector.
+fn vectorWithElemsOf(l: *const Legalize, inst: Air.Inst.Index) ?Air.Inst.Ref {
+    const zcu = l.pt.zcu;
+    const ty_pl = l.air_instructions.items(.data)[@backingInt(inst)].ty_pl;
+    // A sentinel is not among the operands, but has to be stored too.
+    if (ty_pl.ty.sentinel(zcu) != null) return null;
+    const len: usize = @intCast(ty_pl.ty.arrayLen(zcu));
+    if (len == 0 or !elemHasNoPadding(ty_pl.ty.childType(zcu), zcu)) return null;
+    const elems: []const Air.Inst.Ref = @ptrCast(l.air_extra.items[ty_pl.payload..][0..len]);
+    var vector: Air.Inst.Ref = .none;
+    for (elems, 0..) |elem, elem_index| {
+        const elem_inst = elem.toIndex() orelse return null;
+        if (l.air_instructions.items(.tag)[@backingInt(elem_inst)] != .array_elem_val) return null;
+        const bin_op = l.air_instructions.items(.data)[@backingInt(elem_inst)].bin_op;
+        const index = bin_op.rhs.toInterned() orelse return null;
+        if (elem_index == 0) vector = bin_op.lhs;
+        if (bin_op.lhs != vector or Value.fromInterned(index).toUnsignedInt(zcu) != elem_index) return null;
+    }
+    const vector_ty = l.typeOf(vector);
+    if (!vector_ty.isVector(zcu) or vector_ty.vectorLen(zcu) != len or
+        vector_ty.childType(zcu).toIntern() != ty_pl.ty.childType(zcu).toIntern()) return null;
+    return vector;
 }
 
 fn arrayToVectorBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst.Data {

@@ -808,7 +808,7 @@ fn diverges(air: *const Air, body: []const Air.Inst.Index) bool {
 
 /// How an instruction stores its operands. Copying, remapping and hashing an instruction only
 /// depends on this.
-const Shape = enum {
+pub const Shape = enum {
     /// `no_op`.
     none,
     un_op,
@@ -853,7 +853,7 @@ const Shape = enum {
 
 /// Returns `null` for instructions that inlining would change the meaning of, or that never
 /// appear in the AIR Sema produces. A function containing one is not inlined.
-fn shape(tag: Air.Inst.Tag) ?Shape {
+pub fn shape(tag: Air.Inst.Tag) ?Shape {
     return switch (tag) {
         // These refer to the frame or the arguments of the function they appear in.
         .ret_addr,
@@ -1088,7 +1088,7 @@ fn shape(tag: Air.Inst.Tag) ?Shape {
 }
 
 /// Copies bodies of one `Air` into another, renumbering instructions and remapping operands.
-const Copier = struct {
+pub const Copier = struct {
     gpa: Allocator,
     zcu: *Zcu,
     src: *const Air,
@@ -1111,11 +1111,13 @@ const Copier = struct {
             /// What the callee's `ret_ptr`s become.
             ret_ptr: Air.Inst.Ref = .none,
         },
+        /// A copy for the same function without the locals that `Air.Forward` replaces.
+        forward: *Forward,
     },
 
-    const CopyError = Error || error{Unsupported};
+    pub const CopyError = Error || error{Unsupported};
 
-    fn init(
+    pub fn init(
         gpa: Allocator,
         zcu: *Zcu,
         src: *const Air,
@@ -1137,13 +1139,13 @@ const Copier = struct {
         };
     }
 
-    fn deinit(c: *Copier) void {
+    pub fn deinit(c: *Copier) void {
         c.gpa.free(c.map);
         c.scratch.deinit(c.gpa);
     }
 
     /// Copies `body` as the main body, returning the payload index of its `Air.Block`.
-    fn copyMainBody(c: *Copier, body: []const Air.Inst.Index) CopyError!u32 {
+    pub fn copyMainBody(c: *Copier, body: []const Air.Inst.Index) CopyError!u32 {
         return c.copyBlockBody(body, &.{});
     }
 
@@ -1167,7 +1169,7 @@ const Copier = struct {
         for (body) |inst| try c.copyInst(inst);
     }
 
-    fn addInst(c: *Copier, inst: Air.Inst) Error!Air.Inst.Index {
+    pub fn addInst(c: *Copier, inst: Air.Inst) Error!Air.Inst.Index {
         const index: Air.Inst.Index = @fromBackingInt(@intCast(c.instructions.len));
         try c.instructions.append(c.gpa, inst);
         return index;
@@ -1180,7 +1182,7 @@ const Copier = struct {
         try c.scratch.append(c.gpa, index);
     }
 
-    fn ref(c: *const Copier, src_ref: Air.Inst.Ref) error{Unsupported}!Air.Inst.Ref {
+    pub fn ref(c: *const Copier, src_ref: Air.Inst.Ref) error{Unsupported}!Air.Inst.Ref {
         if (src_ref == .none) return .none;
         const src_inst = src_ref.toIndex() orelse return src_ref;
         const copied = c.map[@backingInt(src_inst)];
@@ -1236,13 +1238,14 @@ const Copier = struct {
 
         // With error return tracing, Sema starts every function with this, and leaves it to
         // liveness to drop it when nothing restores the index. A use makes `ref` fail.
-        if (tag == .save_err_return_trace_index) {
+        if (tag == .save_err_return_trace_index and c.mode != .forward) {
             c.unsupported = tag;
             return;
         }
 
         switch (c.mode) {
             .compact => {},
+            .forward => |forward| if (try forward.replace(c, src_inst)) return,
             .inline_call => |inline_call| switch (tag) {
                 .ret, .ret_safe => return c.emit(src_inst, .{ .tag = .br, .data = .{ .br = .{
                     .block_inst = inline_call.block,
@@ -1275,7 +1278,7 @@ const Copier = struct {
             },
         }
 
-        const inst_shape = shape(tag) orelse {
+        const inst_shape = shape(tag) orelse (if (c.mode == .forward) Forward.ownShape(tag) else null) orelse {
             c.unsupported = tag;
             return error.Unsupported;
         };
@@ -1557,6 +1560,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const Air = @import("../Air.zig");
+const Forward = @import("Forward.zig");
 const InternPool = @import("../InternPool.zig");
 const Module = @import("../Module.zig");
 const Type = @import("../Type.zig");

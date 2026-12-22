@@ -171954,6 +171954,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 if (agg_ty.isVector(zcu) and agg_ty.childType(zcu).toIntern() == .bool_type) {
                     break :fallback try cg.airAggregateInitBoolVec(inst);
                 }
+                if (try cg.airAggregateInitVec(inst)) break :fallback;
                 var res = try cg.tempAllocMem(agg_ty);
                 const reset_index = cg.next_temp_index;
                 var bt = cg.liveness.iterateBigTomb(inst);
@@ -180974,7 +180975,11 @@ fn genConstMemcpy(
         l.slice()
     else
         &.{.{ .off = 0, .size = @intCast(len) }};
-    var need_sse = false;
+    // An integer of 16 bytes can be used in halves or as a whole. Halves are loaded, because they
+    // were possibly just stored, but there is only one store, which every later load can use.
+    const join_halves = len == 16 and pieces.len == 2 and pieces[0].size == 8 and pieces[1].size == 8 and
+        maybe_ty.?.isAbiInt(cg.pt.zcu) and cg.hasFeature(.sse2);
+    var need_sse = join_halves;
     var need_gp = false;
     for (pieces) |piece| {
         need_sse = need_sse or piece.size >= 16;
@@ -181022,6 +181027,21 @@ fn genConstMemcpy(
             else => unreachable,
         }
         break :src_ptr .{ .register = reg.to64() };
+    };
+
+    if (join_halves) if (sse_reg) |temp_reg| {
+        const has_avx = cg.hasFeature(.avx);
+        const low = try src_ptr.deref().mem(cg, .{ .size = .qword });
+        const high = try src_ptr.deref().mem(cg, .{ .size = .qword, .disp = 8 });
+        const dst = try dst_ptr.deref().mem(cg, .{ .size = .xword });
+        const reg = temp_reg.to128();
+        try cg.asmRegisterMemory(.{ if (has_avx) .v_q else ._q, .mov }, reg, low);
+        if (has_avx)
+            try cg.asmRegisterRegisterMemory(.{ .v_ps, .movh }, reg, reg, high)
+        else
+            try cg.asmRegisterMemory(.{ ._ps, .movh }, reg, high);
+        try cg.asmMemoryRegister(.{ if (has_avx) .v_dqu else ._dqu, .mov }, dst, reg);
+        return true;
     };
 
     for (pieces) |piece| {
@@ -182643,6 +182663,83 @@ fn elemOfVectorRegister(cg: *CodeGen, vector: *Temp, index_ref: Air.Inst.Ref) !?
         else => unreachable,
     }, .extr }, if (elem_size == 8) res_reg.to64() else res_reg.to32(), src_reg, .u(index));
     return res;
+}
+
+/// Builds a vector of 16 or 32 bytes from elements of 4 or 8 bytes in a register. A load of the whole
+/// vector would have to wait for the stores of its elements. Returns whether it did.
+fn airAggregateInitVec(cg: *CodeGen, inst: Air.Inst.Index) !bool {
+    const zcu = cg.pt.zcu;
+    const ty_pl = cg.air.instructions.items(.data)[@backingInt(inst)].ty_pl;
+    const ty = ty_pl.ty;
+    if (!ty.isVector(zcu) or !cg.hasFeature(.sse4_1) or !cg.hasFeature(.@"64bit")) return false;
+    const elem_ty = ty.childType(zcu);
+    const is_float = elem_ty.isRuntimeFloat();
+    if (!is_float and !elem_ty.isInt(zcu)) return false;
+    const elem_bits = elem_ty.bitSize(zcu);
+    const len = ty.vectorLen(zcu);
+    switch (elem_bits) {
+        32 => if (len != 4) return false,
+        64 => if (len != 2 and len != 4) return false,
+        else => return false,
+    }
+    const has_avx = cg.hasFeature(.avx);
+    const half_len = @divExact(128, elem_bits);
+    if (len > half_len and !has_avx) return false;
+    const elems: []const Air.Inst.Ref = @ptrCast(cg.air.extra.items[ty_pl.payload..][0..len]);
+
+    var res = try cg.tempAllocReg(ty, abi.RegisterClass.sse);
+    const res_lock = cg.lockTemp(res);
+    defer cg.register_manager.unlockReg(res_lock);
+    var high = if (len > half_len) try cg.tempAllocReg(ty, abi.RegisterClass.sse) else undefined;
+    const high_lock = if (len > half_len) cg.lockTemp(high) else null;
+    defer if (high_lock) |high_reg| cg.register_manager.unlockReg(high_reg);
+    const reset_index = cg.next_temp_index;
+    var bt = cg.liveness.iterateBigTomb(inst);
+    for (elems, 0..) |elem_ref, elem_index| {
+        var elem = try cg.tempFromOperand(elem_ref, bt.feed());
+        const part = if (elem_index < half_len) &res else &high;
+        const index = elem_index % half_len;
+        while (try elem.toRegClass(false, if (is_float) .sse else .general_purpose, cg)) {}
+        const elem_reg = elem.tracking(cg).short.getReg().?;
+        const src_reg = if (is_float) elem_reg.to128() else if (elem_bits == 32) elem_reg.to32() else elem_reg.to64();
+        const dst_reg = part.tracking(cg).short.register.to128();
+        if (index == 0) try cg.asmRegisterRegister(if (is_float)
+            .{ if (has_avx) .v_ps else ._ps, .mova }
+        else switch (elem_bits) {
+            32 => .{ if (has_avx) .v_d else ._d, .mov },
+            64 => .{ if (has_avx) .v_q else ._q, .mov },
+            else => unreachable,
+        }, dst_reg, src_reg) else {
+            const tag: Mir.Inst.FixedTag, const imm: Immediate = if (is_float) switch (elem_bits) {
+                32 => .{ .{ if (has_avx) .v_ps else ._ps, .insert }, .u(index << 4) },
+                64 => .{ .{ if (has_avx) .v_pd else ._pd, .shuf }, .u(0) },
+                else => unreachable,
+            } else switch (elem_bits) {
+                32 => .{ .{ if (has_avx) .vp_d else .p_d, .insr }, .u(index) },
+                64 => .{ .{ if (has_avx) .vp_q else .p_q, .insr }, .u(index) },
+                else => unreachable,
+            };
+            if (has_avx)
+                try cg.asmRegisterRegisterRegisterImmediate(tag, dst_reg, dst_reg, src_reg, imm)
+            else
+                try cg.asmRegisterRegisterImmediate(tag, dst_reg, src_reg, imm);
+        }
+        try elem.die(cg);
+        try cg.resetTemps(reset_index);
+    }
+    if (len > half_len) {
+        const res_reg = res.tracking(cg).short.register.to256();
+        try cg.asmRegisterRegisterRegisterImmediate(
+            .{ .v_f128, .insert },
+            res_reg,
+            res_reg,
+            high.tracking(cg).short.register.to128(),
+            .u(1),
+        );
+        try high.die(cg);
+    }
+    try res.finish(inst, &.{}, &.{}, cg);
+    return true;
 }
 
 fn airAggregateInitBoolVec(self: *CodeGen, inst: Air.Inst.Index) !void {

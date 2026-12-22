@@ -1,6 +1,7 @@
 pt: Zcu.PerThread,
 air_instructions: std.MultiArrayList(Air.Inst),
 air_extra: std.ArrayList(u32),
+proven: ProvenChecks = .{},
 features: if (switch (dev.env) {
     .bootstrap => @import("../codegen/c.zig").legalizeFeatures(undefined),
     else => null,
@@ -181,6 +182,8 @@ pub const Feature = enum {
     /// Replace `mul_safe` of an unsigned integer of at most 64 bits and a constant with a comparison
     /// to the greatest integer whose product fits, and a `mul_wrap` or `shl`.
     expand_mul_safe_constant,
+    /// Remove safety checks whose condition was checked before on every path to them.
+    remove_proven_checks,
 
     /// Replace `div_ceil` with truncating division followed by a remainder based adjustment for integers,
     /// or division followed by ceil for floats.
@@ -392,6 +395,8 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
 
     const zcu = l.pt.zcu;
     const ip = &zcu.intern_pool;
+    const proven_scope = l.proven.len;
+    defer l.proven.len = proven_scope;
     for (0..body_len) |body_index| {
         const inst: Air.Inst.Index = @fromBackingInt(@intCast(l.air_extra.items[body_start + body_index]));
         inst: switch (l.air_instructions.items(.tag)[@backingInt(inst)]) {
@@ -809,9 +814,22 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                     .soft_float => continue :inst l.replaceInst(inst, .block, try l.safeIntFromFloatBlockPayload(inst, optimized)),
                 }
             },
-            .block, .loop => {
+            .block, .loop => |air_tag| {
                 const ty_pl = l.air_instructions.items(.data)[@backingInt(inst)].ty_pl;
                 const extra = l.extraData(Air.Block, ty_pl.payload);
+                if (air_tag == .block and l.features.has(.remove_proven_checks)) {
+                    const air = l.getTmpAir();
+                    if (ProvenChecks.unwrap(&air, inst)) |check| {
+                        if (l.proven.contains(&air, check.condition)) {
+                            // Only leave the block.
+                            l.air_extra.items[extra.end] = @backingInt(check.leave);
+                            continue;
+                        }
+                        try l.legalizeBody(extra.end, extra.data.body_len);
+                        l.proven.add(check.condition);
+                        continue;
+                    }
+                }
                 try l.legalizeBody(extra.end, extra.data.body_len);
             },
             .repeat,
@@ -4641,4 +4659,5 @@ const Legalize = @This();
 const std = @import("std");
 const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
+const ProvenChecks = @import("ProvenChecks.zig");
 const Zcu = @import("../Zcu.zig");

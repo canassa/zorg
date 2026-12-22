@@ -15,6 +15,7 @@ const Jumps = @import("Jumps.zig");
 const Lower = @import("Lower.zig");
 const LeaFold = @import("LeaFold.zig");
 const Mir = @import("Mir.zig");
+const CopyLayout = @import("CopyLayout.zig");
 const Promotion = @import("Promotion.zig");
 const Zcu = @import("../../Zcu.zig");
 const Module = @import("../../Module.zig");
@@ -103969,13 +103970,19 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const opt_pl_ty = cg.typeOf(ty_op.operand);
                 const opt_pl_abi_size: u31 = @intCast(opt_pl_ty.abiSize(zcu));
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
-                var opt = try cg.tempAlloc(opt_ty);
-                try opt.write(&ops[0], .{}, cg);
-                if (!opt_ty.optionalReprIsPayload(zcu)) {
-                    var has_value = try cg.tempInit(.bool, .{ .immediate = 1 });
-                    try opt.write(&has_value, .{ .disp = opt_pl_abi_size }, cg);
-                    try has_value.die(cg);
-                }
+                const opt = (if (opt_ty.optionalReprIsPayload(zcu))
+                    null
+                else
+                    try cg.tempTryTagged(opt_ty, &ops[0], 0, opt_pl_abi_size)) orelse opt: {
+                    var opt = try cg.tempAlloc(opt_ty);
+                    try opt.write(&ops[0], .{}, cg);
+                    if (!opt_ty.optionalReprIsPayload(zcu)) {
+                        var has_value = try cg.tempInit(.bool, .{ .immediate = 1 });
+                        try opt.write(&has_value, .{ .disp = opt_pl_abi_size }, cg);
+                        try has_value.die(cg);
+                    }
+                    break :opt opt;
+                };
                 try opt.finish(inst, &.{ty_op.operand}, &ops, cg);
             },
             .unwrap_errunion_payload => {
@@ -104042,11 +104049,14 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const eu_err_off: u31 = @intCast(codegen.errUnionErrorOffset(eu_pl_ty, zcu));
                 const eu_pl_off: u31 = @intCast(codegen.errUnionPayloadOffset(eu_pl_ty, zcu));
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
-                var eu = try cg.tempAlloc(eu_ty);
-                try eu.write(&ops[0], .{ .disp = eu_pl_off }, cg);
-                var err = try cg.tempInit(eu_err_ty, .{ .immediate = 0 });
-                try eu.write(&err, .{ .disp = eu_err_off }, cg);
-                try err.die(cg);
+                const eu = try cg.tempTryTagged(eu_ty, &ops[0], eu_pl_off, null) orelse eu: {
+                    var eu = try cg.tempAlloc(eu_ty);
+                    try eu.write(&ops[0], .{ .disp = eu_pl_off }, cg);
+                    var err = try cg.tempInit(eu_err_ty, .{ .immediate = 0 });
+                    try eu.write(&err, .{ .disp = eu_err_off }, cg);
+                    try err.die(cg);
+                    break :eu eu;
+                };
                 try eu.finish(inst, &.{ty_op.operand}, &ops, cg);
             },
             .wrap_errunion_err => {
@@ -104055,8 +104065,11 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const eu_pl_ty = eu_ty.errorUnionPayload(zcu);
                 const eu_err_off: u31 = @intCast(codegen.errUnionErrorOffset(eu_pl_ty, zcu));
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
-                var eu = try cg.tempAlloc(eu_ty);
-                try eu.write(&ops[0], .{ .disp = eu_err_off }, cg);
+                const eu = try cg.tempTryTagged(eu_ty, &ops[0], eu_err_off, null) orelse eu: {
+                    var eu = try cg.tempAlloc(eu_ty);
+                    try eu.write(&ops[0], .{ .disp = eu_err_off }, cg);
+                    break :eu eu;
+                };
                 try eu.finish(inst, &.{ty_op.operand}, &ops, cg);
             },
             .struct_field_ptr => {
@@ -171129,7 +171142,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 try ops[1].toSlicePtr(cg);
                 const len = ops[2].tracking(cg).short;
                 const inlined = air_tag == .memcpy and len == .immediate and
-                    try ops[0].tryConstMemcpy(&ops[1], len.immediate, cg);
+                    try ops[0].tryConstMemcpy(&ops[1], len.immediate, null, cg);
                 if (!inlined) cg.select(&.{}, &.{}, &ops, switch (air_tag) {
                     else => unreachable,
                     inline .memcpy, .memmove => |symbol| comptime &.{.{
@@ -180172,6 +180185,7 @@ fn genSetReg(
         .load_frame,
         .lea_frame,
         => {
+            if (src_mcv == .load_frame and try cg.genSetRegParts(dst_reg, abi_size, src_mcv)) return;
             const dst_rc = dst_reg.class();
             try @as(MoveStrategy, switch (src_mcv) {
                 .register_offset => |reg_off| switch (reg_off.off) {
@@ -180437,6 +180451,38 @@ fn genSetReg(
         }),
         .air_ref => |src_ref| try cg.genSetReg(dst_reg, ty, try cg.resolveInst(src_ref), opts),
     }
+}
+
+/// A value of 3, 5 or 6 bytes only lives in memory, so its slot was written in
+/// parts, and one load of the whole would wait for all of them. If a register
+/// is free, loads two parts instead and returns `true`.
+fn genSetRegParts(cg: *CodeGen, dst_reg: Register, abi_size: u32, src_mcv: MCValue) InnerError!bool {
+    if (cg.target.cpu.arch != .x86_64 or !dst_reg.isClass(.general_purpose)) return false;
+    const low_size: Memory.Size, const high_size: Memory.Size = switch (abi_size) {
+        3 => .{ .word, .byte },
+        5 => .{ .dword, .byte },
+        6 => .{ .dword, .word },
+        else => return false,
+    };
+    const dst_lock = cg.register_manager.lockReg(dst_reg);
+    defer if (dst_lock) |lock| cg.register_manager.unlockReg(lock);
+    try cg.spillEflagsIfOccupied();
+    const high_reg = cg.register_manager.tryAllocReg(null, abi.RegisterClass.gp) orelse return false;
+
+    const low_len = @divExact(low_size.bitSize(cg.target), 8);
+    try cg.asmRegisterMemory(
+        if (low_size == .dword) .{ ._, .mov } else .{ ._, .movzx },
+        dst_reg.to32(),
+        try src_mcv.mem(cg, .{ .size = low_size }),
+    );
+    try cg.asmRegisterMemory(
+        .{ ._, .movzx },
+        high_reg.to32(),
+        try src_mcv.mem(cg, .{ .size = high_size, .disp = @intCast(low_len) }),
+    );
+    try cg.asmRegisterImmediate(.{ ._l, .sh }, high_reg.to64(), .u(8 * low_len));
+    try cg.asmRegisterRegister(.{ ._, .@"or" }, dst_reg.to64(), high_reg.to64());
+    return true;
 }
 
 fn genSetMem(
@@ -180719,7 +180765,7 @@ fn genSetMem(
                     },
                     else => {},
                 };
-                try cg.genInlineMemcpy(dst_ptr_mcv, src_mcv.address(), .{ .immediate = abi_size }, .{ .no_alias = true });
+                try cg.genInlineMemcpy(dst_ptr_mcv, src_mcv.address(), .{ .immediate = abi_size }, .{ .no_alias = true, .ty = ty });
             },
         },
         .air_ref => |src_ref| try cg.genSetMem(base, disp, ty, try cg.resolveInst(src_ref), opts),
@@ -180728,9 +180774,11 @@ fn genSetMem(
 
 fn genInlineMemcpy(cg: *CodeGen, dst_ptr: MCValue, src_ptr: MCValue, len: MCValue, opts: struct {
     no_alias: bool,
+    /// The type of the value, if it is exactly one.
+    ty: ?Type = null,
 }) InnerError!void {
     if (opts.no_alias and len == .immediate and cg.useConstMemcpyForSize(len.immediate)) {
-        if (try cg.genConstMemcpy(dst_ptr, src_ptr, len.immediate)) {
+        if (try cg.genConstMemcpy(dst_ptr, src_ptr, len.immediate, opts.ty)) {
             return;
         }
     }
@@ -180766,6 +180814,7 @@ fn genConstMemcpy(
     dst_ptr: MCValue,
     orig_src_ptr: MCValue,
     len: u64,
+    maybe_ty: ?Type,
 ) !bool {
     assert(len > 0 and std.math.cast(u32, len) != null); // ensured by `useConstMemcpyForSize`, needed by immediate bounds checks below
 
@@ -180777,7 +180826,23 @@ fn genConstMemcpy(
     }
     if (!dst_ptr.isAddress()) return false;
 
-    const sse_reg = if (len >= 16 and cg.hasFeature(.sse))
+    const layout: ?CopyLayout = switch (orig_src_ptr) {
+        // Constants were not just stored.
+        .lea_uav => null,
+        else => if (maybe_ty) |ty| .init(ty, cg.pt.zcu) else null,
+    };
+    const pieces: []const CopyLayout.Piece = if (layout) |*l|
+        l.slice()
+    else
+        &.{.{ .off = 0, .size = @intCast(len) }};
+    var need_sse = false;
+    var need_gp = false;
+    for (pieces) |piece| {
+        need_sse = need_sse or piece.size >= 16;
+        need_gp = need_gp or piece.size % 16 != 0;
+    }
+
+    const sse_reg = if (need_sse and cg.hasFeature(.sse))
         cg.register_manager.tryAllocReg(null, abi.RegisterClass.sse)
     else
         null;
@@ -180804,7 +180869,7 @@ fn genConstMemcpy(
     const src_lock: ?RegisterLock = if (src_reg) |r| cg.register_manager.lockReg(r) else null;
     defer if (src_lock) |l| cg.register_manager.unlockReg(l);
 
-    const gp_reg = if (len % 16 != 0 or sse_reg == null)
+    const gp_reg = if (need_gp or sse_reg == null)
         cg.register_manager.tryAllocReg(null, abi.RegisterClass.gp) orelse return false
     else
         null;
@@ -180820,27 +180885,30 @@ fn genConstMemcpy(
         break :src_ptr .{ .register = reg.to64() };
     };
 
-    var offset: u64 = 0;
+    for (pieces) |piece| {
+        var offset: u64 = piece.off;
+        const end = offset + piece.size;
 
-    if (sse_reg) |temp_reg| {
-        if (cg.hasFeature(.avx)) {
-            try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ .v_dqu, .mov }, temp_reg, .yword);
-            try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ .v_dqu, .mov }, temp_reg, .xword);
-        } else if (cg.hasFeature(.sse2)) {
-            try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._dqu, .mov }, temp_reg, .xword);
-        } else if (cg.hasFeature(.sse)) {
-            try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._ps, .movu }, temp_reg, .xword);
+        if (sse_reg) |temp_reg| {
+            if (cg.hasFeature(.avx)) {
+                try cg.memcpyPart(dst_ptr, src_ptr, end, &offset, .{ .v_dqu, .mov }, temp_reg, .yword);
+                try cg.memcpyPart(dst_ptr, src_ptr, end, &offset, .{ .v_dqu, .mov }, temp_reg, .xword);
+            } else if (cg.hasFeature(.sse2)) {
+                try cg.memcpyPart(dst_ptr, src_ptr, end, &offset, .{ ._dqu, .mov }, temp_reg, .xword);
+            } else if (cg.hasFeature(.sse)) {
+                try cg.memcpyPart(dst_ptr, src_ptr, end, &offset, .{ ._ps, .movu }, temp_reg, .xword);
+            }
         }
-    }
 
-    if (gp_reg) |temp_reg| {
-        try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._, .mov }, temp_reg, .qword);
-        try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._, .mov }, temp_reg, .dword);
-        try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._, .mov }, temp_reg, .word);
-        try cg.memcpyPart(dst_ptr, src_ptr, len, &offset, .{ ._, .mov }, temp_reg, .byte);
-    }
+        if (gp_reg) |temp_reg| {
+            try cg.memcpyPart(dst_ptr, src_ptr, end, &offset, .{ ._, .mov }, temp_reg, .qword);
+            try cg.memcpyPart(dst_ptr, src_ptr, end, &offset, .{ ._, .mov }, temp_reg, .dword);
+            try cg.memcpyPart(dst_ptr, src_ptr, end, &offset, .{ ._, .mov }, temp_reg, .word);
+            try cg.memcpyPart(dst_ptr, src_ptr, end, &offset, .{ ._, .mov }, temp_reg, .byte);
+        }
 
-    assert(offset == len);
+        assert(offset == end);
+    }
 
     return true;
 }
@@ -184097,7 +184165,7 @@ const Temp = struct {
             },
             .memory, .indirect, .load_frame, .load_nav, .load_uav, .load_lazy_sym => {
                 var val_ptr = try cg.tempInit(.usize, val_mcv.address());
-                try val_ptr.memcpy(ptr, val_ty.abiSize(cg.pt.zcu), cg);
+                try val_ptr.memcpy(ptr, val_ty.abiSize(cg.pt.zcu), val_ty, cg);
                 try val_ptr.die(cg);
             },
         }
@@ -184217,7 +184285,7 @@ const Temp = struct {
                 .lea_frame, .lea_nav, .lea_uav, .lea_lazy_sym => continue :val_to_gpr,
                 .memory, .indirect, .load_frame, .load_nav, .load_uav, .load_lazy_sym => {
                     var val_ptr = try cg.tempInit(.usize, val_mcv.address());
-                    try ptr.memcpy(&val_ptr, val_ty.abiSize(zcu), cg);
+                    try ptr.memcpy(&val_ptr, val_ty.abiSize(zcu), val_ty, cg);
                     try val_ptr.die(cg);
                 },
             }
@@ -184281,7 +184349,7 @@ const Temp = struct {
                 var val_ptr = try cg.tempInit(.usize, val_mcv.address());
                 var src_ptr =
                     try cg.tempInit(.usize, src.tracking(cg).short.address().offset(opts.disp));
-                try val_ptr.memcpy(&src_ptr, val_ty.abiSize(cg.pt.zcu), cg);
+                try val_ptr.memcpy(&src_ptr, val_ty.abiSize(cg.pt.zcu), val_ty, cg);
                 try val_ptr.die(cg);
                 try src_ptr.die(cg);
             },
@@ -184381,7 +184449,7 @@ const Temp = struct {
                     var dst_ptr =
                         try cg.tempInit(.usize, dst.tracking(cg).short.address().offset(opts.disp));
                     var val_ptr = try cg.tempInit(.usize, val_mcv.address());
-                    try dst_ptr.memcpy(&val_ptr, val_ty.abiSize(zcu), cg);
+                    try dst_ptr.memcpy(&val_ptr, val_ty.abiSize(zcu), val_ty, cg);
                     try dst_ptr.die(cg);
                     try val_ptr.die(cg);
                 },
@@ -184509,7 +184577,7 @@ const Temp = struct {
                 try ptr.toOffset(deferred_disp, cg);
                 deferred_disp = 0;
                 var src_ptr = try cg.tempInit(.usize, .{ .lea_frame = .{ .index = frame_index } });
-                try ptr.memcpy(&src_ptr, src_size, cg);
+                try ptr.memcpy(&src_ptr, src_size, null, cg);
                 try src_ptr.die(cg);
             }
             part_disp += part_size;
@@ -184550,7 +184618,7 @@ const Temp = struct {
             var dst_ptr = try cg.tempInit(.usize, dst.tracking(cg).short.address());
             try dst_ptr.toOffset(disp, cg);
             var src_ptr = try cg.tempInit(.usize, .{ .lea_frame = .{ .index = frame_index } });
-            try dst_ptr.memcpy(&src_ptr, src_abi_size, cg);
+            try dst_ptr.memcpy(&src_ptr, src_abi_size, null, cg);
             try dst_ptr.die(cg);
             try src_ptr.die(cg);
         }
@@ -184631,15 +184699,16 @@ const Temp = struct {
         assert(next_class_index == classes.len);
     }
 
-    fn tryConstMemcpy(dst: *Temp, src: *Temp, len: u64, cg: *CodeGen) InnerError!bool {
+    fn tryConstMemcpy(dst: *Temp, src: *Temp, len: u64, maybe_ty: ?Type, cg: *CodeGen) InnerError!bool {
         if (len == 0) return true;
         if (!cg.useConstMemcpyForSize(len)) return false;
         while (try dst.toLea(cg) or try src.toLea(cg)) {}
-        return cg.genConstMemcpy(dst.tracking(cg).short, src.tracking(cg).short, len);
+        return cg.genConstMemcpy(dst.tracking(cg).short, src.tracking(cg).short, len, maybe_ty);
     }
 
-    fn memcpy(dst: *Temp, src: *Temp, len: u64, cg: *CodeGen) InnerError!void {
-        if (try dst.tryConstMemcpy(src, len, cg)) return;
+    /// `maybe_ty` is the type of the value, if it is exactly one.
+    fn memcpy(dst: *Temp, src: *Temp, len: u64, maybe_ty: ?Type, cg: *CodeGen) InnerError!void {
+        if (try dst.tryConstMemcpy(src, len, maybe_ty, cg)) return;
         var temp = try cg.tempAllocReg(.usize, abi.RegisterClass.gp);
         while (try dst.toReg(.rdi, cg) or
             try src.toReg(.rsi, cg) or
@@ -190701,6 +190770,72 @@ fn tempTryLoadSlice(cg: *CodeGen, ty: Type, src: MCValue, disp: i32) InnerError!
         .disp = disp + @as(i32, @intCast(8 * reg_index)),
     }));
     return .{ .index = temp_index.toIndex() };
+}
+
+/// Puts `part` at `part_off` in a register that holds a `ty`, if one is free.
+/// The rest is zero, except for a byte with the value 1 at `one_off`. Storing
+/// the parts to the stack and loading the whole would wait for all the stores.
+fn tempTryTagged(cg: *CodeGen, ty: Type, part: *Temp, part_off: u31, one_off: ?u31) InnerError!?Temp {
+    const zcu = cg.pt.zcu;
+    if (cg.target.cpu.arch != .x86_64) return null;
+    const abi_size = ty.abiSize(zcu);
+    switch (abi_size) {
+        2, 4, 8 => {},
+        else => return null,
+    }
+    const part_ty = part.typeOf(cg);
+    const part_size: Memory.Size = switch (part_ty.abiSize(zcu)) {
+        1 => .byte,
+        2 => .word,
+        4 => .dword,
+        else => return null,
+    };
+    const part_shift: u6 = @intCast(8 * part_off);
+
+    // The shift and the tag write the flags.
+    try cg.spillEflagsIfOccupied();
+    const part_mcv = part.tracking(cg).short;
+    const can_move = switch (part_mcv) {
+        .immediate, .load_frame, .indirect => true,
+        .register => |part_reg| switch (part_reg.class()) {
+            .general_purpose => true,
+            .sse => part_size == .dword and cg.floatBits(part_ty) != null and cg.hasFeature(.sse2),
+            else => false,
+        },
+        else => false,
+    };
+    if (!can_move) return null;
+
+    const temp_index = cg.next_temp_index;
+    const reg = cg.register_manager.tryAllocReg(temp_index.toIndex(), abi.RegisterClass.gp) orelse return null;
+    temp_index.tracking(cg).* = .init(.{ .register = registerAlias(reg, @intCast(abi_size)) });
+    cg.temp_type[@backingInt(temp_index)] = ty;
+    cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(temp_index) + 1));
+    const temp: Temp = .{ .index = temp_index.toIndex() };
+
+    const mov: Mir.Inst.FixedTag = if (part_size == .dword) .{ ._, .mov } else .{ ._, .movzx };
+    switch (part_mcv) {
+        else => unreachable,
+        .immediate => |imm| {
+            const mask = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - part_size.bitSize(cg.target));
+            const one = if (one_off) |off| @as(u64, 1) << @intCast(8 * off) else 0;
+            try cg.genSetReg(reg, .u64, .{ .immediate = (imm & mask) << part_shift | one }, .{});
+            return temp;
+        },
+        .load_frame, .indirect => try cg.asmRegisterMemory(
+            mov,
+            reg.to32(),
+            try part_mcv.mem(cg, .{ .size = part_size }),
+        ),
+        .register => |part_reg| if (part_reg.isClass(.sse)) try cg.asmRegisterRegister(
+            if (cg.hasFeature(.avx)) .{ .v_d, .mov } else .{ ._d, .mov },
+            reg.to32(),
+            part_reg.to128(),
+        ) else try cg.asmRegisterRegister(mov, reg.to32(), part_reg.toSize(part_size, cg.target)),
+    }
+    if (part_shift > 0) try cg.asmRegisterImmediate(.{ ._l, .sh }, reg.to64(), .u(part_shift));
+    if (one_off) |off| try cg.asmRegisterImmediate(.{ ._s, .bt }, reg.to64(), .u(8 * off));
+    return temp;
 }
 
 fn tempAllocReg(cg: *CodeGen, ty: Type, rs: RegisterManager.RegisterBitSet) InnerError!Temp {

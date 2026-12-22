@@ -10759,9 +10759,7 @@ fn startIdleProgress(
             const ip = &elf.base.comp.zcu.?.intern_pool;
             break :name ip.getNav(nmi.nav(elf)).fqn.toSlice(ip);
         },
-        .uav => |umi| std.mem.print(&name, "{f}", .{
-            Value.fromInterned(umi.uavValue(elf)).fmtValue(elf.base.comp.zcu.?),
-        }) catch &name,
+        .uav => |umi| elf.constProgressName(&name, "", umi.uavValue(elf)),
         .debug_shared => |ss| switch (ss) {
             .debug_abbrev => "debug info abbrevs",
             .debug_str => "debug info strings",
@@ -10790,9 +10788,7 @@ fn startIdleProgress(
         }) catch &name,
         .const_debug_info => |cpi| switch (cpi.val(&elf.dwarf.const_pool)) {
             .generic_poison_type => "anytype",
-            else => |val| std.mem.print(&name, "debug info for {f}", .{
-                Value.fromInterned(val).fmtValue(elf.base.comp.zcu.?),
-            }) catch &name,
+            else => |val| elf.constProgressName(&name, "debug info for ", val),
         },
         .global_debug_info => |gi| {
             const ip = &elf.base.comp.zcu.?.intern_pool;
@@ -10822,13 +10818,18 @@ fn startIdleProgress(
     }, 0);
 }
 
-fn genPending(elf: *Elf, pt: Zcu.PerThread) link.Error!void {
+fn constProgressName(elf: *Elf, buf: []u8, prefix: []const u8, val: InternPool.Index) []const u8 {
     const zcu = elf.base.comp.zcu.?;
+    // Printing a value reads the layout of its type. In an incremental update, the analysis may be
+    // changing that layout on another thread right now.
+    if (zcu.generation > 0) return std.mem.print(buf, "{s}constant", .{prefix}) catch buf;
+    return std.mem.print(buf, "{s}{f}", .{ prefix, Value.fromInterned(val).fmtValue(zcu) }) catch buf;
+}
+
+fn genPending(elf: *Elf, pt: Zcu.PerThread) link.Error!void {
     while (elf.pending_uavs.pop()) |umi| {
         var prog_name_buf: [std.Progress.Node.max_name_len]u8 = undefined;
-        const prog_name = std.mem.print(&prog_name_buf, "{f}", .{
-            Value.fromInterned(umi.uavValue(elf)).fmtValue(zcu),
-        }) catch &prog_name_buf;
+        const prog_name = elf.constProgressName(&prog_name_buf, "", umi.uavValue(elf));
         const prog_node = elf.const_prog_node.start(prog_name, 0);
         defer prog_node.end();
         try elf.genUav(pt, umi);

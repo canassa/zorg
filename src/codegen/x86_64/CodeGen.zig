@@ -65763,7 +65763,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .not => |air_tag| {
+            .not => |air_tag| if (!try cg.genNotEflags(inst)) {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 var res: [1]Temp = undefined;
@@ -177540,6 +177540,21 @@ fn genTry(
     else
         try self.genUnwrapErrUnionPayloadMir(inst, operand_ty, operand_mcv);
     return result;
+}
+
+/// Computes `not` of a condition which is still in the flags, and which nothing else needs, by
+/// looking for the opposite one. Returns whether it did.
+fn genNotEflags(cg: *CodeGen, inst: Air.Inst.Index) !bool {
+    const operand = cg.air.instructions.items(.data)[@backingInt(inst)].ty_op.operand;
+    if (cg.typeOfIndex(inst).toIntern() != .bool_type or !cg.liveness.operandDies(inst, 0)) return false;
+    const tracking = cg.inst_tracking.get(operand.toIndex() orelse return false) orelse return false;
+    if (tracking.short != .eflags or tracking.long != .none) return false;
+
+    var ops = try cg.tempsFromOperands(inst, .{operand});
+    const cc = &ops[0].unwrap(cg).temp.tracking(cg).short.eflags;
+    cc.* = cc.negate();
+    try ops[0].finish(inst, &.{operand}, &ops, cg);
+    return true;
 }
 
 fn genCondBrMir(self: *CodeGen, ty: Type, mcv: MCValue) !?Mir.Inst.Index {

@@ -400,6 +400,50 @@ const fields_1: Fields = .{ .a = 1, .b = 2, .c = 3, .d = 4, .e = 5, .f = 6, .g =
 const fields_2: Fields = .{ .a = 21, .b = 22, .c = 23, .d = 24, .e = 25, .f = 26, .g = 27 };
 const numbers: [8]u64 = .{ 11, 12, 13, 14, 15, 16, 17, 18 };
 
+noinline fn useFields1(a0: *const u32, a1: *const u64, a2: u64, a3: *const u64, a4: *const u64, a5: *const u32, a6: *const u32, a7: *const u32) u64 {
+    return a0.* *% 3 +% a1.* *% 5 +% a2 *% 7 +% a3.* *% 9 +% a4.* *% 11 +% a5.* *% 13 +% a6.* *% 15 +% a7.* *% 17;
+}
+noinline fn shuffleFieldPointers1(g: *const Fields, p: *const [8]u64) u64 {
+    const q1 = &g.a;
+    const q6 = &g.a;
+    const q0 = &g.g;
+    const q4 = &g.d;
+    const x1 = p[1];
+    const q5 = &g.f;
+    const q7 = &g.g;
+    const x4 = p[4];
+    const x3 = p[3];
+    const x2 = p[2];
+    const x0 = p[0];
+    const q3 = &g.c;
+    const q2 = &g.d;
+    const r = useFields1(q4, q6, x3, q1, &g.e, q3, q2, q5);
+    return r +% x0 *% 5 +% x1 *% 33 +% x2 *% 55 +% x4 *% 57 +% q0.* *% 94 +% q3.* *% 37 +% q4.* *% 41 +% q7.* *% 3;
+}
+
+noinline fn useFields2(a0: *const u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: *const u64, a6: *const u32, a7: *const u64) u64 {
+    return a0.* *% 3 +% a1 *% 5 +% a2 *% 7 +% a3 *% 9 +% a4 *% 11 +% a5.* *% 13 +% a6.* *% 15 +% a7.* *% 17;
+}
+noinline fn shuffleFieldPointers2(g: *const Fields, p: *const [8]u64) u64 {
+    const x7 = p[7];
+    const x5 = p[5];
+    const x0 = p[0];
+    const x2 = p[2];
+    const q0 = &g.c;
+    const q1 = &g.d;
+    const x1 = p[1];
+    const x4 = p[4];
+    const x6 = p[6];
+    const x3 = p[3];
+    const r = useFields2(&g.a, x6, x3, x7, x2, &g.a, q0, &g.e);
+    return r +% x0 *% 95 +% x1 *% 53 +% x4 *% 96 +% x5 *% 89 +% q1.* *% 40;
+}
+
+test "call arguments change registers while all registers are in use" {
+    try expectEqual(comptime shuffleFieldPointers1(&fields_1, &numbers), shuffleFieldPointers1(&fields_1, &numbers));
+    try expectEqual(comptime shuffleFieldPointers2(&fields_1, &numbers), shuffleFieldPointers2(&fields_1, &numbers));
+}
+
 noinline fn useBytes(a: u8, b: u8, c: *const u32, d: *const u64, e: *const u32, f: *const u64, g: *const u32, h: u64) u64 {
     return a +% @as(u64, b) *% 1000 +% c.* *% 3 +% d.* *% 5 +% e.* *% 7 +% f.* *% 11 +% g.* *% 13 +% h *% 17;
 }
@@ -448,4 +492,41 @@ test "copying an operand while all registers are in use" {
         comptime truncateTwice2(&fields_1, &fields_2, &numbers),
         truncateTwice2(&fields_1, &fields_2, &numbers),
     );
+}
+
+// The x86_64 backend first keeps the locals of these loops in registers. The 128-bit operations
+// need so many registers that it then has to generate the functions again without that.
+noinline fn saturateInLoop(start: i128, n: u64) u64 {
+    var i: u64 = 0;
+    var odd: u64 = 1;
+    var sum: u64 = 0;
+    var last: u64 = 0;
+    var acc: i128 = start;
+    while (i < n) : (i += 1) {
+        acc = acc *| (@as(i128, odd) - 6);
+        last = @truncate(@as(u128, @bitCast(acc)) >> 32);
+        sum = sum *% 31 +% last +% odd;
+        odd += 2;
+    }
+    return sum ^ last ^ odd ^ i;
+}
+noinline fn overflowInLoop(start: i128, n: u64) u64 {
+    var i: u64 = 0;
+    var odd: u64 = 1;
+    var sum: u64 = 0;
+    var overflows: u64 = 0;
+    var acc: i128 = start;
+    while (i < n) : (i += 1) {
+        const r = @mulWithOverflow(acc, @as(i128, odd) - 6);
+        acc = r[0];
+        overflows += r[1];
+        sum = sum *% 31 +% @as(u64, @truncate(@as(u128, @bitCast(acc)) >> 32)) +% odd;
+        odd += 2;
+    }
+    return sum ^ (overflows << 40) ^ odd ^ i;
+}
+
+test "locals in loops with operations that need many registers" {
+    try expectEqual(comptime saturateInLoop(-12345678901234567, 40), saturateInLoop(-12345678901234567, 40));
+    try expectEqual(comptime overflowInLoop(-12345678901234567, 40), overflowInLoop(-12345678901234567, 40));
 }

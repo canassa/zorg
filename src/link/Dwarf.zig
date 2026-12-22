@@ -4781,6 +4781,8 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
     const comp = dwarf.bin_file.comp;
     const io = comp.io;
 
+    try dwarf.const_pool.flushContainerTypes(pt, dwarf.constPoolUser());
+
     // Update `anyerror` based on the finished global error set.
     {
         const index = try dwarf.const_pool.get(pt, dwarf.constPoolUser(), .anyerror_type);

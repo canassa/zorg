@@ -13,6 +13,7 @@
 /// * forward `updateContainerType` calls to its `ConstPool`
 /// * expose some callback functions---see functions in `User`
 /// * ensure that any `get` call is eventually followed by a `flushPending` call
+/// * call `flushContainerTypes` after the analysis if it writes debug info during incremental updates
 const ConstPool = @This();
 
 values: std.array_hash_map.Auto(InternPool.Index, void),
@@ -20,6 +21,8 @@ pending: std.ArrayList(Index),
 complete_containers: std.array_hash_map.Auto(InternPool.Index, void),
 container_deps: std.array_hash_map.Auto(InternPool.Index, ContainerDepEntry.Index),
 container_dep_entries: std.ArrayList(ContainerDepEntry),
+/// Updated in this incremental update, or in an earlier one that failed. See `flushContainerTypes`.
+changed_containers: std.array_hash_map.Auto(InternPool.Index, void),
 
 pub const empty: ConstPool = .{
     .values = .empty,
@@ -27,6 +30,7 @@ pub const empty: ConstPool = .{
     .complete_containers = .empty,
     .container_deps = .empty,
     .container_dep_entries = .empty,
+    .changed_containers = .empty,
 };
 
 pub fn deinit(pool: *ConstPool, gpa: Allocator) void {
@@ -35,6 +39,7 @@ pub fn deinit(pool: *ConstPool, gpa: Allocator) void {
     pool.complete_containers.deinit(gpa);
     pool.container_deps.deinit(gpa);
     pool.container_dep_entries.deinit(gpa);
+    pool.changed_containers.deinit(gpa);
 }
 
 pub const Index = enum(u32) {
@@ -156,10 +161,36 @@ pub fn updateContainerType(
     } else {
         _ = pool.complete_containers.swapRemove(container_ty);
     }
+    switch (user) {
+        .elf, .elf2, .macho => if (pt.zcu.generation > 0) {
+            // A constant can contain other types which change in this update too. Their analysis may be
+            // running right now, so wait until it is done.
+            return pool.changed_containers.put(pt.zcu.comp.gpa, container_ty, {});
+        },
+        .c, .llvm => {},
+    }
     var opt_dep = pool.container_deps.get(container_ty);
     while (opt_dep) |dep| : (opt_dep = dep.ptr(pool).next.unwrap()) {
         try pool.update(pt, user, dep.ptr(pool).depender);
     }
+}
+
+/// Emits the information for constants whose types have changed in an incremental update. Call this
+/// after all types were analyzed.
+pub fn flushContainerTypes(pool: *ConstPool, pt: Zcu.PerThread, user: User) link.Error!void {
+    if (pool.changed_containers.count() == 0) return;
+    const gpa = pt.zcu.comp.gpa;
+    var outdated: std.array_hash_map.Auto(Index, void) = .empty;
+    defer outdated.deinit(gpa);
+    for (pool.changed_containers.keys()) |container_ty| {
+        var opt_dep = pool.container_deps.get(container_ty);
+        while (opt_dep) |dep| : (opt_dep = dep.ptr(pool).next.unwrap()) {
+            try outdated.put(gpa, dep.ptr(pool).depender, {});
+        }
+    }
+    for (outdated.keys()) |index| try pool.update(pt, user, index);
+    try pool.flushPending(pt, user);
+    pool.changed_containers.clearRetainingCapacity();
 }
 
 /// After this is called, there may be a constant for which debug information (complete or not) has

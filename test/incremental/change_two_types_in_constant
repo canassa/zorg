@@ -1,0 +1,109 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Enum = enum { x, y };
+const Inner = struct { a: Enum, b: Enum, c: Enum };
+const Outer = struct { inner: ?Inner };
+
+fn sum(v: anytype) u32 {
+    switch (@typeInfo(@TypeOf(v))) {
+        .int => return @intCast(v),
+        .@"enum" => return @intFromEnum(v),
+        .@"struct" => |s| {
+            var r: u32 = 0;
+            inline for (s.field_names) |name| r += sum(@field(v, name));
+            return r;
+        },
+        .optional => return if (v) |payload| sum(payload) else 0,
+        else => comptime unreachable,
+    }
+}
+inline fn use(x: u64, v: Outer) u32 {
+    return sum(x) + sum(v);
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d}\n", .{use(4, .{ .inner = .{ .a = .y, .b = .x, .c = .y } })}) catch {};
+}
+#}
+#update
+#check stdout {
+6
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Enum = enum { x, y };
+const Inner = struct { a: Enum, c: Enum };
+const Outer = struct { inner: ?Inner };
+
+fn sum(v: anytype) u32 {
+    switch (@typeInfo(@TypeOf(v))) {
+        .int => return @intCast(v),
+        .@"enum" => return @intFromEnum(v),
+        .@"struct" => |s| {
+            var r: u32 = 0;
+            inline for (s.field_names) |name| r += sum(@field(v, name));
+            return r;
+        },
+        .optional => return if (v) |payload| sum(payload) else 0,
+        else => comptime unreachable,
+    }
+}
+inline fn use(x: u64) u32 {
+    return sum(x);
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d}\n", .{use(4)}) catch {};
+}
+#}
+#update {
+remove a field, and the use of the constant
+#}
+#check stdout {
+4
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Enum = enum { x, y };
+const Inner = struct { a: Enum, b: u8, c: Enum };
+const Outer = struct { inner: ?Inner };
+
+fn sum(v: anytype) u32 {
+    switch (@typeInfo(@TypeOf(v))) {
+        .int => return @intCast(v),
+        .@"enum" => return @intFromEnum(v),
+        .@"struct" => |s| {
+            var r: u32 = 0;
+            inline for (s.field_names) |name| r += sum(@field(v, name));
+            return r;
+        },
+        .optional => return if (v) |payload| sum(payload) else 0,
+        else => comptime unreachable,
+    }
+}
+inline fn use(x: u64, v: Outer) u32 {
+    return sum(x) + sum(v);
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{d}\n", .{use(4, .{ .inner = .{ .a = .y, .b = 3, .c = .y } })}) catch {};
+}
+#}
+#update {
+use the constant again, with a field of another type
+#}
+#check stdout {
+9
+#}

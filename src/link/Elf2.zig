@@ -10474,8 +10474,7 @@ pub fn flush(
     tid: Zcu.PerThread.Id,
     prog_node: std.Progress.Node,
 ) link.Error!void {
-    _ = tid;
-    elf.flushInner(arena, prog_node) catch |err| switch (err) {
+    elf.flushInner(arena, tid, prog_node) catch |err| switch (err) {
         else => |e| return e,
         error.MappedFileIo => return elf.base.comp.link_diags.fail(
             "failed to write output file: {t}",
@@ -10486,6 +10485,7 @@ pub fn flush(
 fn flushInner(
     elf: *Elf,
     arena: std.mem.Allocator,
+    tid: Zcu.PerThread.Id,
     prog_node: std.Progress.Node,
 ) Error!void {
     const comp = elf.base.comp;
@@ -10495,6 +10495,11 @@ fn flushInner(
     const flush_prog_node = prog_node.start("ELF Flush", 0);
     defer flush_prog_node.end();
 
+    if (comp.zcu) |zcu| {
+        const active = zcu.activate(tid);
+        defer active.deactivate();
+        try elf.dwarf.const_pool.flushContainerTypes(active.pt, .{ .elf2 = elf });
+    }
     try elf.flushFiles();
     elf.dwarf.line_refs.apply(&elf.dwarf, &elf.mf);
 

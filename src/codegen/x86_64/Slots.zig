@@ -7,6 +7,9 @@
 //! Only slots which nothing takes the address of take part: no store through a pointer and no call can
 //! change them. An instruction that is not listed in `effectOf` may write any register.
 //!
+//! `dropStores` then removes the stores of bytes that nothing loads, in any part of the function. Slots that
+//! debug info refers to are left alone by both, so a debugger can read and write variables.
+//!
 //! `SlotCheck.zig` proves the result with an implementation of its own.
 
 /// `--debug-slots`
@@ -44,6 +47,61 @@ pub fn isSupported(air: *const Air, zcu: *const Zcu) bool {
     return true;
 }
 
+/// The bytes of a slot that are loaded, in 64 parts of the same size.
+const Loaded = struct {
+    parts: u64 = 0,
+    log2_part: u5,
+
+    fn init(size: u32) Loaded {
+        return .{ .log2_part = @intCast(std.math.log2_int_ceil(u32, @max(size, 1)) -| 6) };
+    }
+
+    fn mask(loaded: Loaded, access: Access) u64 {
+        const all = std.math.maxInt(u64);
+        if (access.size == 0 or access.off < 0) return all;
+        const first = @as(u32, @intCast(access.off)) >> loaded.log2_part;
+        const last = (@as(u32, @intCast(access.off)) + access.size - 1) >> loaded.log2_part;
+        if (last > 63) return all;
+        return (@as(u64, all) >> @intCast(63 - (last - first))) << @intCast(first);
+    }
+};
+
+fn dropStores(slots: *Slots, frame_sizes: []const u31) Allocator.Error!void {
+    const loaded = try slots.gpa.alloc(Loaded, frame_sizes.len);
+    defer slots.gpa.free(loaded);
+    for (loaded, frame_sizes) |*frame, size| frame.* = .init(size);
+
+    var any = false;
+    for (slots.tags, slots.ops, slots.datas) |tag, op, data| {
+        const access = slots.accessOf(tag, op, data) orelse continue;
+        if (slots.isDroppable(tag, op, access)) any = true else {
+            const frame = &loaded[access.frame];
+            frame.parts |= frame.mask(access);
+        }
+    }
+    if (!any) return;
+    for (slots.tags, slots.ops, slots.datas, 0..) |tag, op, data, index| {
+        const access = slots.accessOf(tag, op, data) orelse continue;
+        if (!slots.isDroppable(tag, op, access)) continue;
+        const frame = &loaded[access.frame];
+        if (frame.parts & frame.mask(access) == 0) slots.kill(@intCast(index));
+    }
+}
+
+/// Whether the instruction does nothing but to write bytes that only direct accesses can load.
+fn isDroppable(slots: *const Slots, tag: Mir.Inst.Tag, op: Mir.Inst.Ops, access: Access) bool {
+    switch (tag) {
+        .mov, .mova, .movu => switch (op) {
+            .mr, .mi_s, .mi_u => {},
+            else => return false,
+        },
+        .set => if (op != .m) return false,
+        else => return false,
+    }
+    // The caller wrote the arguments, and its frame ends elsewhere.
+    return access.size > 0 and !slots.excluded.isSet(access.frame) and access.frame >= bits.FrameIndex.named_count;
+}
+
 /// Runs the pass, and `SlotCheck` after it.
 pub fn runVerified(
     gpa: Allocator,
@@ -51,14 +109,14 @@ pub fn runVerified(
     insts: Slice,
     extra: []const u32,
     table: []const Mir.Inst.Index,
-    frames_len: usize,
+    frame_sizes: []const u31,
     target: *const std.Target,
     cc: std.lang.CallingConvention,
 ) SlotCheck.Error!void {
     var before_list = insts.toMultiArrayList();
     before_list = try before_list.clone(gpa);
     defer before_list.deinit(gpa);
-    try run(gpa, ip, insts, extra, table, frames_len);
+    try run(gpa, ip, insts, extra, table, frame_sizes);
     const before: Mir = .{
         .instructions = before_list.slice(),
         .extra = extra,
@@ -72,7 +130,7 @@ pub fn runVerified(
     try SlotCheck.run(gpa, ip, target, cc, before, after);
 }
 
-pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []const u32, table: []const Mir.Inst.Index, frames_len: usize) Allocator.Error!void {
+pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []const u32, table: []const Mir.Inst.Index, frame_sizes: []const u31) Allocator.Error!void {
     var slots: Slots = .{
         .gpa = gpa,
         .ip = ip,
@@ -80,7 +138,7 @@ pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []const u
         .ops = insts.items(.ops),
         .datas = insts.items(.data),
         .extra = extra,
-        .excluded = try .initEmpty(gpa, frames_len),
+        .excluded = try .initEmpty(gpa, frame_sizes.len),
         .labels = &.{},
         .states = .empty,
     };
@@ -93,6 +151,7 @@ pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []const u
     slots.labels = try gpa.alloc(u32, insts.len + 1);
     slots.findLabels(table);
     try slots.reuse();
+    try slots.dropStores(frame_sizes);
 }
 
 /// Returns whether any access of a slot is left.

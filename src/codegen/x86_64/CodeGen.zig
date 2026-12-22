@@ -1164,11 +1164,11 @@ fn generateInner(
         const insts = function.mir_instructions.slice();
         const extra = function.mir_extra.items;
         const table = function.mir_table.items;
-        const frames_len = function.frame_allocs.len;
-        if (zcu.comp.debug_slots == .verify) Slots.runVerified(gpa, ip, insts, extra, table, frames_len, function.target, fn_info.cc) catch |err| switch (err) {
+        const frame_sizes = function.frame_allocs.items(.abi_size);
+        if (zcu.comp.debug_slots == .verify) Slots.runVerified(gpa, ip, insts, extra, table, frame_sizes, function.target, fn_info.cc) catch |err| switch (err) {
             error.SlotCheckFailed => return function.fail("wrong use of a stack slot in '{f}' (Zig compiler bug)", .{fmtNav(func.owner_nav, ip)}),
             else => |e| return e,
-        } else try Slots.run(gpa, ip, insts, extra, table, frames_len);
+        } else try Slots.run(gpa, ip, insts, extra, table, frame_sizes);
     }
 
     try function.mir_extra.shrinkToLen(gpa);

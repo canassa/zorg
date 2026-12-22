@@ -38,8 +38,11 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
         .scalarize_mul_sat,
         .scalarize_div_floor,
         .scalarize_mod,
+        .scalarize_add_safe,
         .scalarize_add_with_overflow,
+        .scalarize_sub_safe,
         .scalarize_sub_with_overflow,
+        .scalarize_mul_safe,
         .scalarize_mul_with_overflow,
         .scalarize_shl_with_overflow,
         .scalarize_shr,
@@ -67,9 +70,6 @@ pub fn legalizeFeatures(_: *const std.Target) *const Air.Legalize.Features {
         .expand_int_cast_safe,
         .expand_int_from_float_safe,
         .expand_int_from_float_optimized_safe,
-        .expand_add_safe,
-        .expand_sub_safe,
-        .expand_mul_safe,
 
         .expand_div_ceil,
         .expand_div_ceil_optimized,
@@ -4576,7 +4576,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .add_safe => unreachable,
             .add_sat => |air_tag| {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
@@ -15327,7 +15326,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .sub_safe => unreachable,
             .sub_sat => |air_tag| {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
@@ -25099,7 +25097,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .mul_safe => unreachable,
             .mul_wrap => |air_tag| {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 const ty = cg.typeOf(bin_op.lhs);
@@ -52220,12 +52217,11 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .add_with_overflow => |air_tag| {
-                const ty_pl = air_datas[@backingInt(inst)].ty_pl;
-                const bin_op = cg.air.extraData(Air.Bin, ty_pl.payload).data;
+            .add_with_overflow, .add_safe => |air_tag| {
+                const res_ty, const bin_op = try cg.overflowOperands(inst);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [2]Temp = undefined;
-                cg.select(&res, &.{ ty_pl.ty, .u1 }, &ops, comptime &.{ .{
+                cg.select(&res, &.{ res_ty, .u1 }, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .exact_signed_int = 8 }, .{ .exact_signed_int = 8 }, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .imm8, .none } },
@@ -53061,21 +53057,24 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_pl.ty.fmt(zcu),
+                        res_ty.fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
                     else => |e| return e,
                 };
-                try res[0].withOverflow(&res[1], ty_pl.ty, cg);
+                switch (air_tag) {
+                    else => unreachable,
+                    .add_with_overflow => try res[0].withOverflow(&res[1], res_ty, cg),
+                    .add_safe => try cg.genOverflowCheck(&res, res_ty),
+                }
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .sub_with_overflow => |air_tag| {
-                const ty_pl = air_datas[@backingInt(inst)].ty_pl;
-                const bin_op = cg.air.extraData(Air.Bin, ty_pl.payload).data;
+            .sub_with_overflow, .sub_safe => |air_tag| {
+                const res_ty, const bin_op = try cg.overflowOperands(inst);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [2]Temp = undefined;
-                cg.select(&res, &.{ ty_pl.ty, .u1 }, &ops, comptime &.{ .{
+                cg.select(&res, &.{ res_ty, .u1 }, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .exact_signed_int = 8 }, .{ .exact_signed_int = 8 }, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .imm8, .none } },
@@ -53966,21 +53965,24 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_pl.ty.fmt(zcu),
+                        res_ty.fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
                     else => |e| return e,
                 };
-                try res[0].withOverflow(&res[1], ty_pl.ty, cg);
+                switch (air_tag) {
+                    else => unreachable,
+                    .sub_with_overflow => try res[0].withOverflow(&res[1], res_ty, cg),
+                    .sub_safe => try cg.genOverflowCheck(&res, res_ty),
+                }
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .mul_with_overflow => |air_tag| {
-                const ty_pl = air_datas[@backingInt(inst)].ty_pl;
-                const bin_op = cg.air.extraData(Air.Bin, ty_pl.payload).data;
+            .mul_with_overflow, .mul_safe => |air_tag| {
+                const res_ty, const bin_op = try cg.overflowOperands(inst);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [2]Temp = undefined;
-                cg.select(&res, &.{ ty_pl.ty, .u1 }, &ops, comptime &.{ .{
+                cg.select(&res, &.{ res_ty, .u1 }, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .exact_signed_int = 8 }, .{ .exact_signed_int = 8 }, .any },
                     .patterns = &.{
                         .{ .src = .{ .{ .to_reg = .al }, .mem, .none } },
@@ -57563,13 +57565,17 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } }) catch |err| switch (err) {
                     error.SelectFailed => return cg.fail("failed to select {s} {f} {f} {f}", .{
                         @tagName(air_tag),
-                        ty_pl.ty.fmt(zcu),
+                        res_ty.fmt(zcu),
                         ops[0].tracking(cg),
                         ops[1].tracking(cg),
                     }),
                     else => |e| return e,
                 };
-                try res[0].withOverflow(&res[1], ty_pl.ty, cg);
+                switch (air_tag) {
+                    else => unreachable,
+                    .mul_with_overflow => try res[0].withOverflow(&res[1], res_ty, cg),
+                    .mul_safe => try cg.genOverflowCheck(&res, res_ty),
+                }
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
             .shl_with_overflow => |air_tag| {
@@ -177203,6 +177209,63 @@ fn genCondBrMir(self: *CodeGen, ty: Type, mcv: MCValue) !?Mir.Inst.Index {
             ty.fmt(self.pt.zcu), @tagName(mcv),
         }),
     }
+}
+
+/// The operands of a `*_with_overflow` or `*_safe` instruction, and the type of
+/// the tuple which both compute.
+fn overflowOperands(cg: *CodeGen, inst: Air.Inst.Index) !struct { Type, Air.Bin } {
+    const data = cg.air.instructions.items(.data)[@backingInt(inst)];
+    switch (cg.air.instructions.items(.tag)[@backingInt(inst)]) {
+        else => unreachable,
+        .add_with_overflow, .sub_with_overflow, .mul_with_overflow => return .{
+            data.ty_pl.ty,
+            cg.air.extraData(Air.Bin, data.ty_pl.payload).data,
+        },
+        .add_safe, .sub_safe, .mul_safe => return .{
+            try cg.pt.overflowArithmeticTupleType(cg.typeOf(data.bin_op.lhs)),
+            .{ .lhs = data.bin_op.lhs, .rhs = data.bin_op.rhs },
+        },
+    }
+}
+
+/// Calls the panic handler if `res[1]` is set, leaving only the integer in `res[0]`.
+/// Branches on the flags of the arithmetic itself whenever they hold the overflow bit.
+fn genOverflowCheck(cg: *CodeGen, res: *[2]Temp, tuple_ty: Type) !void {
+    const no_overflow_reloc = (try cg.genCondBrMir(.u1, switch (res[1].tracking(cg).short) {
+        // The overflow bit was already stored to the tuple in memory.
+        .none => res[0].tracking(cg).short.address().offset(
+            @intCast(tuple_ty.structFieldOffset(1, cg.pt.zcu)),
+        ).deref(),
+        else => |overflow| overflow,
+    })).?;
+    try res[1].die(cg);
+    try cg.genSimplePanic(.integer_overflow);
+    cg.performReloc(no_overflow_reloc);
+}
+
+/// Calls a panic handler which takes no arguments. Nothing is live after the call,
+/// so unlike `genCall` this neither spills registers nor changes any tracking.
+fn genSimplePanic(cg: *CodeGen, panic_id: Zcu.SimplePanicId) !void {
+    const zcu = cg.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const panic_fn = zcu.std_lang_decl_values.get(panic_id.toStdLangDecl());
+    const panic_fn_info = zcu.typeToFunc(.fromInterned(ip.typeOf(panic_fn))).?;
+
+    var call_info = try cg.resolveCallingConventionValues(panic_fn_info, &.{}, .call_frame);
+    defer call_info.deinit(cg);
+    const call_frame_align =
+        &cg.frame_allocs.items(.abi_align)[@backingInt(FrameIndex.call_frame)];
+    call_frame_align.* = call_frame_align.max(call_info.stack_align);
+    const call_frame_size = &cg.frame_allocs.items(.abi_size)[@backingInt(FrameIndex.call_frame)];
+    call_frame_size.* = @max(
+        call_frame_size.*,
+        @as(u31, @intCast(call_info.stack_align.forward(call_info.stack_byte_count))),
+    );
+
+    try cg.asmImmediate(.{ ._, .call }, .{ .nav = .{ .index = switch (ip.indexToKey(panic_fn)) {
+        else => unreachable,
+        inline .func, .@"extern" => |func| func.owner_nav,
+    } } });
 }
 
 fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {

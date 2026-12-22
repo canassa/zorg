@@ -21,6 +21,7 @@ test {
     _ = @import("behavior/call.zig");
     _ = @import("behavior/cast.zig");
     _ = @import("behavior/cast_int.zig");
+    _ = @import("behavior/checked_arithmetic.zig");
     _ = @import("behavior/cmp_branch.zig");
     _ = @import("behavior/promoted_locals.zig");
     _ = @import("behavior/error_union_registers.zig");

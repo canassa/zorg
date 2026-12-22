@@ -137,6 +137,8 @@ epilogue_relocs: std.ArrayList(Mir.Inst.Index) = .empty,
 
 reused_operands: std.bit_set.Static(Air.Liveness.bpi - 1) = undefined,
 inst_tracking: InstTrackingMap = .empty,
+/// Instructions from this index of `inst_tracking` on belong to the body being generated.
+body_inst_tracking_start: usize = 0,
 
 // Key is the block instruction
 blocks: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockData) = .empty,
@@ -257,7 +259,7 @@ pub const MCValue = union(enum) {
 
     const Mask = struct { reg: Register, info: MaskInfo };
 
-    fn isModifiable(mcv: MCValue) bool {
+    fn isModifiable(mcv: MCValue, cg: *CodeGen) bool {
         return switch (mcv) {
             .none,
             .unreach,
@@ -296,7 +298,7 @@ pub const MCValue = union(enum) {
             .indirect_mask,
             .load_nav,
             => true,
-            .load_frame => |frame_addr| !frame_addr.index.isNamed(),
+            .load_frame => |frame_addr| !cg.isFixedFrame(frame_addr.index),
         };
     }
 
@@ -733,7 +735,8 @@ const InstTracking = struct {
         // Allocate or reuse frame index
         switch (self.long) {
             .none => self.long = try cg.allocRegOrMem(inst, false),
-            .load_frame => {},
+            // A home already holds the value.
+            .load_frame => |frame_addr| if (cg.frame_allocs.items(.is_home)[@backingInt(frame_addr.index)]) return,
             .lea_frame => return,
             .reserved_frame => |index| self.long = .{ .load_frame = .{ .index = index } },
             else => unreachable,
@@ -922,6 +925,8 @@ const FrameAlloc = struct {
     spill_pad: u3,
     abi_align: InternPool.Alignment,
     ref_count: u16,
+    /// Holds a value that debug info locates here (`valueHome`), so it is never written again.
+    is_home: bool = false,
 
     fn init(alloc_abi: struct { size: u64, pad: u3 = 0, alignment: InternPool.Alignment }) FrameAlloc {
         return .{
@@ -2365,7 +2370,7 @@ fn genMainBody(
             const air_arg_data = cg.air.instructions.items(.data)[air_arg_index].arg;
             air_arg_index += 1;
             assert(air_arg_data.zir_param_index == zir_param_index);
-            try cg.genLocalDebugInfo(.arg, arg_ty, cg.getResolvedInstValue(air_arg_inst).short);
+            try cg.genLocalDebugInfo(.arg, arg_ty, cg.getResolvedInstValue(air_arg_inst).short, air_arg_inst);
         }
         if (fn_info.is_var_args) try cg.asmPseudo(.pseudo_dbg_var_args_none);
     }
@@ -2402,6 +2407,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
     const ip = &zcu.intern_pool;
     const air_tags = cg.air.instructions.items(.tag);
     const air_datas = cg.air.instructions.items(.data);
+
+    const outer_body_inst_tracking_start = cg.body_inst_tracking_start;
+    cg.body_inst_tracking_start = cg.inst_tracking.count();
+    defer cg.body_inst_tracking_start = outer_body_inst_tracking_start;
 
     for (body) |inst| {
         if (cg.liveness.isUnused(inst) and !cg.air.mustLower(inst, ip)) continue;
@@ -89183,7 +89192,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .type = local_ty.toIntern(),
                 });
 
-                try cg.genLocalDebugInfo(air_tag, local_ty, ops[0].tracking(cg).short);
+                try cg.genLocalDebugInfo(air_tag, local_ty, ops[0].tracking(cg).short, pl_op.operand.toIndex());
                 try ops[0].die(cg);
             },
             .is_null => {
@@ -174385,6 +174394,11 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
     };
 }
 
+/// Whether the slot must keep its value when the instruction that owns it dies.
+fn isFixedFrame(cg: *CodeGen, frame_index: FrameIndex) bool {
+    return frame_index.isNamed() or cg.frame_allocs.items(.is_home)[@backingInt(frame_index)];
+}
+
 fn getFrameAddrAlignment(self: *CodeGen, frame_addr: bits.FrameAddr) InternPool.Alignment {
     const alloc_align = self.frame_allocs.get(@backingInt(frame_addr.index)).abi_align;
     return @fromBackingInt(@intCast(@min(@backingInt(alloc_align), @ctz(frame_addr.off))));
@@ -174817,7 +174831,7 @@ fn reuseOperandAdvanced(
                 }
             } else self.register_manager.freeReg(reg);
         },
-        .load_frame => |frame_addr| if (frame_addr.index.isNamed()) return false,
+        .load_frame => |frame_addr| if (self.isFixedFrame(frame_addr.index)) return false,
         else => return false,
     }
     switch (mcv) {
@@ -176373,7 +176387,49 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
     return cg.finishAir(inst, result, .{ .none, .none, .none });
 }
 
-fn genLocalDebugInfo(cg: *CodeGen, air_tag: Air.Inst.Tag, ty: Type, mcv: MCValue) !void {
+/// Returns the stack slot where the debugger finds the value `mcv` of `maybe_inst`. When possible it
+/// becomes the home of the value: the slot it is spilled to, already written.
+fn valueHome(cg: *CodeGen, ty: Type, mcv: MCValue, maybe_inst: ?Air.Inst.Index) !bits.FrameAddr {
+    home: {
+        const tracking_index = cg.inst_tracking.getIndex(maybe_inst orelse break :home) orelse break :home;
+        const tracking = &cg.inst_tracking.values()[tracking_index];
+        if (mcv == .load_frame and mcv.load_frame.index == .args_frame) return mcv.load_frame;
+        const is_homes = cg.frame_allocs.items(.is_home);
+        if (tracking.long == .load_frame and
+            is_homes[@backingInt(tracking.long.load_frame.index)]) return tracking.long.load_frame;
+        // Only an instruction of the same body comes before every other use of the value on every
+        // path. Elsewhere, paths that skip this one could merge with it.
+        if (tracking_index < cg.body_inst_tracking_start) break :home;
+        switch (mcv) {
+            else => break :home,
+            .load_frame => |frame_addr| {
+                if (frame_addr.index.isNamed()) break :home;
+                is_homes[@backingInt(frame_addr.index)] = true;
+                return frame_addr;
+            },
+            .register, .register_pair => {
+                if (!std.meta.eql(tracking.short, mcv) or tracking.long != .none) break :home;
+                for (mcv.getRegs()) |reg| if (!reg.isClass(.general_purpose) and !reg.isClass(.sse)) break :home;
+                const frame_index = try cg.allocFrameIndex(.initSpill(ty, cg.pt.zcu));
+                try cg.genSetMem(.{ .frame = frame_index }, 0, ty, mcv, .{});
+                cg.frame_allocs.items(.is_home)[@backingInt(frame_index)] = true;
+                cg.inst_tracking.values()[tracking_index].long = .{ .load_frame = .{ .index = frame_index } };
+                return .{ .index = frame_index };
+            },
+        }
+    }
+    const frame_index = try cg.allocFrameIndex(.initSpill(ty, cg.pt.zcu));
+    try cg.genSetMem(.{ .frame = frame_index }, 0, ty, mcv, .{});
+    return .{ .index = frame_index };
+}
+
+fn genLocalDebugInfo(
+    cg: *CodeGen,
+    air_tag: Air.Inst.Tag,
+    ty: Type,
+    mcv: MCValue,
+    maybe_inst: ?Air.Inst.Index,
+) !void {
     assert(!cg.mod.strip);
     _ = switch (air_tag) {
         else => unreachable,
@@ -176417,8 +176473,7 @@ fn genLocalDebugInfo(cg: *CodeGen, air_tag: Air.Inst.Tag, ty: Type, mcv: MCValue
                 .data = .{ .fa = frame_addr },
             }),
             else => {
-                const frame_index = try cg.allocFrameIndex(.initSpill(ty, cg.pt.zcu));
-                try cg.genSetMem(.{ .frame = frame_index }, 0, ty, mcv, .{});
+                const frame_addr = try cg.valueHome(ty, mcv, maybe_inst);
                 _ = try cg.addInst(.{
                     .tag = .pseudo,
                     .ops = switch (air_tag) {
@@ -176428,8 +176483,8 @@ fn genLocalDebugInfo(cg: *CodeGen, air_tag: Air.Inst.Tag, ty: Type, mcv: MCValue
                     },
                     .data = .{ .x = .{
                         .payload = try cg.addExtra(Mir.Memory.encode(.{
-                            .base = .{ .frame = frame_index },
-                            .mod = .{ .rm = .{ .size = .qword } },
+                            .base = .{ .frame = frame_addr.index },
+                            .mod = .{ .rm = .{ .size = .qword, .disp = frame_addr.off } },
                         })),
                     } },
                 });
@@ -177526,7 +177581,7 @@ fn lowerSwitchBr(
         assert(prong_items <= table_len); // each prong item introduces at least one unique integer to the range
         if (prong_items < table_len >> 2) break :table; // no more than 75% waste
 
-        const condition_index = if (condition_dies and condition.isModifiable()) condition else condition_index: {
+        const condition_index = if (condition_dies and condition.isModifiable(cg)) condition else condition_index: {
             const condition_index = try cg.allocTempRegOrMem(condition_ty, true);
             try cg.genCopy(condition_ty, condition_index, condition, .{});
             break :condition_index condition_index;
@@ -177821,7 +177876,7 @@ fn airLoopSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     };
     const condition = try self.resolveInst(switch_br.operand);
 
-    const mat_cond = if (condition.isModifiable() and
+    const mat_cond = if (condition.isModifiable(self) and
         self.reuseOperand(inst, switch_br.operand, 0, condition))
         condition
     else mat_cond: {
@@ -183121,7 +183176,7 @@ const Temp = struct {
                 .register_overflow,
                 .register_pair_overflow,
                 => true,
-                .load_frame => |frame_addr| !frame_addr.index.isNamed(),
+                .load_frame => |frame_addr| !cg.isFixedFrame(frame_addr.index),
             },
         };
     }
@@ -183403,7 +183458,7 @@ const Temp = struct {
                             cg.register_manager.freeReg(reg);
                         temp_tracking.* = .init(.{ .register = regs[limb_index] });
                     },
-                    .load_frame => |frame_addr| if (!frame_addr.index.isNamed()) {
+                    .load_frame => |frame_addr| if (!cg.isFixedFrame(frame_addr.index)) {
                         assert(std.meta.eql(temp_tracking.long.load_frame, frame_addr));
                         temp_tracking.* = .init(.{ .load_frame = .{
                             .index = frame_addr.index,
@@ -190300,7 +190355,7 @@ fn reuseTemp(
                 cg.register_manager.registers[tracked_index] = new_inst;
             }
         },
-        .load_frame => |frame_addr| if (frame_addr.index.isNamed()) return false,
+        .load_frame => |frame_addr| if (cg.isFixedFrame(frame_addr.index)) return false,
         else => {},
     }
     switch (tracking.short) {
@@ -190416,6 +190471,9 @@ fn tempFromOperand(cg: *CodeGen, op_ref: Air.Inst.Ref, op_dies: bool) InnerError
         const op_inst = op_ref.toIndex().?;
         const tracking = cg.getResolvedInstValue(op_inst);
         temp_index.tracking(cg).* = tracking.*;
+        // The temp can be modified, so its register no longer matches the home of `op_inst`.
+        if (tracking.long == .load_frame and cg.isFixedFrame(tracking.long.load_frame.index))
+            temp_index.tracking(cg).* = .init(tracking.short);
         if (!cg.reuseTemp(temp.index, op_inst, tracking)) return .{ .index = op_ref.toIndex().? };
         cg.temp_type[@backingInt(temp_index)] = cg.typeOf(op_ref);
         cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(temp_index) + 1));

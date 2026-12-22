@@ -874,8 +874,8 @@ fn eqlBytes(a: []const u8, b: []const u8) bool {
             return x == 0;
         }
         var x: u32 = 0;
-        for ([_]usize{ 0, a.len - 4, (a.len / 8) * 4, a.len - 4 - ((a.len / 8) * 4) }) |n| {
-            x |= @as(u32, @bitCast(a[n..][0..4].*)) ^ @as(u32, @bitCast(b[n..][0..4].*));
+        inline for ([_]usize{ 0, a.len - 4, (a.len / 8) * 4, a.len - 4 - ((a.len / 8) * 4) }) |n| {
+            x |= @as(*align(1) const u32, @ptrCast(a[n..][0..4])).* ^ @as(*align(1) const u32, @ptrCast(b[n..][0..4])).*;
         }
         return x == 0;
     }

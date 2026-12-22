@@ -1,0 +1,455 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const util = @import("util.zig");
+pub fn main() void {
+    openable();
+    plain();
+    util.outer();
+}
+fn plain() void {
+    inl();
+}
+inline fn inl() void {
+    deeper();
+}
+inline fn deeper() void {
+    trace();
+}
+pub noinline fn trace() void {
+    var addrs: [16]usize = undefined;
+    const st = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addrs);
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    std.debug.writeStackTrace(&st, .{ .writer = &w, .mode = .no_color }) catch {};
+    var it = std.mem.splitScalar(u8, w.buffered(), '\n');
+    while (it.next()) |line| {
+        const start = std.mem.find(u8, line, "main.zig:") orelse std.mem.find(u8, line, "util.zig:") orelse continue;
+        const end = std.mem.find(u8, line, ": 0x") orelse continue;
+        print("{s}\n", .{line[start..end]});
+    }
+    print("\n", .{});
+}
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+fn print(comptime fmt: []const u8, args: anytype) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt, args) catch {};
+}
+#}
+#write util.zig {
+const main = @import("main.zig");
+pub fn outer() void {
+    nested();
+}
+inline fn nested() void {
+    leaf(1);
+}
+inline fn leaf(x: usize) void {
+    if (x == 1) other();
+}
+inline fn other() void {
+    main.trace();
+}
+#}
+#update
+#check stdout {
+main.zig:15:10
+main.zig:12:11
+main.zig:9:8
+main.zig:5:10
+
+util.zig:12:15
+util.zig:9:22
+util.zig:6:9
+util.zig:3:11
+main.zig:6:15
+
+#}
+
+#write main.zig {
+
+// moved
+const std = @import("std");
+const util = @import("util.zig");
+pub fn main() void {
+    openable();
+    plain();
+    util.outer();
+}
+fn plain() void {
+    inl();
+}
+inline fn inl() void {
+    deeper();
+}
+inline fn deeper() void {
+    trace();
+}
+pub noinline fn trace() void {
+    var addrs: [16]usize = undefined;
+    const st = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addrs);
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    std.debug.writeStackTrace(&st, .{ .writer = &w, .mode = .no_color }) catch {};
+    var it = std.mem.splitScalar(u8, w.buffered(), '\n');
+    while (it.next()) |line| {
+        const start = std.mem.find(u8, line, "main.zig:") orelse std.mem.find(u8, line, "util.zig:") orelse continue;
+        const end = std.mem.find(u8, line, ": 0x") orelse continue;
+        print("{s}\n", .{line[start..end]});
+    }
+    print("\n", .{});
+}
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+fn print(comptime fmt: []const u8, args: anytype) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt, args) catch {};
+}
+#}
+#update {
+move everything in one file#}
+#check stdout {
+main.zig:17:10
+main.zig:14:11
+main.zig:11:8
+main.zig:7:10
+
+util.zig:12:15
+util.zig:9:22
+util.zig:6:9
+util.zig:3:11
+main.zig:8:15
+
+#}
+
+#write util.zig {
+const main = @import("main.zig");
+pub fn outer() void {
+    nested();
+}
+inline fn nested() void {
+    leaf(1);
+}
+
+
+inline fn leaf(x: usize) void {
+    if (x == 1) other();
+}
+inline fn other() void {
+    main.trace();
+}
+#}
+#update {
+move only the innermost inline functions#}
+#check stdout {
+main.zig:17:10
+main.zig:14:11
+main.zig:11:8
+main.zig:7:10
+
+util.zig:14:15
+util.zig:11:22
+util.zig:6:9
+util.zig:3:11
+main.zig:8:15
+
+#}
+
+#write main.zig {
+
+// moved
+const std = @import("std");
+const util = @import("util.zig");
+pub fn main() void {
+    openable();
+    plain();
+    util.outer();
+}
+fn plain() void {
+    inl();
+}
+inline fn inl() void {
+    deeper();
+}
+inline fn deeper() void {
+    // comment
+    trace();
+}
+pub noinline fn trace() void {
+    var addrs: [16]usize = undefined;
+    const st = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addrs);
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    std.debug.writeStackTrace(&st, .{ .writer = &w, .mode = .no_color }) catch {};
+    var it = std.mem.splitScalar(u8, w.buffered(), '\n');
+    while (it.next()) |line| {
+        const start = std.mem.find(u8, line, "main.zig:") orelse std.mem.find(u8, line, "util.zig:") orelse continue;
+        const end = std.mem.find(u8, line, ": 0x") orelse continue;
+        print("{s}\n", .{line[start..end]});
+    }
+    print("\n", .{});
+}
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+fn print(comptime fmt: []const u8, args: anytype) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt, args) catch {};
+}
+#}
+#update {
+grow an inline function#}
+#check stdout {
+main.zig:18:10
+main.zig:14:11
+main.zig:11:8
+main.zig:7:10
+
+util.zig:14:15
+util.zig:11:22
+util.zig:6:9
+util.zig:3:11
+main.zig:8:15
+
+#}
+
+#write util.zig {
+const main = @import("main.zig");
+pub fn outer() void {
+    nested();
+}
+fn nested() void {
+    leaf(1);
+}
+
+
+inline fn leaf(x: usize) void {
+    if (x == 1) other();
+}
+inline fn other() void {
+    main.trace();
+}
+#}
+#update {
+inline function becomes a real one#}
+#check stdout {
+main.zig:18:10
+main.zig:14:11
+main.zig:11:8
+main.zig:7:10
+
+util.zig:14:15
+util.zig:11:22
+util.zig:6:9
+util.zig:3:11
+main.zig:8:15
+
+#}
+
+#write main.zig {
+
+// moved
+const std = @import("std");
+const util = @import("util.zig");
+pub fn main() void {
+    openable();
+    plain();
+    util.outer();
+}
+inline fn inl() void {
+    deeper();
+}
+inline fn deeper() void {
+    // comment
+    trace();
+}
+pub noinline fn trace() void {
+    var addrs: [16]usize = undefined;
+    const st = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addrs);
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    std.debug.writeStackTrace(&st, .{ .writer = &w, .mode = .no_color }) catch {};
+    var it = std.mem.splitScalar(u8, w.buffered(), '\n');
+    while (it.next()) |line| {
+        const start = std.mem.find(u8, line, "main.zig:") orelse std.mem.find(u8, line, "util.zig:") orelse continue;
+        const end = std.mem.find(u8, line, ": 0x") orelse continue;
+        print("{s}\n", .{line[start..end]});
+    }
+    print("\n", .{});
+}
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+fn print(comptime fmt: []const u8, args: anytype) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt, args) catch {};
+}
+fn plain() void {
+    inl();
+}
+#}
+#update {
+move a function behind others#}
+#check stdout {
+main.zig:15:10
+main.zig:11:11
+main.zig:45:8
+main.zig:7:10
+
+util.zig:14:15
+util.zig:11:22
+util.zig:6:9
+util.zig:3:11
+main.zig:8:15
+
+#}
+
+#write main.zig {
+
+const std = @import("std");
+const util = @import("util.zig");
+pub fn main() void {
+    openable();
+    plain();
+    util.outer();
+}
+inline fn inl() void {
+    deeper();
+}
+inline fn deeper() void {
+    // comment
+    trace();
+}
+pub noinline fn trace() void {
+    var addrs: [16]usize = undefined;
+    const st = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addrs);
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    std.debug.writeStackTrace(&st, .{ .writer = &w, .mode = .no_color }) catch {};
+    var it = std.mem.splitScalar(u8, w.buffered(), '\n');
+    while (it.next()) |line| {
+        const start = std.mem.find(u8, line, "main.zig:") orelse std.mem.find(u8, line, "util.zig:") orelse continue;
+        const end = std.mem.find(u8, line, ": 0x") orelse continue;
+        print("{s}\n", .{line[start..end]});
+    }
+    print("\n", .{});
+}
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+fn print(comptime fmt: []const u8, args: anytype) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt, args) catch {};
+}
+fn plain() void {
+    inl();
+}
+#}
+#write util.zig {
+// top
+const main = @import("main.zig");
+pub fn outer() void {
+    nested();
+}
+fn nested() void {
+    leaf(1);
+}
+
+
+inline fn leaf(x: usize) void {
+    if (x == 1) other();
+}
+inline fn other() void {
+    main.trace();
+}
+#}
+#update {
+move both files#}
+#check stdout {
+main.zig:14:10
+main.zig:10:11
+main.zig:44:8
+main.zig:6:10
+
+util.zig:15:15
+util.zig:12:22
+util.zig:7:9
+util.zig:4:11
+main.zig:7:15
+
+#}
+
+#write util.zig {
+// top
+const main = @import("main.zig");
+pub fn outer() void {
+    nested();
+}
+inline fn nested() void {
+    leaf(1);
+}
+
+
+inline fn leaf(x: usize) void {
+    if (x == 1) other();
+}
+inline fn other() void {
+    main.trace();
+}
+#}
+#update {
+real function becomes inline#}
+#check stdout {
+main.zig:14:10
+main.zig:10:11
+main.zig:44:8
+main.zig:6:10
+
+util.zig:15:15
+util.zig:12:22
+util.zig:7:9
+util.zig:4:11
+main.zig:7:15
+
+#}

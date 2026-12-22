@@ -8482,6 +8482,8 @@ fn prelinkInner(elf: *Elf) Error!void {
         defer debug_nw.deinit();
         (if (frame_format) |format|
             elf.dwarf.genDebugFrameCie(&debug_nw.interface, null, format)
+        else if (debug_shndx == elf.shndx.debug_info)
+            elf.dwarf.genDebugInfoUnitPadding(&debug_nw.interface)
         else
             elf.dwarf.genUnitPadding(&debug_nw.interface)) catch |err| switch (err) {
             error.WriteFailed => return debug_nw.err.?,
@@ -10300,7 +10302,7 @@ fn updateFuncInner(
             if (mod.strip) break :debug_output .{ .{ .eh_frame = wip_func }, dwarf_func };
 
             const debug = &debug_output_buf;
-            debug.init(pt);
+            debug.init(pt, dwarf_fi);
             dwarf_func.state = .resolved;
 
             const debug_info_ni = dwarf_func.debug_info_ni.unwrap().?;
@@ -10377,6 +10379,7 @@ fn updateFuncInner(
                     debug.wip_func.dwarf.genDebugRnglistsRange(
                         unit,
                         &dr_nw,
+                        debug.fi,
                         debug.wip_func.func_si,
                         func_length,
                     ) catch |err| switch (err) {
@@ -10411,8 +10414,12 @@ pub fn updateLineNumber(
     _: Zcu.PerThread,
     inst: InternPool.TrackedInst.Index,
     line: u32,
-) void {
-    elf.dwarf.updateLineNumber(&elf.mf, inst, line);
+) std.mem.Allocator.Error!void {
+    switch (elf.base.comp.config.debug_format) {
+        .strip => {},
+        .dwarf => try elf.dwarf.updateLineNumber(inst, line),
+        .code_view => unreachable,
+    }
 }
 
 pub fn lostTracking(
@@ -10476,6 +10483,7 @@ fn flushInner(
     defer flush_prog_node.end();
 
     try elf.flushFiles();
+    elf.dwarf.line_refs.apply(&elf.dwarf, &elf.mf);
 
     if (comp.config.output_mode == .Exe and elf.unknown_globals.count() > 0) {
         for (elf.unknown_globals.keys()) |gsi| {
@@ -11884,7 +11892,10 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                         }
                         const unit_padding_offset = fw.end;
                         const unit_padding = fw.unusedCapacitySlice();
-                        elf.dwarf.genUnitPadding(&fw) catch |err| switch (err) {
+                        (switch (node) {
+                            else => elf.dwarf.genDebugInfoUnitPadding(&fw),
+                            .unit_debug_line_header, .func_debug_line => elf.dwarf.genUnitPadding(&fw),
+                        }) catch |err| switch (err) {
                             error.WriteFailed => {
                                 fw.end = unit_padding_offset;
                                 elf.dwarf.updateUnitLength(fw.buffer, fw.buffer.len);
@@ -11912,6 +11923,10 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                                 return;
                             },
                         };
+                        switch (node) {
+                            else => elf.dwarf.finishDebugInfoUnitPadding(&fw) catch unreachable,
+                            .unit_debug_line_header, .func_debug_line => {},
+                        }
                         elf.dwarf.updateUnitLength(fw.buffer, unit_padding_offset);
                         elf.dwarf.updateUnitLength(unit_padding, unit_padding.len);
                         return;
@@ -11936,7 +11951,11 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                     elf.dwarf.updateUnitLength(slice, size);
                     elf.dwarf.updateUnitLength(fw.buffer, fw.buffer.len);
                 },
-                .unit_padding => elf.dwarf.updateUnitLength(slice, slice.len),
+                .unit_padding => {
+                    elf.dwarf.updateUnitLength(slice, slice.len);
+                    if (elf.getNodeShndx(ni) == elf.shndx.debug_info)
+                        elf.dwarf.finishDebugInfoUnitPadding(&fw) catch unreachable;
+                },
                 .unit_frame_cie, .func_frame_fde => {
                     elf.dwarf.updateUnitLength(slice, slice.len);
                     @memset(fw.buffer, std.dwarf.CFA.nop);

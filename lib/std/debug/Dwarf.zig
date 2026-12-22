@@ -638,7 +638,11 @@ fn scanAllCompileUnits(di: *Dwarf, gpa: Allocator, endian: Endian) ScanError!voi
             endian,
             address_size,
             version,
-        )) orelse return bad();
+        )) orelse {
+            // Unused space, which has the form of a unit with no content.
+            this_unit_offset += next_offset;
+            continue;
+        };
 
         if (compile_unit_die.tag_id != DW.TAG.compile_unit) return bad();
 

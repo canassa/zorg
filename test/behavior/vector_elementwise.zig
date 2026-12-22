@@ -1,6 +1,6 @@
 //! Operations on vectors for which a backend can use a few instructions instead of one element at a
-//! time: shifts, comparisons, `@select` with a constant condition, and reading an element at a
-//! constant index.
+//! time: shifts, comparisons, `@select` with a constant condition, reading an element at a constant
+//! index, and vectors made from elements.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -274,4 +274,42 @@ test "elements at constant indices" {
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64, u7, i24, f32, f64 }) |T| {
         inline for (.{ 1, 2, 3, 4, 8, 16, 32 }) |len| try testElements(T, len);
     }
+}
+
+fn testInit(comptime T: type) !void {
+    const S = struct {
+        noinline fn two(a: T, b: T) @Vector(2, T) {
+            return .{ a, b };
+        }
+        noinline fn three(a: T, b: T, c: T) @Vector(3, T) {
+            return .{ a, b, c };
+        }
+        noinline fn four(a: T, b: T, c: T, d: T) @Vector(4, T) {
+            return .{ a, b, c, d };
+        }
+        noinline fn repeated(a: T, b: T) @Vector(4, T) {
+            return .{ b, a, b, a };
+        }
+        noinline fn withConstants(p: *const [2]T) @Vector(4, T) {
+            return .{ p[1], 0, p[0], 0 };
+        }
+        noinline fn inUse(a: T, b: T, c: T, d: T) [8]T {
+            const v: @Vector(4, T) = .{ d, a, c, b };
+            const w: @Vector(4, T) = .{ a, b, c, d };
+            const x: [4]T = v;
+            const y: [4]T = w;
+            return x ++ y;
+        }
+    };
+    const a, const b, const c, const d = .{ value(T, 0), value(T, 1), value(T, 2), value(T, 3) };
+    try expect(std.mem.eql(T, &@as([2]T, S.two(a, b)), &.{ a, b }));
+    try expect(std.mem.eql(T, &@as([3]T, S.three(a, b, c)), &.{ a, b, c }));
+    try expect(std.mem.eql(T, &@as([4]T, S.four(a, b, c, d)), &.{ a, b, c, d }));
+    try expect(std.mem.eql(T, &@as([4]T, S.repeated(a, b)), &.{ b, a, b, a }));
+    try expect(std.mem.eql(T, &@as([4]T, S.withConstants(&.{ a, b })), &.{ b, 0, a, 0 }));
+    try expect(std.mem.eql(T, &S.inUse(a, b, c, d), &.{ d, a, c, b, a, b, c, d }));
+}
+
+test "vectors made from elements" {
+    inline for (.{ u8, u16, u32, u64, f16, f32, f64 }) |T| try testInit(T);
 }

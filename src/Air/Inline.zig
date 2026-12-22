@@ -12,32 +12,76 @@
 
 pub const Error = Allocator.Error;
 
-/// The threshold of `Mode` in optimized builds, unless `--debug-auto-inline` overrides it.
+/// The threshold of `Mode` unless `--debug-auto-inline` overrides it.
 pub const default_threshold = 12;
 
-/// The `--debug-auto-inline` setting, which overrides whether and how the pass runs. The pass
-/// still only runs for backends that want it (`codegen.wantsInlining`).
+/// The `-f[no-]auto-inline` or `--debug-auto-inline` setting, which overrides whether and how the
+/// pass runs. The pass still only runs for backends that want it (`codegen.wantsInlining`).
 pub const Override = union(enum) {
+    /// `-fno-auto-inline`
     off,
+    /// `-fauto-inline`: run in Debug too, in `Mode.tiny`. The optimized modes run it anyway.
+    every_mode,
     /// Run in this mode in every optimization mode, Debug included.
     on: Mode,
 
     pub fn parse(arg: []const u8) ?Override {
         if (std.mem.eql(u8, arg, "off")) return .off;
         if (std.mem.eql(u8, arg, "all")) return .{ .on = .all };
+        if (std.mem.eql(u8, arg, "tiny")) return .{ .on = .{ .tiny = default_threshold } };
+        if (std.mem.cutPrefix(u8, arg, "tiny:")) |rest| {
+            return .{ .on = .{ .tiny = std.fmt.parseInt(u32, rest, 10) catch return null } };
+        }
         const threshold = std.fmt.parseInt(u32, arg, 10) catch return null;
         return .{ .on = .{ .threshold = threshold } };
     }
+
+    /// The setting changes the generated code, so this is part of the cache hash.
+    pub fn cacheKey(override: ?Override) u64 {
+        const kind: u32, const threshold: u32 = switch (override orelse return 0) {
+            .off => .{ 1, 0 },
+            .every_mode => .{ 2, 0 },
+            .on => |mode| switch (mode) {
+                .threshold => |threshold| .{ 3, threshold },
+                .tiny => |threshold| .{ 4, threshold },
+                .all => .{ 5, 0 },
+            },
+        };
+        return @as(u64, kind) << 32 | threshold;
+    }
 };
 
-/// How the pass decides which calls to inline. Turning it off is the caller's job.
+/// How the pass decides which calls to inline.
 pub const Mode = union(enum) {
     /// Inline a callee at a call site when its cost is at most this (`loop_factor` times this in
     /// a loop), outside cold code, within the caller's growth budget.
     threshold: u32,
+    /// Like `threshold`, but only callees without loops and calls (see `isLeaf`).
+    tiny: u32,
     /// Inline every call whose callee is eligible, whatever its cost and wherever the call is.
     /// Only callees of cost up to `all_limit` are cached. For testing the pass.
     all,
+
+    /// The mode for a module built with `optimize_mode`, or `null` to not run the pass.
+    pub fn init(override: ?Override, optimize_mode: std.lang.Optimize) ?Mode {
+        if (override) |o| switch (o) {
+            .off => return null,
+            .every_mode => if (optimize_mode == .debug) return .{ .tiny = default_threshold },
+            .on => |mode| return mode,
+        };
+        return switch (optimize_mode) {
+            // Inlining makes stepping through code in a debugger confusing.
+            .debug => null,
+            .safe, .fast, .small => .{ .threshold = default_threshold },
+        };
+    }
+
+    /// Whether an inlined call of `func` in code built with `optimize_mode` may come from the pass,
+    /// not from an `inline fn`. That includes `@call(.always_inline, ...)`, which looks the same in AIR.
+    pub fn mayInline(zcu: *const Zcu, optimize_mode: std.lang.Optimize, func: InternPool.Index) bool {
+        return init(zcu.comp.auto_inline, optimize_mode) != null and
+            zcu.typeToFunc(.fromInterned(zcu.funcInfo(func).ty)).?.cc != .@"inline";
+    }
 
     /// A call site inside a loop accepts callees this many times as costly.
     pub const loop_factor = 3;
@@ -49,7 +93,7 @@ pub const Mode = union(enum) {
     /// The most costly function that a call site may inline.
     pub fn cacheLimit(mode: Mode) u32 {
         return switch (mode) {
-            .threshold => |threshold| threshold *| loop_factor,
+            .threshold, .tiny => |threshold| threshold *| loop_factor,
             .all => all_limit,
         };
     }
@@ -74,6 +118,8 @@ pub const Cached = struct {
     disable_intrinsics: bool,
     /// The function has a `.cold` branch hint.
     cold: bool,
+    /// See `isLeaf`.
+    leaf: bool,
     /// The size estimate the heuristic compares with `Mode.threshold`. See `bodyCost`.
     cost: u32,
     /// Changes whenever the AIR changes. Incremental compilation compares it to decide whether
@@ -103,6 +149,8 @@ pub const Verdict = union(enum) {
     cached,
     /// More costly than `Mode.cacheLimit`.
     too_costly,
+    /// Has a loop or a call, in `Mode.tiny`.
+    not_leaf,
     /// Not called with the `auto` calling convention, or variadic.
     calling_convention,
     @"noinline",
@@ -129,7 +177,7 @@ pub const Stats = struct {
         uncached: u32 = 0,
         /// Sites in cold code, or calls to a cold function.
         cold: u32 = 0,
-        /// Sites whose limit (`Mode.threshold`, larger in a loop) the callee exceeds.
+        /// Sites that the callee is not small or simple enough for.
         too_costly: u32 = 0,
         /// Sites the caller's growth budget did not allow.
         budget: u32 = 0,
@@ -202,12 +250,14 @@ pub fn cache(
     const stat = if (stats) |s| try s.get(gpa, func) else null;
     const cost = bodyCost(air, air.getMainBody());
     if (stat) |s| s.cost = cost;
+    const leaf = isLeaf(air, air.getMainBody());
     const verdict: Verdict = verdict: {
         if (func_ty.cc != .auto or func_ty.is_var_args) break :verdict .calling_convention;
         if (func_ty.is_noinline or analysis.is_noinline) break :verdict .@"noinline";
         if (Type.fromInterned(func_ty.return_type).isNoReturn(zcu)) break :verdict .noreturn;
         if (isExported(zcu, func)) break :verdict .@"export";
         if (cost > mode.cacheLimit()) break :verdict .too_costly;
+        if (mode == .tiny and !leaf) break :verdict .not_leaf;
         break :verdict .cached;
     };
     if (verdict != .cached) {
@@ -278,6 +328,7 @@ pub fn cache(
         .disable_instrumentation = analysis.disable_instrumentation,
         .disable_intrinsics = analysis.disable_intrinsics,
         .cold = analysis.branch_hint == .cold,
+        .leaf = leaf,
         .cost = cost,
         .hash = hashAir(&compact),
     };
@@ -355,7 +406,7 @@ fn paramsOf(pt: Zcu.PerThread, func: InternPool.Index, compact: *Air) (Error || 
 }
 
 /// The functions that `air` calls directly at a site that `run` in `mode` may inline, each once,
-/// in the order of their first call. In `.threshold` mode that leaves out calls in cold code,
+/// in the order of their first call. Except in `.all` mode that leaves out calls in cold code,
 /// such as safety panics, which also keeps the analysis of a callee ahead of its callers away
 /// from cycles through the panic handler.
 pub fn directCallees(gpa: Allocator, ip: *const InternPool, air: *const Air, mode: Mode) Error![]InternPool.Index {
@@ -367,7 +418,7 @@ pub fn directCallees(gpa: Allocator, ip: *const InternPool, air: *const Air, mod
     for (survey.sites.items) |site| {
         switch (mode) {
             .all => {},
-            .threshold => if (site.cold) continue,
+            .threshold, .tiny => if (site.cold) continue,
         }
         try callees.put(gpa, air.instructions.items(.data)[@backingInt(site.inst)].pl_op.operand.toInterned().?, {});
     }
@@ -432,13 +483,13 @@ pub fn run(
         }
         switch (mode) {
             .all => {},
-            .threshold => |threshold| {
+            .threshold, .tiny => |threshold| {
                 if (site.cold or cached.cold) {
                     if (stat) |s| s.cold += 1;
                     continue;
                 }
                 const limit = if (site.in_loop) threshold *| Mode.loop_factor else threshold;
-                if (cached.cost > limit) {
+                if (cached.cost > limit or (mode == .tiny and !cached.leaf)) {
                     if (stat) |s| s.too_costly += 1;
                     continue;
                 }
@@ -659,6 +710,7 @@ pub fn bodyCost(air: *const Air, body: []const Air.Inst.Index) u32 {
             .dbg_var_ptr,
             .dbg_var_val,
             .dbg_arg_inline,
+            .save_err_return_trace_index,
             => 0,
             .call, .call_always_tail, .call_never_tail, .call_never_inline => call_cost,
             else => 1,
@@ -696,6 +748,48 @@ fn hintedCost(air: *const Air, body: []const Air.Inst.Index, hint: std.lang.Bran
     return switch (hint) {
         .cold => 0,
         .none, .likely, .unlikely, .unpredictable => bodyCost(air, body),
+    };
+}
+
+/// Whether `body` has no loop, and calls nothing except on the way to a panic. While such a function
+/// runs it is the innermost one, so inlining it never removes a frame between two others, which
+/// tools that ignore debug info would then miss.
+fn isLeaf(air: *const Air, body: []const Air.Inst.Index) bool {
+    if (diverges(air, body)) return true;
+    const tags = air.instructions.items(.tag);
+    for (body) |inst| switch (tags[@backingInt(inst)]) {
+        .loop,
+        .loop_switch_br,
+        .call,
+        .call_always_tail,
+        .call_never_tail,
+        .call_never_inline,
+        => return false,
+        .block => if (!isLeaf(air, air.unwrapBlock(inst).body)) return false,
+        .dbg_inline_block => if (!isLeaf(air, air.unwrapDbgBlock(inst).body)) return false,
+        .cond_br => {
+            const cond_br = air.unwrapCondBr(inst);
+            if (!isLeaf(air, cond_br.then_body) or !isLeaf(air, cond_br.else_body)) return false;
+        },
+        .switch_br => {
+            const switch_br = air.unwrapSwitch(inst);
+            var it = switch_br.iterateCases();
+            while (it.next()) |case| if (!isLeaf(air, case.body)) return false;
+            if (!isLeaf(air, it.elseBody())) return false;
+        },
+        .@"try", .try_cold => if (!isLeaf(air, air.unwrapTry(inst).else_body)) return false,
+        .try_ptr, .try_ptr_cold => if (!isLeaf(air, air.unwrapTryPtr(inst).else_body)) return false,
+        else => {},
+    };
+    return true;
+}
+
+/// Whether `body` ends in a panic or a trap.
+fn diverges(air: *const Air, body: []const Air.Inst.Index) bool {
+    if (body.len == 0) return false;
+    return switch (air.instructions.items(.tag)[@backingInt(body[body.len - 1])]) {
+        .unreach, .trap => true,
+        else => false,
     };
 }
 
@@ -1126,6 +1220,13 @@ const Copier = struct {
         const tag = src.instructions.items(.tag)[@backingInt(src_inst)];
         const data = src.instructions.items(.data)[@backingInt(src_inst)];
         const gpa = c.gpa;
+
+        // With error return tracing, Sema starts every function with this, and leaves it to
+        // liveness to drop it when nothing restores the index. A use makes `ref` fail.
+        if (tag == .save_err_return_trace_index) {
+            c.unsupported = tag;
+            return;
+        }
 
         switch (c.mode) {
             .compact => {},

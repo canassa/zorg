@@ -2406,15 +2406,7 @@ fn finishFuncBody(pt: Zcu.PerThread, func_index: InternPool.Index, air_arg: Air,
 fn inlineMode(pt: Zcu.PerThread, nav: InternPool.Nav.Index) ?Air.Inline.Mode {
     const zcu = pt.zcu;
     if (!codegen.wantsInlining(pt, nav)) return null;
-    if (zcu.comp.debug_auto_inline) |override| return switch (override) {
-        .off => null,
-        .on => |mode| mode,
-    };
-    return switch (zcu.navFileScope(nav).mod.?.optimize_mode) {
-        // Inlining makes stepping through code in a debugger confusing.
-        .debug => null,
-        .safe, .fast, .small => .{ .threshold = Air.Inline.default_threshold },
-    };
+    return .init(zcu.comp.auto_inline, zcu.navFileScope(nav).mod.?.optimize_mode);
 }
 
 /// The deepest that `inlineCalls` analyzes callees ahead of their callers, which bounds its

@@ -15,6 +15,7 @@ const assert = std.debug.assert;
 const log = std.log.scoped(.dwarf);
 const Writer = std.Io.Writer;
 
+const Air = @import("../Air.zig");
 const InternPool = @import("../InternPool.zig");
 const Module = @import("../Module.zig");
 const Type = @import("../Type.zig");
@@ -37,6 +38,8 @@ mods: std.array_hash_map.Auto(*Module, ModInfo),
 /// Indices are `link.ConstPool.Index`.
 values: std.ArrayList(struct { Unit.Index, Entry.Index }),
 navs: std.array_hash_map.Auto(InternPool.Nav.Index, Entry.Index),
+/// See `WipNav.refInlineOrigin`.
+inline_origins: std.array_hash_map.Auto(InternPool.Nav.Index, Entry.Index),
 decls: std.array_hash_map.Auto(InternPool.TrackedInst.Index, Entry.Index),
 
 debug_abbrev: DebugAbbrev,
@@ -1810,7 +1813,7 @@ pub const WipNav = struct {
 
         block.abbrev_code = @intCast(diw.end);
         try wip_nav.abbrevCode(.inlined_func);
-        try wip_nav.refNav(zcu.funcInfo(func).owner_nav);
+        try wip_nav.refInlineOrigin(func);
         try diw.writeUleb128(call_file_gop.index);
         try diw.writeUleb128(zcu.navSrcLine(zcu.funcInfo(wip_nav.func).owner_nav) + line + 1);
         try diw.writeUleb128(column + 1);
@@ -1820,6 +1823,50 @@ pub const WipNav = struct {
         try diw.writeInt(u32, 0, dwarf.endian);
         try wip_nav.setInlineFunc(func);
         wip_nav.any_children = false;
+    }
+
+    /// References the abstract origin of an inlined call to `func`. The debugger adds the origin's
+    /// children to the inlined call's own, so for a function that `Air.Inline` inlined it cannot be
+    /// the function itself, whose parameters and locals are in the frame of the function's own code.
+    /// Such a function gets an origin without children that refers to it.
+    fn refInlineOrigin(wip_nav: *WipNav, func: InternPool.Index) (UpdateError || Writer.Error)!void {
+        const dwarf = wip_nav.dwarf;
+        const zcu = wip_nav.pt.zcu;
+        const ip = &zcu.intern_pool;
+        const func_info = zcu.funcInfo(func);
+        const optimize_mode = zcu.navFileScope(zcu.funcInfo(wip_nav.func).owner_nav).mod.?.optimize_mode;
+        if (!Air.Inline.Mode.mayInline(zcu, optimize_mode, func)) return wip_nav.refNav(func_info.owner_nav);
+
+        const unit, _ = try dwarf.getNavEntry(func_info.owner_nav);
+        const gop = try dwarf.inline_origins.getOrPut(dwarf.gpa, func_info.owner_nav);
+        if (!gop.found_existing) {
+            errdefer _ = dwarf.inline_origins.pop();
+            gop.value_ptr.* = try dwarf.addCommonEntry(unit);
+            var origin: WipNav = .{
+                .dwarf = dwarf,
+                .pt = wip_nav.pt,
+                .unit = unit,
+                .entry = gop.value_ptr.*,
+                .any_children = false,
+                .func = .none,
+                .func_sym_index = undefined,
+                .func_high_pc = undefined,
+                .blocks = undefined,
+                .cfi = undefined,
+                .debug_frame = .init(dwarf.gpa),
+                .debug_info = .init(dwarf.gpa),
+                .debug_line = .init(dwarf.gpa),
+                .debug_loclists = .init(dwarf.gpa),
+            };
+            defer origin.deinit();
+            const nav = ip.getNav(func_info.owner_nav);
+            try origin.abbrevCode(.inline_origin);
+            try origin.refNav(func_info.owner_nav);
+            try origin.strp(nav.name.toSlice(ip));
+            try origin.strp(nav.fqn.toSlice(ip));
+            try dwarf.debug_info.section.replaceEntry(unit, origin.entry, dwarf, origin.debug_info.written());
+        }
+        try wip_nav.infoSectionOffset(.debug_info, unit, gop.value_ptr.*, 0);
     }
 
     pub fn leaveInlineFunc(wip_nav: *WipNav, func: InternPool.Index, code_off: u64) UpdateError!void {
@@ -2332,6 +2379,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         .mods = .empty,
         .values = .empty,
         .navs = .empty,
+        .inline_origins = .empty,
         .decls = .empty,
 
         .debug_abbrev = .{ .section = Section.init },
@@ -2520,6 +2568,7 @@ pub fn deinit(dwarf: *Dwarf) void {
     dwarf.mods.deinit(gpa);
     dwarf.values.deinit(gpa);
     dwarf.navs.deinit(gpa);
+    dwarf.inline_origins.deinit(gpa);
     dwarf.decls.deinit(gpa);
     dwarf.debug_abbrev.section.deinit(gpa);
     dwarf.debug_aranges.section.deinit(gpa);
@@ -5302,6 +5351,8 @@ const AbbrevCode = enum {
     comptime_value_field_comptime_state,
     comptime_value_elem_runtime_bits,
     comptime_value_elem_comptime_state,
+    // fork-only codes come last, so that they do not renumber the others
+    inline_origin,
 
     const decl_bytes = uleb128Bytes(@backingInt(AbbrevCode.decl_instance_extern_func));
     comptime {
@@ -6135,6 +6186,14 @@ const AbbrevCode = enum {
             .attrs = &.{
                 .{ .low_pc, .addr },
                 .{ .high_pc, .data4 },
+            },
+        },
+        .inline_origin = .{
+            .tag = .subprogram,
+            .attrs = &.{
+                .{ .abstract_origin, .ref_addr },
+                .{ .name, .strp },
+                .{ .linkage_name, .strp },
             },
         },
         .empty_inlined_func = .{

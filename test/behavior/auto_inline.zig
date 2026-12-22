@@ -1775,3 +1775,50 @@ test "tuple argument and result" {
     try expectEqual(@as(u64, 2), r[0]);
     try expectEqual(@as(u8, 1), r[1]);
 }
+
+fn failIfZero(x: u32) !u32 {
+    if (x == 0) return error.Zero;
+    return x;
+}
+
+fn addOneTraced(x: u32) u32 {
+    const y = x + 1;
+    return y;
+}
+
+/// Returns how much a failed call left in the error return trace while its error is handled, and
+/// after that.
+fn traceGrowth(comptime modifier: std.builtin.CallModifier) ![2]usize {
+    const before = (@errorReturnTrace() orelse return error.SkipZigTest).index;
+    var during: usize = undefined;
+    const value = @call(modifier, failIfZero, .{rt(u32, 0)}) catch blk: {
+        during = @errorReturnTrace().?.index - before;
+        break :blk @call(modifier, addOneTraced, .{rt(u32, 6)});
+    };
+    try expectEqual(@as(u32, 7), value);
+    return .{ during, @errorReturnTrace().?.index - before };
+}
+
+test "error return trace across small callees" {
+    if (builtin.zig_backend != .stage2_llvm and builtin.zig_backend != .stage2_x86_64) return error.SkipZigTest;
+
+    const called = try traceGrowth(.never_inline);
+    const inlined = try traceGrowth(.auto);
+    try expectEqual(@as(usize, 1), called[0]);
+    try expectEqual(@as(usize, 0), called[1]);
+    try expectEqual(called, inlined);
+}
+
+fn cCallback(x: u32) callconv(.c) u32 {
+    // This function has no error return trace of its own caller.
+    const y = addOneTraced(x);
+    return failIfZero(y -% 1) catch addOneTraced(y);
+}
+
+test "small callees in a function with the C calling convention" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const f: *const fn (u32) callconv(.c) u32 = &cCallback;
+    try expectEqual(@as(u32, 5), f(rt(u32, 5)));
+    try expectEqual(@as(u32, 2), f(rt(u32, 0)));
+}

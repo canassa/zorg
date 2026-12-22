@@ -16,6 +16,7 @@ const Lower = @import("Lower.zig");
 const LeaFold = @import("LeaFold.zig");
 const Mir = @import("Mir.zig");
 const CopyLayout = @import("CopyLayout.zig");
+const InlineDebug = @import("InlineDebug.zig");
 const Promotion = @import("Promotion.zig");
 const Zcu = @import("../../Zcu.zig");
 const Module = @import("../../Module.zig");
@@ -151,6 +152,8 @@ blocks: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockData) = .empty,
 
 register_manager: RegisterManager = .{},
 promotion: Promotion = .{},
+/// The stack slots `InlineDebug` gave to `dbg_arg_inline` instructions not yet reached.
+inlined_args: std.array_hash_map.Auto(Air.Inst.Index, bits.FrameAddr) = .empty,
 
 /// Generation of the current scope, increments by 1 for every entered scope.
 scope_generation: u32 = 0,
@@ -1037,6 +1040,7 @@ fn generateInner(
         function.blocks.deinit(gpa);
         function.inst_tracking.deinit(gpa);
         function.promotion.deinit(gpa);
+        function.inlined_args.deinit(gpa);
         function.epilogue_relocs.deinit(gpa);
         function.mir_instructions.deinit(gpa);
         function.mir_string_bytes.deinit(gpa);
@@ -1335,7 +1339,7 @@ fn fmtTracking(self: *CodeGen) std.fmt.Alt(FormatTrackingData, formatTracking) {
     return .{ .data = .{ .self = self } };
 }
 
-fn addInst(self: *CodeGen, inst: Mir.Inst) error{OutOfMemory}!Mir.Inst.Index {
+pub fn addInst(self: *CodeGen, inst: Mir.Inst) error{OutOfMemory}!Mir.Inst.Index {
     const gpa = self.gpa;
     try self.mir_instructions.ensureUnusedCapacity(gpa, 1);
     const result_index: Mir.Inst.Index = @intCast(self.mir_instructions.len);
@@ -1344,7 +1348,7 @@ fn addInst(self: *CodeGen, inst: Mir.Inst) error{OutOfMemory}!Mir.Inst.Index {
     return result_index;
 }
 
-fn addExtra(self: *CodeGen, extra: anytype) Allocator.Error!u32 {
+pub fn addExtra(self: *CodeGen, extra: anytype) Allocator.Error!u32 {
     const field_count = @typeInfo(@TypeOf(extra)).@"struct".field_names.len;
     try self.mir_extra.ensureUnusedCapacity(self.gpa, field_count);
     return self.addExtraAssumeCapacity(extra);
@@ -89199,17 +89203,20 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const old_inline_func = cg.inline_func;
                 defer cg.inline_func = old_inline_func;
                 cg.inline_func = dbg_inline_block.func;
+                const auto_inlined: InlineDebug = try .enter(cg, dbg_inline_block.func, dbg_inline_block.body);
                 if (!cg.mod.strip) _ = try cg.addInst(.{
                     .tag = .pseudo,
                     .ops = .pseudo_dbg_enter_inline_func,
                     .data = .{ .ip_index = dbg_inline_block.func },
                 });
                 try cg.lowerBlock(inst, dbg_inline_block.body);
+                auto_inlined.removeTrailingLines(cg);
                 if (!cg.mod.strip) _ = try cg.addInst(.{
                     .tag = .pseudo,
                     .ops = .pseudo_dbg_leave_inline_func,
                     .data = .{ .ip_index = old_inline_func },
                 });
+                try auto_inlined.restoreLine(cg);
             },
             .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => |air_tag| if (!cg.mod.strip) dbg_var: {
                 const pl_op = air_datas[@backingInt(inst)].pl_op;
@@ -89245,7 +89252,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .type = local_ty.toIntern(),
                 });
 
-                try cg.genLocalDebugInfo(air_tag, local_ty, ops[0].tracking(cg).short, pl_op.operand.toIndex());
+                if (!try InlineDebug.genStoredArg(cg, inst))
+                    try cg.genLocalDebugInfo(air_tag, local_ty, ops[0].tracking(cg).short, pl_op.operand.toIndex());
                 try ops[0].die(cg);
             },
             .is_null => {
@@ -176486,7 +176494,7 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
 
 /// Returns the stack slot where the debugger finds the value `mcv` of `maybe_inst`. When possible it
 /// becomes the home of the value: the slot it is spilled to, already written.
-fn valueHome(cg: *CodeGen, ty: Type, mcv: MCValue, maybe_inst: ?Air.Inst.Index) !bits.FrameAddr {
+pub fn valueHome(cg: *CodeGen, ty: Type, mcv: MCValue, maybe_inst: ?Air.Inst.Index) !bits.FrameAddr {
     home: {
         const tracking_index = cg.inst_tracking.getIndex(maybe_inst orelse break :home) orelse break :home;
         const tracking = &cg.inst_tracking.values()[tracking_index];
@@ -177759,7 +177767,11 @@ fn removeTrailingJumps(self: *CodeGen, relocs: *std.ArrayList(Mir.Inst.Index)) v
             end -= 1;
             if (tags[end] != .pseudo) return;
             switch (ops[end]) {
-                .pseudo_dbg_leave_block_none, .pseudo_dbg_leave_inline_func, .pseudo_dead_none => {},
+                .pseudo_dbg_leave_block_none,
+                .pseudo_dbg_leave_inline_func,
+                .pseudo_dbg_line_line_column,
+                .pseudo_dead_none,
+                => {},
                 else => return,
             }
         }
@@ -182572,7 +182584,7 @@ fn airVaEnd(self: *CodeGen, inst: Air.Inst.Index) !void {
     return self.finishAir(inst, .unreach, .{ un_op, .none, .none });
 }
 
-fn resolveInst(self: *CodeGen, ref: Air.Inst.Ref) InnerError!MCValue {
+pub fn resolveInst(self: *CodeGen, ref: Air.Inst.Ref) InnerError!MCValue {
     const zcu = self.pt.zcu;
     const ty = self.typeOf(ref);
 
@@ -183399,7 +183411,7 @@ fn hasFeature(cg: *CodeGen, feature: std.Target.x86.Feature) bool {
     } orelse cg.target.cpu.has(.x86, feature);
 }
 
-fn typeOf(self: *CodeGen, inst: Air.Inst.Ref) Type {
+pub fn typeOf(self: *CodeGen, inst: Air.Inst.Ref) Type {
     const pt = self.pt;
     const zcu = pt.zcu;
     return self.air.typeOf(inst, &zcu.intern_pool);

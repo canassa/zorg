@@ -71,6 +71,7 @@ test {
     _ = @import("behavior/memset.zig");
     _ = @import("behavior/memmove.zig");
     _ = @import("behavior/merge_error_sets.zig");
+    _ = @import("behavior/mul_wide.zig");
     _ = @import("behavior/muladd.zig");
     _ = @import("behavior/multiple_externs_with_conflicting_types.zig");
     _ = @import("behavior/namespace_depends_on_compile_var.zig");

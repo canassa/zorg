@@ -31,19 +31,13 @@ pub fn simplify(insts: Slice, table: []Mir.Inst.Index) void {
         }
         if (next == insts.len or !isUnconditional(insts, next)) continue;
         if (data.inst != skipEmpty(insts, next + 1)) continue;
-        if (tags[index] == .j) {
-            data.fixes = negate(data.fixes);
-        } else ops[index] = switch (ops[index]) {
-            .pseudo_j_z_and_np_inst => .pseudo_j_nz_or_p_inst,
-            .pseudo_j_nz_or_p_inst => .pseudo_j_z_and_np_inst,
-            else => unreachable,
-        };
+        negate(insts, index);
         data.inst = datas[next].inst.inst;
         kill(insts, next);
     }
 }
 
-fn isJump(tag: Mir.Inst.Tag, op: Mir.Inst.Ops) bool {
+pub fn isJump(tag: Mir.Inst.Tag, op: Mir.Inst.Ops) bool {
     return switch (tag) {
         .j => op == .inst,
         .pseudo => op == .pseudo_j_z_and_np_inst or op == .pseudo_j_nz_or_p_inst,
@@ -51,7 +45,7 @@ fn isJump(tag: Mir.Inst.Tag, op: Mir.Inst.Ops) bool {
     };
 }
 
-fn isUnconditional(insts: Slice, index: Mir.Inst.Index) bool {
+pub fn isUnconditional(insts: Slice, index: Mir.Inst.Index) bool {
     return insts.items(.tag)[index] == .j and insts.items(.ops)[index] == .inst and
         insts.items(.data)[index].inst.fixes == ._mp;
 }
@@ -97,7 +91,21 @@ fn kill(insts: Slice, index: Mir.Inst.Index) void {
     insts.items(.data)[index] = .{ .none = .{} };
 }
 
-fn negate(fixes: Mir.Inst.Fixes) Mir.Inst.Fixes {
+/// Makes a conditional jump jump when it did not before.
+pub fn negate(insts: Slice, index: Mir.Inst.Index) void {
+    const op = &insts.items(.ops)[index];
+    switch (op.*) {
+        .inst => {
+            const fixes = &insts.items(.data)[index].inst.fixes;
+            fixes.* = negateFixes(fixes.*);
+        },
+        .pseudo_j_z_and_np_inst => op.* = .pseudo_j_nz_or_p_inst,
+        .pseudo_j_nz_or_p_inst => op.* = .pseudo_j_z_and_np_inst,
+        else => unreachable,
+    }
+}
+
+fn negateFixes(fixes: Mir.Inst.Fixes) Mir.Inst.Fixes {
     return switch (fixes) {
         inline else => |tag| if (@hasField(bits.Condition, @tagName(tag)["_".len..]))
             .fromCond(@field(bits.Condition, @tagName(tag)["_".len..]).negate())

@@ -11,6 +11,7 @@ const Writer = std.Io.Writer;
 const Air = @import("../../Air.zig");
 const Allocator = std.mem.Allocator;
 const Emit = @import("Emit.zig");
+const ColdPaths = @import("ColdPaths.zig");
 const Jumps = @import("Jumps.zig");
 const Lower = @import("Lower.zig");
 const LeaFold = @import("LeaFold.zig");
@@ -134,6 +135,7 @@ mir_strings: std.HashMapUnmanaged(
 ) = .empty,
 mir_locals: std.ArrayList(Mir.Local) = .empty,
 mir_table: std.ArrayList(Mir.Inst.Index) = .empty,
+cold_paths: std.ArrayList(ColdPaths.Path) = .empty,
 
 /// The value is an offset into the `Function` `code` from the beginning.
 /// To perform the reloc, write 32-bit signed little-endian integer
@@ -1048,6 +1050,7 @@ fn generateInner(
         function.mir_locals.deinit(gpa);
         function.mir_extra.deinit(gpa);
         function.mir_table.deinit(gpa);
+        function.cold_paths.deinit(gpa);
     }
     try function.inst_tracking.ensureTotalCapacity(gpa, Temp.Index.max);
     for (0..Temp.Index.max) |temp_index| {
@@ -1130,8 +1133,14 @@ fn generateInner(
     if (!mod.strip) _ = try function.asmPseudo(.pseudo_dbg_end_none);
 
     // Inline assembly can refer to its labels in other ways than by jumps.
-    if (std.mem.findScalar(Air.Inst.Tag, function.air.instructions.items(.tag), .assembly) == null)
+    if (std.mem.findScalar(Air.Inst.Tag, function.air.instructions.items(.tag), .assembly) == null) {
+        try ColdPaths.move(gpa, &function.mir_instructions, function.mir_table.items, function.cold_paths.items, .{
+            .tag = .pseudo,
+            .ops = .pseudo_cfi_def_cfa_ri_s,
+            .data = .{ .ri = .{ .r1 = .rbp, .i = 16 } },
+        });
         Jumps.simplify(function.mir_instructions.slice(), function.mir_table.items);
+    }
 
     try function.mir_extra.shrinkToLen(gpa);
     try function.mir_string_bytes.shrinkToLen(gpa);
@@ -1194,6 +1203,7 @@ pub fn generateLazy(
         function.mir_locals.deinit(gpa);
         function.mir_extra.deinit(gpa);
         function.mir_table.deinit(gpa);
+        function.cold_paths.deinit(gpa);
     }
     try function.inst_tracking.ensureTotalCapacity(gpa, Temp.Index.max);
     for (0..Temp.Index.max) |temp_index| {
@@ -2440,6 +2450,26 @@ fn genBodyBlock(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
     if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_enter_block_none);
     try cg.genBody(body);
     if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_leave_block_none);
+}
+
+/// Generates the body of a branch, out of the way of the code around it if `hint` says it is cold.
+fn genBranch(cg: *CodeGen, body: []const Air.Inst.Index, hint: std.lang.BranchHint) InnerError!void {
+    const start: Mir.Inst.Index = @intCast(cg.mir_instructions.len);
+    try cg.genBodyBlock(body);
+    if (hint == .cold) try cg.addColdPath(start, switch (cg.air.instructions.items(.tag)[@backingInt(body[body.len - 1])]) {
+        .unreach, .trap => true,
+        else => false,
+    });
+}
+
+/// Everything since `start` is not expected to run. Debug info does not allow to move it, the
+/// scopes and inlined calls that it is in must not be split.
+fn addColdPath(cg: *CodeGen, start: Mir.Inst.Index, diverges: bool) !void {
+    if (cg.mod.strip) try cg.cold_paths.append(cg.gpa, .{
+        .start = start,
+        .end = @intCast(cg.mir_instructions.len),
+        .diverges = diverges,
+    });
 }
 
 fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
@@ -177489,7 +177519,7 @@ fn genTry(
     const state = try self.saveState();
 
     for (liveness_cond_br.else_deaths) |death| try self.processDeath(death, .{});
-    try self.genBodyBlock(body);
+    try self.genBranch(body, .cold);
     try self.restoreState(state, &.{}, .{
         .emit_instructions = false,
         .update_tracking = true,
@@ -177561,7 +177591,9 @@ fn genOverflowCheck(cg: *CodeGen, res: *[2]Temp, tuple_ty: Type) !void {
         else => |overflow| overflow,
     })).?;
     try res[1].die(cg);
+    const panic_start: Mir.Inst.Index = @intCast(cg.mir_instructions.len);
     try cg.genSimplePanic(.integer_overflow);
+    try cg.addColdPath(panic_start, true);
     cg.performReloc(no_overflow_reloc);
 }
 
@@ -177618,7 +177650,7 @@ fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const reloc = try self.genCondBrMir(cond_ty, cond);
 
     for (liveness_cond_br.then_deaths) |death| try self.processDeath(death, .{});
-    try self.genBodyBlock(then_body);
+    try self.genBranch(then_body, cond_br.branch_hints.true);
     try self.restoreState(state, &.{}, .{
         .emit_instructions = false,
         .update_tracking = true,
@@ -177629,7 +177661,7 @@ fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     if (reloc) |r| self.performReloc(r);
 
     for (liveness_cond_br.else_deaths) |death| try self.processDeath(death, .{});
-    try self.genBodyBlock(else_body);
+    try self.genBranch(else_body, cond_br.branch_hints.false);
     try self.restoreState(state, &.{}, .{
         .emit_instructions = false,
         .update_tracking = true,
@@ -177950,7 +177982,7 @@ fn lowerSwitchBr(
 
             for (liveness.deaths[case.idx]) |operand| try cg.processDeath(operand, .{});
 
-            try cg.genBodyBlock(case.body);
+            try cg.genBranch(case.body, switch_br.getHint(case.idx));
             try cg.restoreState(state, &.{}, .{
                 .emit_instructions = false,
                 .update_tracking = true,
@@ -177975,7 +178007,7 @@ fn lowerSwitchBr(
                 entry.* = @intCast(cg.mir_instructions.len);
             };
 
-            try cg.genBodyBlock(else_body);
+            try cg.genBranch(else_body, switch_br.getElseHint());
             try cg.restoreState(state, &.{}, .{
                 .emit_instructions = false,
                 .update_tracking = true,
@@ -178085,7 +178117,7 @@ fn lowerSwitchBr(
 
         // Relocate all success cases to the body we're about to generate.
         for (relocs) |reloc| cg.performReloc(reloc);
-        try cg.genBodyBlock(case.body);
+        try cg.genBranch(case.body, switch_br.getHint(case.idx));
         try cg.restoreState(state, &.{}, .{
             .emit_instructions = false,
             .update_tracking = true,
@@ -178103,7 +178135,7 @@ fn lowerSwitchBr(
         const else_deaths = liveness.deaths.len - 1;
         for (liveness.deaths[else_deaths]) |operand| try cg.processDeath(operand, .{});
 
-        try cg.genBodyBlock(else_body);
+        try cg.genBranch(else_body, switch_br.getElseHint());
         try cg.restoreState(state, &.{}, .{
             .emit_instructions = false,
             .update_tracking = true,

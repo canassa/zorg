@@ -35,7 +35,7 @@ const cases = cases: {
             list = list ++ .{ cast(From, To, min - 1), cast(From, To, std.math.minInt(From)) };
         }
     };
-    for (.{ u7, u8, u16, u31, u32, u33, u63, u64 }) |T| for (.{ 2, 3, 10, 64, 100 }) |factor| {
+    for (.{ u7, u8, u16, u31, u32, u33, u63, u64, u128 }) |T| for (.{ 2, 3, 10, 64, 100 }) |factor| {
         const max = std.math.maxInt(T);
         list = list ++ .{ mul(T, max / factor + 1, factor), mul(T, max, factor) };
     };

@@ -392,3 +392,60 @@ noinline fn bump(p: *u32) void {
 test "locals in loops whose address is taken" {
     try expectEqual(comptime addressTaken(9), addressTaken(9));
 }
+
+// The functions below keep more values than there are registers, among them pointers to fields.
+// Such a pointer is a register plus an offset, so spilling it needs a scratch register.
+const Fields = struct { a: u64, b: u64, c: u32, d: u32, e: u64, f: u32, g: u32 };
+const fields_1: Fields = .{ .a = 1, .b = 2, .c = 3, .d = 4, .e = 5, .f = 6, .g = 7 };
+const fields_2: Fields = .{ .a = 21, .b = 22, .c = 23, .d = 24, .e = 25, .f = 26, .g = 27 };
+const numbers: [8]u64 = .{ 11, 12, 13, 14, 15, 16, 17, 18 };
+
+noinline fn useBytes(a: u8, b: u8, c: *const u32, d: *const u64, e: *const u32, f: *const u64, g: *const u32, h: u64) u64 {
+    return a +% @as(u64, b) *% 1000 +% c.* *% 3 +% d.* *% 5 +% e.* *% 7 +% f.* *% 11 +% g.* *% 13 +% h *% 17;
+}
+noinline fn truncateTwice1(g: *const Fields, k: *const Fields, p: *const [8]u64) u64 {
+    const v0 = g.d;
+    const x5 = p[5];
+    const q0 = &k.f;
+    const q1 = &g.g;
+    const x3 = p[3];
+    const q2 = &g.f;
+    const x0 = p[0];
+    const x4 = p[4];
+    const x2 = p[2];
+    const r1 = &g.b;
+    const x1 = p[1];
+    const r0 = &g.b;
+    const s = useBytes(@truncate(v0), @truncate(v0), q0, r0, q1, r1, q2, x0);
+    return s +% x0 *% 3 +% x1 *% 5 +% x2 *% 7 +% x3 *% 9 +% x4 *% 11 +% x5 *% 13 +%
+        @as(u64, v0) *% 5 +% q0.* +% r1.* +% g.c +% k.d;
+}
+noinline fn truncateTwice2(g: *const Fields, k: *const Fields, p: *const [8]u64) u64 {
+    const v0 = g.d;
+    const v2 = k.g;
+    const v1 = g.g;
+    const q0 = &g.f;
+    const r0 = &k.e;
+    const x0 = p[0];
+    const x3 = p[3];
+    const x4 = p[4];
+    const x2 = p[2];
+    const q2 = &k.f;
+    const x1 = p[1];
+    const r1 = &k.b;
+    const q1 = &g.f;
+    const s = useBytes(@truncate(v0), @truncate(v0), q0, r0, q1, r1, q2, x0);
+    return s +% x0 *% 3 +% x1 *% 5 +% x2 *% 7 +% x3 *% 9 +% x4 *% 11 +%
+        @as(u64, v0) *% 5 +% @as(u64, v1) *% 7 +% @as(u64, v2) *% 9 +% q0.* +% r1.* +% g.c +% k.d;
+}
+
+test "copying an operand while all registers are in use" {
+    try expectEqual(
+        comptime truncateTwice1(&fields_1, &fields_2, &numbers),
+        truncateTwice1(&fields_1, &fields_2, &numbers),
+    );
+    try expectEqual(
+        comptime truncateTwice2(&fields_1, &fields_2, &numbers),
+        truncateTwice2(&fields_1, &fields_2, &numbers),
+    );
+}

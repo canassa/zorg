@@ -176664,6 +176664,18 @@ fn isRegInSet(set: RegisterManager.RegisterBitSet, reg: Register) bool {
     return set.isSet(RegisterManager.indexOfRegIntoTracked(reg) orelse return false);
 }
 
+/// Whether `placeDyingArgs` moved `arg` to `reg` and it has not been spilled since. The final copy
+/// in `genCall` reloads an argument that was spilled.
+fn isArgPlaced(
+    cg: *CodeGen,
+    placed_regs: RegisterManager.RegisterBitSet,
+    reg: Register,
+    arg: MCValue,
+) bool {
+    if (arg != .air_ref or !isRegInSet(placed_regs, reg)) return false;
+    return cg.register_manager.registers[RegisterManager.indexOfRegIntoTracked(reg).?] == arg.air_ref.toIndex();
+}
+
 /// Moves the arguments that die at the call `inst` and are in registers to their parameter
 /// registers, so that they need not be spilled and reloaded. Returns the registers they are in.
 fn placeDyingArgs(
@@ -176846,11 +176858,11 @@ fn genCall(cg: *CodeGen, info: union(enum) {
     for (call_info.args, arg_types, args, frame_indices) |dst_arg, arg_ty, src_arg, *frame_index| switch (dst_arg) {
         .none => {},
         .register => |reg| {
-            if (!isRegInSet(placed_regs, reg)) try cg.register_manager.getReg(reg, null);
+            if (!cg.isArgPlaced(placed_regs, reg, src_arg)) try cg.register_manager.getReg(reg, null);
             try reg_locks.append(allocator, cg.register_manager.lockReg(reg));
         },
         inline .register_pair, .register_triple, .register_quadruple => |regs| {
-            for (regs) |reg| if (!isRegInSet(placed_regs, reg)) try cg.register_manager.getReg(reg, null);
+            for (regs) |reg| if (!cg.isArgPlaced(placed_regs, reg, src_arg)) try cg.register_manager.getReg(reg, null);
             try reg_locks.appendSlice(allocator, &cg.register_manager.lockRegs(regs.len, regs));
         },
         .register_mask => |reg_mask| {
@@ -180576,21 +180588,29 @@ fn genSetMem(
             }),
         },
         .register_offset => |reg_off| {
-            const src_reg = cg.copyToTmpRegister(ty, src_mcv) catch |err| switch (err) {
-                error.OutOfRegisters => {
-                    const src_alias = registerAlias(reg_off.reg, @intCast(cg.unalignedSize(ty)));
-                    try cg.asmRegisterMemory(.{ ._, .lea }, src_alias, .{
-                        .base = .{ .reg = src_alias },
-                        .mod = .{ .rm = .{ .disp = reg_off.off } },
-                    });
-                    try cg.genSetMem(base, disp, ty, .{ .register = reg_off.reg }, opts);
-                    return cg.asmRegisterMemory(.{ ._, .lea }, src_alias, .{
-                        .base = .{ .reg = src_alias },
-                        .mod = .{ .rm = .{ .disp = -reg_off.off } },
-                    });
-                },
-                else => |e| return e,
+            const reg_set = cg.regSetForType(ty);
+            const maybe_src_reg = if (base == .frame)
+                // This can be a spill. If it evicted another register, a caller that has already
+                // read where its operand is would use that register after it was overwritten.
+                cg.register_manager.tryAllocReg(null, reg_set)
+            else
+                cg.register_manager.allocReg(null, reg_set) catch |err| switch (err) {
+                    error.OutOfRegisters => null,
+                    else => |e| return e,
+                };
+            const src_reg = maybe_src_reg orelse {
+                const src_ptr_reg = reg_off.reg.to64();
+                try cg.asmRegisterMemory(.{ ._, .lea }, src_ptr_reg, .{
+                    .base = .{ .reg = src_ptr_reg },
+                    .mod = .{ .rm = .{ .disp = reg_off.off } },
+                });
+                try cg.genSetMem(base, disp, ty, .{ .register = reg_off.reg }, opts);
+                return cg.asmRegisterMemory(.{ ._, .lea }, src_ptr_reg, .{
+                    .base = .{ .reg = src_ptr_reg },
+                    .mod = .{ .rm = .{ .disp = -reg_off.off } },
+                });
             };
+            try cg.genSetReg(src_reg, ty, src_mcv, .{});
             const src_lock = cg.register_manager.lockRegAssumeUnused(src_reg);
             defer cg.register_manager.unlockReg(src_lock);
 
@@ -183750,7 +183770,8 @@ const Temp = struct {
         const new_temp_index = cg.next_temp_index;
         cg.temp_type[@backingInt(new_temp_index)] = ty;
         const new_reg = try cg.register_manager.allocReg(new_temp_index.toIndex(), regSetForRegClass(rc));
-        try cg.genSetReg(new_reg, ty, val, .{});
+        // The allocation can spill the operand, so `val` is no longer valid.
+        try cg.genSetReg(new_reg, ty, temp.tracking(cg).short, .{});
         new_temp_index.tracking(cg).* = .init(.{ .register = new_reg });
         try temp.die(cg);
         cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(new_temp_index) + 1));

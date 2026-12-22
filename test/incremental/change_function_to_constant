@@ -1,0 +1,1861 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var state: u64 = 1;
+
+inline fn inlined(x: u64) u64 {
+    return x *% 3;
+}
+noinline fn callee0(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    return r;
+}
+noinline fn callee1(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    return r;
+}
+noinline fn callee2(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    return r;
+}
+fn thing(x: u64) u64 {
+    var r = inlined(x);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    var r = thing(5);
+    _ = &r;
+    w.interface.print("{d}\n", .{r}) catch {};
+}
+#}
+#update
+#check stdout {
+16140764193
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var state: u64 = 1;
+
+inline fn inlined(x: u64) u64 {
+    return x *% 3;
+}
+noinline fn callee0(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    return r;
+}
+noinline fn callee1(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    return r;
+}
+noinline fn callee2(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    return r;
+}
+const thing: *const fn (u64) u64 = &callee0;
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    var r = thing(5);
+    _ = &r;
+    w.interface.print("{d}\n", .{r}) catch {};
+}
+#}
+#update {
+make the function a constant
+#}
+#check stdout {
+156
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var state: u64 = 1;
+
+inline fn inlined(x: u64) u64 {
+    return x *% 3;
+}
+noinline fn callee0(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    return r;
+}
+noinline fn callee1(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    return r;
+}
+noinline fn callee2(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    return r;
+}
+const thing: *const fn (u64) u64 = &callee0;
+noinline fn new0(x: u64) u64 {
+    var r = x +% 0;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new1(x: u64) u64 {
+    var r = x +% 1;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new2(x: u64) u64 {
+    var r = x +% 2;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new3(x: u64) u64 {
+    var r = x +% 3;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new4(x: u64) u64 {
+    var r = x +% 4;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new5(x: u64) u64 {
+    var r = x +% 5;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new6(x: u64) u64 {
+    var r = x +% 6;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new7(x: u64) u64 {
+    var r = x +% 7;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    var r = thing(5);
+    _ = &r;
+    r +%= new0(r);
+    r +%= new1(r);
+    r +%= new2(r);
+    r +%= new3(r);
+    r +%= new4(r);
+    r +%= new5(r);
+    r +%= new6(r);
+    r +%= new7(r);
+    w.interface.print("{d}\n", .{r}) catch {};
+}
+#}
+#update {
+add functions
+#}
+#check stdout {
+1041349825175757220
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var state: u64 = 1;
+
+inline fn inlined(x: u64) u64 {
+    return x *% 3;
+}
+noinline fn callee0(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    return r;
+}
+noinline fn callee1(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    return r;
+}
+noinline fn callee2(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    return r;
+}
+const thing: *const fn (u64) u64 = &callee0;
+noinline fn new0(x: u64) u64 {
+    var r = x +% 0;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new1(x: u64) u64 {
+    var r = x +% 1;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new2(x: u64) u64 {
+    var r = x +% 2;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new3(x: u64) u64 {
+    var r = x +% 3;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new4(x: u64) u64 {
+    var r = x +% 4;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new5(x: u64) u64 {
+    var r = x +% 5;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new6(x: u64) u64 {
+    var r = x +% 6;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new7(x: u64) u64 {
+    var r = x +% 7;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    var r = thing(5);
+    _ = &r;
+    r +%= new0(r);
+    r +%= new1(r);
+    r +%= new2(r);
+    r +%= new3(r);
+    r +%= new4(r);
+    r +%= new5(r);
+    r +%= new6(r);
+    r +%= new7(r);
+    w.interface.print("{d}\n", .{r}) catch {};
+}
+#}
+#update {
+move the callees
+#}
+#check stdout {
+14143323028178551109
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var state: u64 = 1;
+
+inline fn inlined(x: u64) u64 {
+    return x *% 3;
+}
+noinline fn callee0(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    return r;
+}
+noinline fn callee1(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    return r;
+}
+noinline fn callee2(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    return r;
+}
+fn thing(x: u64) u64 {
+    var r = inlined(x);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new0(x: u64) u64 {
+    var r = x +% 0;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new1(x: u64) u64 {
+    var r = x +% 1;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new2(x: u64) u64 {
+    var r = x +% 2;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new3(x: u64) u64 {
+    var r = x +% 3;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new4(x: u64) u64 {
+    var r = x +% 4;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new5(x: u64) u64 {
+    var r = x +% 5;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new6(x: u64) u64 {
+    var r = x +% 6;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new7(x: u64) u64 {
+    var r = x +% 7;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    var r = thing(5);
+    _ = &r;
+    r +%= new0(r);
+    r +%= new1(r);
+    r +%= new2(r);
+    r +%= new3(r);
+    r +%= new4(r);
+    r +%= new5(r);
+    r +%= new6(r);
+    r +%= new7(r);
+    w.interface.print("{d}\n", .{r}) catch {};
+}
+#}
+#update {
+make it a function again
+#}
+#check stdout {
+16162865653062136064
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var state: u64 = 1;
+
+inline fn inlined(x: u64) u64 {
+    return x *% 3;
+}
+noinline fn callee0(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    return r;
+}
+noinline fn callee1(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    return r;
+}
+noinline fn callee2(x: u64) u64 {
+    var r = x;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    r = r *% 31 +% state;
+    return r;
+}
+const thing: *const fn (u64) u64 = &callee0;
+noinline fn new0(x: u64) u64 {
+    var r = x +% 0;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new1(x: u64) u64 {
+    var r = x +% 1;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new2(x: u64) u64 {
+    var r = x +% 2;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new3(x: u64) u64 {
+    var r = x +% 3;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new4(x: u64) u64 {
+    var r = x +% 4;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new5(x: u64) u64 {
+    var r = x +% 5;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new6(x: u64) u64 {
+    var r = x +% 6;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new7(x: u64) u64 {
+    var r = x +% 7;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+noinline fn new8(x: u64) u64 {
+    var r = x +% 8;
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    r +%= callee0(r);
+    r +%= callee1(r);
+    r +%= callee2(r);
+    return r;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    var r = thing(5);
+    _ = &r;
+    r +%= new0(r);
+    r +%= new1(r);
+    r +%= new2(r);
+    r +%= new3(r);
+    r +%= new4(r);
+    r +%= new5(r);
+    r +%= new6(r);
+    r +%= new7(r);
+    r +%= new8(r);
+    w.interface.print("{d}\n", .{r}) catch {};
+}
+#}
+#update {
+make it a constant and move the callees
+#}
+#check stdout {
+7535704427705952965
+#}

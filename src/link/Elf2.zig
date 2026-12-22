@@ -6450,6 +6450,10 @@ pub fn resetNodeRelocs(elf: *Elf, ni: MappedFile.Node.Index) void {
         },
         .nav => |nmi| .{
             .first_symbol_reloc = &elf.navs.values()[@backingInt(nmi)].first_symbol_reloc,
+            .skip_symbol_relocs = if (elf.dwarf.getFuncIfExists(nmi.nav(elf))) |dwarf_fi|
+                dwarf_fi.get(&elf.dwarf).debug_info_ni
+            else
+                .none,
             .first_got_reloc = &elf.navs.values()[@backingInt(nmi)].first_got_reloc,
         },
         .uav => |umi| .{

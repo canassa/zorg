@@ -1987,7 +1987,7 @@ pub fn genDebugInfoPadding(dwarf: *Dwarf, di_w: *std.Io.Writer, size: u64) std.I
             const abbrev_code_offset = di_w.end;
             try di_w.writeUleb128(dwarf.refAbbrevCodeIfExists(.pad_n).?);
             const abbrev_code_size = di_w.end - abbrev_code_offset;
-            var block_len_size: u5 = 1;
+            var block_len_size: u6 = 1;
             while (true) switch (std.math.order(
                 size - abbrev_code_size - block_len_size,
                 @as(u64, 1) << 7 * block_len_size,

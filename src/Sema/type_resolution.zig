@@ -145,6 +145,31 @@ fn ensureLayoutResolvedInner(sema: *Sema, ty: Type, orig_ty: Type, reason: *cons
     }
 }
 
+/// Adds incremental dependencies on the layouts that decide the bytes of the comptime-known `val`,
+/// which comes from outside of the unit being analyzed. `val` may be a type. This is necessary because
+/// an unchanged value can have different bytes in the next update, see `Zcu.value_layout_deps`.
+pub fn declareValueLayoutDependencies(sema: *Sema, val: InternPool.Index, src: LazySrcLoc) SemaError!void {
+    const zcu = sema.pt.zcu;
+    if (!zcu.comp.config.incremental) return;
+    const cache = &zcu.value_layout_deps_cache;
+    const range = try cache.get(zcu.gpa, &zcu.intern_pool, zcu.generation, val);
+    var skipped = false;
+    for (range.start..range.start + range.len) |i| {
+        const ty = cache.containers.items[i];
+        if (sema.dependencies.contains(.{ .type_layout = ty })) continue;
+        // The value does not need this layout more than its creator did, so this is no dependency loop.
+        if (zcu.analysis_in_progress.contains(.wrap(.{ .type_layout = ty }))) {
+            skipped = true;
+            continue;
+        }
+        try sema.ensureLayoutResolved(.fromInterned(ty), src, .constant);
+    }
+    if (range.len > 0 and !skipped and Zcu.value_layout_deps.isStale(&zcu.intern_pool, val)) {
+        // The value cannot exist anymore, so nothing references this unit.
+        return sema.failTransitive(.{ .stale_value = val });
+    }
+}
+
 /// Asserts that `ty` is a non-tuple `struct` type, and ensures that its fields' default values
 /// are resolved. Adds incremental dependencies tracking the required type resolution.
 ///

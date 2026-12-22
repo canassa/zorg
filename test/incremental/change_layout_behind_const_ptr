@@ -1,0 +1,546 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn p(comptime fmt: []const u8, args: anytype) void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt ++ "\n", args) catch {};
+}
+pub fn main() void {
+    @import("field_ptr_const.zig").go();
+    @import("field_ptr_const_chain.zig").go();
+    @import("field_ptr_var_chain.zig").go();
+    @import("field_ptr_struct_chain.zig").go();
+    @import("field_ptr_comptime_arg.zig").go();
+    @import("field_ptr_comptime_arg2.zig").go();
+    @import("field_ptr_capture.zig").go();
+    @import("field_ptr_comptime_call.zig").go();
+    @import("field_ptr_default.zig").go();
+    @import("field_ptr_tuple_arg.zig").go();
+    @import("field_slice.zig").go();
+    @import("opaque_ptr_cast.zig").go();
+    @import("array_elem_ptr.zig").go();
+    @import("zero_size_ptr.zig").go();
+}
+#}
+
+#write field_ptr_const.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const q = &state.b;
+pub fn go() void { q.* += 3; p("{d} {d}", .{q.*, h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_const_chain.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const q = &state.b;
+const r = q;
+const t = r;
+pub fn go() void { t.* += 3; p("{d} {d}", .{t.*, h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_var_chain.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const q = &state.b;
+const r = q;
+var t: *u32 = r;
+pub fn go() void { t.* += 3; p("{d} {d}", .{t.*, h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_struct_chain.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const W = struct { q: *u32, n: u32 };
+const w: W = .{ .q = &state.b, .n = 1 };
+const ws = [_]*const W{ &w, &w };
+pub fn go() void { for (ws) |x| x.q.* += x.n; p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_comptime_arg.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+fn add(comptime q: *u32) void { q.* += 3; }
+pub fn go() void { add(&state.b); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_comptime_arg2.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const q0 = &state.b;
+fn add(comptime q: *u32) void { q.* += 3; }
+pub fn go() void { add(q0); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_capture.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+fn T(comptime q: *u32) type { return struct { fn add() void { q.* += 3; } }; }
+pub fn go() void { T(&state.b).add(); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_comptime_call.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+fn get() *u32 { return &state.b; }
+pub fn go() void { const q = comptime get(); q.* += 3; p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_default.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const D = struct { q: *u32 = &state.b, k: u32 = 1 };
+pub fn go() void { const d: D = .{}; d.q.* += d.k; p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_tuple_arg.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+fn add(q: anytype) void { q[0].* += 3; }
+const q0 = &state.b;
+pub fn go() void { add(.{q0}); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_slice.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: [3]u8 };
+var state: State = .{ .a = undefined, .b = .{1,2,3} };
+const q: []u8 = &state.b;
+const r = q[1..];
+pub fn go() void { for (r) |*x| x.* += 3; p("{any}", .{h(&state)}); }
+fn h(s: *const State) [3]u8 { return s.b; }
+#}
+
+#write opaque_ptr_cast.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const o: *anyopaque = &state.b;
+const o2: *u32 = @ptrCast(@alignCast(o));
+const o3 = o2;
+pub fn go() void { o3.* += 1; p("{d}", .{state.b}); }
+#}
+
+#write array_elem_ptr.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const Q = struct { a: A, c: u8 };
+var o = [_]Q{ .{ .a = 1, .c = 3 }, .{ .a = 1, .c = 4 }, .{ .a = 1, .c = 5 } };
+const z = &o[1];
+const y = z;
+const m: [*]Q = &o;
+const m2 = m + 2;
+fn w() void { y.c = 9; }
+pub fn go() void { w(); p("{d} {d}", .{o[1].c, m2[0].c}); }
+#}
+
+#write zero_size_ptr.zig {
+const p = @import("main.zig").p;
+const A = u0;
+const Q = struct { a: A };
+var g: Q = undefined;
+const q = &g;
+const o: *anyopaque = q;
+fn addr(x: *anyopaque) usize { return @intFromPtr(x); }
+pub fn go() void { p("{}", .{addr(o) == 0xaaaaaaaaaaaaaaaa or addr(o) == 0xaaaaaaaaaaaaaaa8}); }
+#}
+
+#update
+#check stdout {
+5 5
+5 5
+5 5
+4
+5
+5
+5
+5
+3
+5
+{ 1, 5, 6 }
+3
+9 5
+true
+#}
+
+#write field_ptr_const.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const q = &state.b;
+pub fn go() void { q.* += 3; p("{d} {d}", .{q.*, h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_const_chain.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const q = &state.b;
+const r = q;
+const t = r;
+pub fn go() void { t.* += 3; p("{d} {d}", .{t.*, h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_var_chain.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const q = &state.b;
+const r = q;
+var t: *u32 = r;
+pub fn go() void { t.* += 3; p("{d} {d}", .{t.*, h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_struct_chain.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const W = struct { q: *u32, n: u32 };
+const w: W = .{ .q = &state.b, .n = 1 };
+const ws = [_]*const W{ &w, &w };
+pub fn go() void { for (ws) |x| x.q.* += x.n; p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_comptime_arg.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+fn add(comptime q: *u32) void { q.* += 3; }
+pub fn go() void { add(&state.b); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_comptime_arg2.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const q0 = &state.b;
+fn add(comptime q: *u32) void { q.* += 3; }
+pub fn go() void { add(q0); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_capture.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+fn T(comptime q: *u32) type { return struct { fn add() void { q.* += 3; } }; }
+pub fn go() void { T(&state.b).add(); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_comptime_call.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+fn get() *u32 { return &state.b; }
+pub fn go() void { const q = comptime get(); q.* += 3; p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_default.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const D = struct { q: *u32 = &state.b, k: u32 = 1 };
+pub fn go() void { const d: D = .{}; d.q.* += d.k; p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_tuple_arg.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+fn add(q: anytype) void { q[0].* += 3; }
+const q0 = &state.b;
+pub fn go() void { add(.{q0}); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_slice.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: [3]u8 };
+var state: State = .{ .a = undefined, .b = .{1,2,3} };
+const q: []u8 = &state.b;
+const r = q[1..];
+pub fn go() void { for (r) |*x| x.* += 3; p("{any}", .{h(&state)}); }
+fn h(s: *const State) [3]u8 { return s.b; }
+#}
+
+#write opaque_ptr_cast.zig {
+const p = @import("main.zig").p;
+const A = [4]u64;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const o: *anyopaque = &state.b;
+const o2: *u32 = @ptrCast(@alignCast(o));
+const o3 = o2;
+pub fn go() void { o3.* += 1; p("{d}", .{state.b}); }
+#}
+
+#write array_elem_ptr.zig {
+const p = @import("main.zig").p;
+const A = u64;
+const Q = struct { a: A, c: u8 };
+var o = [_]Q{ .{ .a = 1, .c = 3 }, .{ .a = 1, .c = 4 }, .{ .a = 1, .c = 5 } };
+const z = &o[1];
+const y = z;
+const m: [*]Q = &o;
+const m2 = m + 2;
+fn w() void { y.c = 9; }
+pub fn go() void { w(); p("{d} {d}", .{o[1].c, m2[0].c}); }
+#}
+
+#write zero_size_ptr.zig {
+const p = @import("main.zig").p;
+const A = u64;
+const Q = struct { a: A };
+var g: Q = undefined;
+const q = &g;
+const o: *anyopaque = q;
+fn addr(x: *anyopaque) usize { return @intFromPtr(x); }
+pub fn go() void { p("{}", .{addr(o) == 0xaaaaaaaaaaaaaaaa or addr(o) == 0xaaaaaaaaaaaaaaa8}); }
+#}
+
+#update {
+change#}
+#check stdout {
+5 5
+5 5
+5 5
+4
+5
+5
+5
+5
+3
+5
+{ 1, 5, 6 }
+3
+9 5
+false
+#}
+
+#write field_ptr_const.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const q = &state.b;
+pub fn go() void { q.* += 3; p("{d} {d}", .{q.*, h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_const_chain.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const q = &state.b;
+const r = q;
+const t = r;
+pub fn go() void { t.* += 3; p("{d} {d}", .{t.*, h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_var_chain.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const q = &state.b;
+const r = q;
+var t: *u32 = r;
+pub fn go() void { t.* += 3; p("{d} {d}", .{t.*, h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_struct_chain.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const W = struct { q: *u32, n: u32 };
+const w: W = .{ .q = &state.b, .n = 1 };
+const ws = [_]*const W{ &w, &w };
+pub fn go() void { for (ws) |x| x.q.* += x.n; p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_comptime_arg.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+fn add(comptime q: *u32) void { q.* += 3; }
+pub fn go() void { add(&state.b); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_comptime_arg2.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const q0 = &state.b;
+fn add(comptime q: *u32) void { q.* += 3; }
+pub fn go() void { add(q0); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_capture.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+fn T(comptime q: *u32) type { return struct { fn add() void { q.* += 3; } }; }
+pub fn go() void { T(&state.b).add(); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_comptime_call.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+fn get() *u32 { return &state.b; }
+pub fn go() void { const q = comptime get(); q.* += 3; p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_default.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const D = struct { q: *u32 = &state.b, k: u32 = 1 };
+pub fn go() void { const d: D = .{}; d.q.* += d.k; p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_ptr_tuple_arg.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+fn add(q: anytype) void { q[0].* += 3; }
+const q0 = &state.b;
+pub fn go() void { add(.{q0}); p("{d}", .{h(&state)}); }
+fn h(s: *const State) u32 { return s.b; }
+#}
+
+#write field_slice.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: [3]u8 };
+var state: State = .{ .a = undefined, .b = .{1,2,3} };
+const q: []u8 = &state.b;
+const r = q[1..];
+pub fn go() void { for (r) |*x| x.* += 3; p("{any}", .{h(&state)}); }
+fn h(s: *const State) [3]u8 { return s.b; }
+#}
+
+#write opaque_ptr_cast.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const State = struct { a: A, b: u32 };
+var state: State = .{ .a = undefined, .b = 2 };
+const o: *anyopaque = &state.b;
+const o2: *u32 = @ptrCast(@alignCast(o));
+const o3 = o2;
+pub fn go() void { o3.* += 1; p("{d}", .{state.b}); }
+#}
+
+#write array_elem_ptr.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const Q = struct { a: A, c: u8 };
+var o = [_]Q{ .{ .a = 1, .c = 3 }, .{ .a = 1, .c = 4 }, .{ .a = 1, .c = 5 } };
+const z = &o[1];
+const y = z;
+const m: [*]Q = &o;
+const m2 = m + 2;
+fn w() void { y.c = 9; }
+pub fn go() void { w(); p("{d} {d}", .{o[1].c, m2[0].c}); }
+#}
+
+#write zero_size_ptr.zig {
+const p = @import("main.zig").p;
+const A = u0;
+const Q = struct { a: A };
+var g: Q = undefined;
+const q = &g;
+const o: *anyopaque = q;
+fn addr(x: *anyopaque) usize { return @intFromPtr(x); }
+pub fn go() void { p("{}", .{addr(o) == 0xaaaaaaaaaaaaaaaa or addr(o) == 0xaaaaaaaaaaaaaaa8}); }
+#}
+
+#update {
+change again#}
+#check stdout {
+5 5
+5 5
+5 5
+4
+5
+5
+5
+5
+3
+5
+{ 1, 5, 6 }
+3
+9 5
+true
+#}

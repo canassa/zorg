@@ -305,6 +305,7 @@ fn handleCommand(zcu: *Zcu, w: *Io.Writer, cmd_str: []const u8, arg_str: []const
                     var buf: [32]u8 = undefined;
                     try w.print("analysis result: transitive failure (failed unit: {s})\n", .{printAnalUnit(other_unit, &buf)});
                 },
+                .stale_value => |val| try w.print("analysis result: transitive failure (value '{d}' does not fit its type anymore)\n", .{@backingInt(val)}),
                 .func_nav_val_changed => |func_index| try w.print("analysis result: transitive failure (owner nav of func '{d}' changed value)\n", .{@backingInt(func_index)}),
             }
         } else {

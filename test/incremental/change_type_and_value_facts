@@ -1,0 +1,690 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn p(comptime fmt: []const u8, args: anytype) void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt ++ "\n", args) catch {};
+}
+pub fn main() void {
+    @import("enum_order.zig").go();
+    @import("enum_value.zig").go();
+    @import("error_set.zig").go();
+    @import("error_infer.zig").go();
+    @import("error_switch.zig").go();
+    @import("callconv.zig").go();
+    @import("callconv_alias.zig").go();
+    @import("param_type.zig").go();
+    @import("param_struct.zig").go();
+    @import("sizeof.zig").go();
+    @import("sizeof_const.zig").go();
+    @import("typeinfo.zig").go();
+    @import("hasdecl.zig").go();
+    @import("global_type.zig").go();
+    @import("global_const_type.zig").go();
+    @import("const_value.zig").go();
+    @import("int_width.zig").go();
+    @import("reify.zig").go();
+    @import("fn_ptr_table.zig").go();
+    @import("struct_default.zig").go();
+    @import("sentinel.zig").go();
+    @import("tuple.zig").go();
+    @import("vector.zig").go();
+    @import("test_fn_deleted.zig").go();
+}
+#}
+
+#write enum_order.zig {
+const p = @import("main.zig").p;
+const E = enum { a, b, c };
+var e: E = .b;
+const k: E = .c;
+fn is(x: E) u32 { return switch (x) { .a => 1, .b => 2, .c => 3 }; }
+fn eq() bool { return e == .b; }
+pub fn go() void { p("{d} {} {d} {t} {d} {d}", .{is(e), eq(), is(k), e, @backingInt(e), @backingInt(k)}); }
+#}
+
+#write enum_value.zig {
+const p = @import("main.zig").p;
+const V = 1;
+const E = enum(u8) { a = V, b = 100, c = V + 1 };
+var e: E = .a;
+pub fn go() void { p("{d} {} {t} {s}", .{@backingInt(e), e == .a, e, @tagName(e)}); }
+#}
+
+#write error_set.zig {
+const p = @import("main.zig").p;
+const E = error{ A, B };
+var e: E = error.B;
+fn is() bool { return e == error.B; }
+pub fn go() void { p("{} {t}", .{is(), e}); const a: anyerror = e; p("{s}", .{@errorName(a)}); }
+#}
+
+#write error_infer.zig {
+const p = @import("main.zig").p;
+fn f(x: u32) !u32 { if (x == 1) return error.One;  return x; }
+var n: u32 = 2;
+pub fn go() void { if (f(n)) |v| p("{d}", .{v}) else |e| p("{t} {d}", .{e, @typeInfo(@TypeOf(e)).error_set.error_names.?.len}); if (f(1)) |v| p("{d}", .{v}) else |e| p("{t} {d}", .{e, @typeInfo(@TypeOf(e)).error_set.error_names.?.len}); }
+#}
+
+#write error_switch.zig {
+const p = @import("main.zig").p;
+fn f(x: u32) !u32 { if (x == 1) return error.One; if (x == 5) return error.Two; return x; }
+var n: u32 = 2;
+pub fn go() void { _ = f(n) catch |e| switch (e) { error.One => p("one", .{}), else => |z| p("other {t}", .{z}) }; }
+#}
+
+#write callconv.zig {
+const p = @import("main.zig").p;
+fn f(a: u64, b: u32, c: u8)  u64 { return a * 100 + b * 10 + c; }
+var fp: *const @TypeOf(f) = &f;
+pub fn go() void { var a: u64 = 1; a += 1; p("{d} {d}", .{f(a, 3, 4), fp(a, 5, 6)}); }
+#}
+
+#write callconv_alias.zig {
+const std = @import("std");
+const p = @import("main.zig").p;
+const CC: std.lang.CallingConvention = .auto;
+fn f(a: u64, b: u32, c: u8) callconv(CC) u64 { return a * 100 + b * 10 + c; }
+var fp: *const fn (u64, u32, u8) callconv(CC) u64 = &f;
+pub fn go() void { var a: u64 = 1; a += 1; p("{d} {d}", .{f(a, 3, 4), fp(a, 5, 6)}); }
+#}
+
+#write param_type.zig {
+const p = @import("main.zig").p;
+const P = u16;
+fn f(a: P, b: P) P { return a + b; }
+pub fn go() void { var a: u8 = 200; a += 1; p("{d}", .{f(a, 100)}); }
+#}
+
+#write param_struct.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const Q = struct { a: A, b: u32, c: u32 };
+fn mk(x: u32) Q { return .{ .a = undefined, .b = x, .c = x + 1 }; }
+fn f(q: Q) u32 { return q.b * 10 + q.c; }
+var fp: *const fn (Q) u32 = &f;
+pub fn go() void { p("{d} {d}", .{f(mk(3)), fp(mk(4))}); }
+#}
+
+#write sizeof.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const Q = struct { a: A, c: u8 };
+pub fn go() void { p("{d} {d} {d} {d}", .{@sizeOf(Q), @alignOf(Q), @offsetOf(Q, "c"), @bitSizeOf(A)}); }
+#}
+
+#write sizeof_const.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const Q = struct { a: A, c: u8 };
+const n = @sizeOf(Q);
+const n2 = n + 1;
+var b: [n2]u8 = undefined;
+pub fn go() void { p("{d} {d}", .{n2, b.len}); }
+#}
+
+#write typeinfo.zig {
+const p = @import("main.zig").p;
+const Q = struct { a: u8, b: u8 };
+pub fn go() void { inline for (@typeInfo(Q).@"struct".field_names) |f| p("{s}", .{f}); }
+#}
+
+#write hasdecl.zig {
+const p = @import("main.zig").p;
+const Q = struct { const x = 1; };
+pub fn go() void { p("{} {}", .{@hasDecl(Q, "x"), @hasField(Q, "y")}); }
+#}
+
+#write global_type.zig {
+const p = @import("main.zig").p;
+var g: u8 = 7;
+fn r() u64 { return g; }
+fn w() void { g +%= 250; }
+pub fn go() void { w(); p("{d}", .{r()}); }
+#}
+
+#write global_const_type.zig {
+const p = @import("main.zig").p;
+const g: u8 = 7;
+fn r() u64 { return g; }
+fn sz() usize { return @sizeOf(@TypeOf(g)); }
+pub fn go() void { p("{d} {d}", .{r(), sz()}); }
+#}
+
+#write const_value.zig {
+const p = @import("main.zig").p;
+const g: u32 = 1;
+const g2 = g * 2;
+fn r() u32 { return g2; }
+pub fn go() void { p("{d}", .{r()}); }
+#}
+
+#write int_width.zig {
+const p = @import("main.zig").p;
+const T = u8;
+var x: T = 200;
+fn f(a: T) T { return a +% x; }
+pub fn go() void { p("{d}", .{f(100)}); }
+#}
+
+#write reify.zig {
+const p = @import("main.zig").p;
+const T = @Struct(.auto, null, &.{ "a", "b" }, &.{ u8, u32 }, &.{ .{}, .{} });
+var t: T = .{ .a = 1, .b = 2 };
+fn g() u32 { return t.b; }
+pub fn go() void { p("{d} {d}", .{g(), @sizeOf(T)}); }
+#}
+
+#write fn_ptr_table.zig {
+const p = @import("main.zig").p;
+fn a() u32 { return 1; }
+fn b() u32 { return 2; }
+const t = [_]*const fn () u32{ a, b };
+var i: usize = 1;
+pub fn go() void { p("{d} {d}", .{t[i](), t.len}); }
+#}
+
+#write struct_default.zig {
+const p = @import("main.zig").p;
+const Q = struct { a: u32 = 1, b: u8 = 1 };
+var q: Q = .{};
+pub fn go() void { const z: Q = .{ .b = 3 }; p("{d} {d}", .{q.a, z.a}); }
+#}
+
+#write sentinel.zig {
+const p = @import("main.zig").p;
+const s: [*:0]const u8 = &[_:0]u8{ 5, 6 };
+pub fn go() void { p("{d}", .{s[2]}); }
+#}
+
+#write tuple.zig {
+const p = @import("main.zig").p;
+const A = u8;
+const T = struct { A, u32 };
+var t: T = .{ 1, 2 };
+pub fn go() void { t[1] += 1; p("{d} {d}", .{t[0], t[1]}); }
+#}
+
+#write vector.zig {
+const p = @import("main.zig").p;
+const T = @Vector(4, u8);
+var t: T = .{ 1, 2, 3, 4 };
+fn g(v: T) T { return v + t; }
+pub fn go() void { p("{any}", .{@as([4]u8, g(t))}); }
+#}
+
+#write test_fn_deleted.zig {
+const p = @import("main.zig").p;
+fn a() u32 { return 1; }
+pub fn go() void { p("{d}", .{a()}); }
+#}
+
+#update
+#check stdout {
+2 true 3 b 1 2
+1 true a a
+true B
+B
+2
+One 1
+234 256
+234 256
+301
+34 45
+2 1 1 8
+3 3
+a
+b
+false false
+1
+7 1
+2
+44
+2 8
+2 2
+1 1
+0
+1 3
+{ 2, 4, 6, 8 }
+1
+#}
+
+#write enum_order.zig {
+const p = @import("main.zig").p;
+const E = enum { c, b, a };
+var e: E = .b;
+const k: E = .c;
+fn is(x: E) u32 { return switch (x) { .a => 1, .b => 2, .c => 3 }; }
+fn eq() bool { return e == .b; }
+pub fn go() void { p("{d} {} {d} {t} {d} {d}", .{is(e), eq(), is(k), e, @backingInt(e), @backingInt(k)}); }
+#}
+
+#write enum_value.zig {
+const p = @import("main.zig").p;
+const V = 5;
+const E = enum(u8) { a = V, b = 100, c = V + 1 };
+var e: E = .a;
+pub fn go() void { p("{d} {} {t} {s}", .{@backingInt(e), e == .a, e, @tagName(e)}); }
+#}
+
+#write error_set.zig {
+const p = @import("main.zig").p;
+const E = error{ C, B, A };
+var e: E = error.B;
+fn is() bool { return e == error.B; }
+pub fn go() void { p("{} {t}", .{is(), e}); const a: anyerror = e; p("{s}", .{@errorName(a)}); }
+#}
+
+#write error_infer.zig {
+const p = @import("main.zig").p;
+fn f(x: u32) !u32 { if (x == 1) return error.One; if (x == 2) return error.Two; return x; }
+var n: u32 = 2;
+pub fn go() void { if (f(n)) |v| p("{d}", .{v}) else |e| p("{t} {d}", .{e, @typeInfo(@TypeOf(e)).error_set.error_names.?.len}); if (f(1)) |v| p("{d}", .{v}) else |e| p("{t} {d}", .{e, @typeInfo(@TypeOf(e)).error_set.error_names.?.len}); }
+#}
+
+#write error_switch.zig {
+const p = @import("main.zig").p;
+fn f(x: u32) !u32 { if (x == 1) return error.One; if (x == 2) return error.Two; return x; }
+var n: u32 = 2;
+pub fn go() void { _ = f(n) catch |e| switch (e) { error.One => p("one", .{}), else => |z| p("other {t}", .{z}) }; }
+#}
+
+#write callconv.zig {
+const p = @import("main.zig").p;
+fn f(a: u64, b: u32, c: u8) callconv(.c) u64 { return a * 100 + b * 10 + c; }
+var fp: *const @TypeOf(f) = &f;
+pub fn go() void { var a: u64 = 1; a += 1; p("{d} {d}", .{f(a, 3, 4), fp(a, 5, 6)}); }
+#}
+
+#write callconv_alias.zig {
+const std = @import("std");
+const p = @import("main.zig").p;
+const CC: std.lang.CallingConvention = .c;
+fn f(a: u64, b: u32, c: u8) callconv(CC) u64 { return a * 100 + b * 10 + c; }
+var fp: *const fn (u64, u32, u8) callconv(CC) u64 = &f;
+pub fn go() void { var a: u64 = 1; a += 1; p("{d} {d}", .{f(a, 3, 4), fp(a, 5, 6)}); }
+#}
+
+#write param_type.zig {
+const p = @import("main.zig").p;
+const P = u64;
+fn f(a: P, b: P) P { return a + b; }
+pub fn go() void { var a: u8 = 200; a += 1; p("{d}", .{f(a, 100)}); }
+#}
+
+#write param_struct.zig {
+const p = @import("main.zig").p;
+const A = u0;
+const Q = struct { a: A, b: u32, c: u32 };
+fn mk(x: u32) Q { return .{ .a = undefined, .b = x, .c = x + 1 }; }
+fn f(q: Q) u32 { return q.b * 10 + q.c; }
+var fp: *const fn (Q) u32 = &f;
+pub fn go() void { p("{d} {d}", .{f(mk(3)), fp(mk(4))}); }
+#}
+
+#write sizeof.zig {
+const p = @import("main.zig").p;
+const A = u64;
+const Q = struct { a: A, c: u8 };
+pub fn go() void { p("{d} {d} {d} {d}", .{@sizeOf(Q), @alignOf(Q), @offsetOf(Q, "c"), @bitSizeOf(A)}); }
+#}
+
+#write sizeof_const.zig {
+const p = @import("main.zig").p;
+const A = u64;
+const Q = struct { a: A, c: u8 };
+const n = @sizeOf(Q);
+const n2 = n + 1;
+var b: [n2]u8 = undefined;
+pub fn go() void { p("{d} {d}", .{n2, b.len}); }
+#}
+
+#write typeinfo.zig {
+const p = @import("main.zig").p;
+const Q = struct { a: u8, c: u8 };
+pub fn go() void { inline for (@typeInfo(Q).@"struct".field_names) |f| p("{s}", .{f}); }
+#}
+
+#write hasdecl.zig {
+const p = @import("main.zig").p;
+const Q = struct { y: u8 = 0, };
+pub fn go() void { p("{} {}", .{@hasDecl(Q, "x"), @hasField(Q, "y")}); }
+#}
+
+#write global_type.zig {
+const p = @import("main.zig").p;
+var g: u32 = 7;
+fn r() u64 { return g; }
+fn w() void { g +%= 250; }
+pub fn go() void { w(); p("{d}", .{r()}); }
+#}
+
+#write global_const_type.zig {
+const p = @import("main.zig").p;
+const g: u32 = 7;
+fn r() u64 { return g; }
+fn sz() usize { return @sizeOf(@TypeOf(g)); }
+pub fn go() void { p("{d} {d}", .{r(), sz()}); }
+#}
+
+#write const_value.zig {
+const p = @import("main.zig").p;
+const g: u32 = 2;
+const g2 = g * 2;
+fn r() u32 { return g2; }
+pub fn go() void { p("{d}", .{r()}); }
+#}
+
+#write int_width.zig {
+const p = @import("main.zig").p;
+const T = u9;
+var x: T = 200;
+fn f(a: T) T { return a +% x; }
+pub fn go() void { p("{d}", .{f(100)}); }
+#}
+
+#write reify.zig {
+const p = @import("main.zig").p;
+const T = @Struct(.auto, null, &.{ "a", "b" }, &.{ u64, u32 }, &.{ .{}, .{} });
+var t: T = .{ .a = 1, .b = 2 };
+fn g() u32 { return t.b; }
+pub fn go() void { p("{d} {d}", .{g(), @sizeOf(T)}); }
+#}
+
+#write fn_ptr_table.zig {
+const p = @import("main.zig").p;
+fn a() u32 { return 1; }
+fn b() u32 { return 2; }
+const t = [_]*const fn () u32{ b, a };
+var i: usize = 1;
+pub fn go() void { p("{d} {d}", .{t[i](), t.len}); }
+#}
+
+#write struct_default.zig {
+const p = @import("main.zig").p;
+const Q = struct { a: u32 = 2, b: u8 = 1 };
+var q: Q = .{};
+pub fn go() void { const z: Q = .{ .b = 3 }; p("{d} {d}", .{q.a, z.a}); }
+#}
+
+#write sentinel.zig {
+const p = @import("main.zig").p;
+const s: [*:7]const u8 = &[_:7]u8{ 5, 6 };
+pub fn go() void { p("{d}", .{s[2]}); }
+#}
+
+#write tuple.zig {
+const p = @import("main.zig").p;
+const A = u64;
+const T = struct { A, u32 };
+var t: T = .{ 1, 2 };
+pub fn go() void { t[1] += 1; p("{d} {d}", .{t[0], t[1]}); }
+#}
+
+#write vector.zig {
+const p = @import("main.zig").p;
+const T = @Vector(4, u64);
+var t: T = .{ 1, 2, 3, 4 };
+fn g(v: T) T { return v + t; }
+pub fn go() void { p("{any}", .{@as([4]u64, g(t))}); }
+#}
+
+#write test_fn_deleted.zig {
+const p = @import("main.zig").p;
+pub fn go() void { p("{d}", .{5}); }
+#}
+
+#update {
+change#}
+#check stdout {
+2 true 3 b 1 0
+5 true a a
+true B
+B
+Two 2
+One 2
+other Two
+234 256
+234 256
+301
+34 45
+16 8 8 64
+17 17
+a
+c
+false true
+257
+7 4
+4
+300
+2 16
+1 2
+2 2
+7
+1 3
+{ 2, 4, 6, 8 }
+5
+#}
+
+#write enum_order.zig {
+const p = @import("main.zig").p;
+const E = enum { b, c, a };
+var e: E = .b;
+const k: E = .c;
+fn is(x: E) u32 { return switch (x) { .a => 1, .b => 2, .c => 3 }; }
+fn eq() bool { return e == .b; }
+pub fn go() void { p("{d} {} {d} {t} {d} {d}", .{is(e), eq(), is(k), e, @backingInt(e), @backingInt(k)}); }
+#}
+
+#write enum_value.zig {
+const p = @import("main.zig").p;
+const V = 40;
+const E = enum(u8) { a = V, b = 100, c = V + 1 };
+var e: E = .a;
+pub fn go() void { p("{d} {} {t} {s}", .{@backingInt(e), e == .a, e, @tagName(e)}); }
+#}
+
+#write error_set.zig {
+const p = @import("main.zig").p;
+const E = error{ D, B };
+var e: E = error.B;
+fn is() bool { return e == error.B; }
+pub fn go() void { p("{} {t}", .{is(), e}); const a: anyerror = e; p("{s}", .{@errorName(a)}); }
+#}
+
+#write error_infer.zig {
+const p = @import("main.zig").p;
+fn f(x: u32) !u32 { if (x == 1) return error.One; if (x == 2) return error.Three; if (x == 3) return error.Four; return x; }
+var n: u32 = 2;
+pub fn go() void { if (f(n)) |v| p("{d}", .{v}) else |e| p("{t} {d}", .{e, @typeInfo(@TypeOf(e)).error_set.error_names.?.len}); if (f(1)) |v| p("{d}", .{v}) else |e| p("{t} {d}", .{e, @typeInfo(@TypeOf(e)).error_set.error_names.?.len}); }
+#}
+
+#write error_switch.zig {
+const p = @import("main.zig").p;
+fn f(x: u32) !u32 { if (x == 1) return error.One; if (x == 2) return error.One; if (x == 7) return error.Q; return x; }
+var n: u32 = 2;
+pub fn go() void { _ = f(n) catch |e| switch (e) { error.One => p("one", .{}), else => |z| p("other {t}", .{z}) }; }
+#}
+
+#write callconv.zig {
+const p = @import("main.zig").p;
+fn f(a: u64, b: u32, c: u8) callconv(.{ .x86_64_win = .{} }) u64 { return a * 100 + b * 10 + c; }
+var fp: *const @TypeOf(f) = &f;
+pub fn go() void { var a: u64 = 1; a += 1; p("{d} {d}", .{f(a, 3, 4), fp(a, 5, 6)}); }
+#}
+
+#write callconv_alias.zig {
+const std = @import("std");
+const p = @import("main.zig").p;
+const CC: std.lang.CallingConvention = .{ .x86_64_win = .{} };
+fn f(a: u64, b: u32, c: u8) callconv(CC) u64 { return a * 100 + b * 10 + c; }
+var fp: *const fn (u64, u32, u8) callconv(CC) u64 = &f;
+pub fn go() void { var a: u64 = 1; a += 1; p("{d} {d}", .{f(a, 3, 4), fp(a, 5, 6)}); }
+#}
+
+#write param_type.zig {
+const p = @import("main.zig").p;
+const P = u128;
+fn f(a: P, b: P) P { return a + b; }
+pub fn go() void { var a: u8 = 200; a += 1; p("{d}", .{f(a, 100)}); }
+#}
+
+#write param_struct.zig {
+const p = @import("main.zig").p;
+const A = [9]u64;
+const Q = struct { a: A, b: u32, c: u32 };
+fn mk(x: u32) Q { return .{ .a = undefined, .b = x, .c = x + 1 }; }
+fn f(q: Q) u32 { return q.b * 10 + q.c; }
+var fp: *const fn (Q) u32 = &f;
+pub fn go() void { p("{d} {d}", .{f(mk(3)), fp(mk(4))}); }
+#}
+
+#write sizeof.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const Q = struct { a: A, c: u8 };
+pub fn go() void { p("{d} {d} {d} {d}", .{@sizeOf(Q), @alignOf(Q), @offsetOf(Q, "c"), @bitSizeOf(A)}); }
+#}
+
+#write sizeof_const.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const Q = struct { a: A, c: u8 };
+const n = @sizeOf(Q);
+const n2 = n + 1;
+var b: [n2]u8 = undefined;
+pub fn go() void { p("{d} {d}", .{n2, b.len}); }
+#}
+
+#write typeinfo.zig {
+const p = @import("main.zig").p;
+const Q = struct { a: u8, b: u8, d: u8 };
+pub fn go() void { inline for (@typeInfo(Q).@"struct".field_names) |f| p("{s}", .{f}); }
+#}
+
+#write hasdecl.zig {
+const p = @import("main.zig").p;
+const Q = struct { const x = 1; y: u8 = 0, };
+pub fn go() void { p("{} {}", .{@hasDecl(Q, "x"), @hasField(Q, "y")}); }
+#}
+
+#write global_type.zig {
+const p = @import("main.zig").p;
+var g: u64 = 7;
+fn r() u64 { return g; }
+fn w() void { g +%= 250; }
+pub fn go() void { w(); p("{d}", .{r()}); }
+#}
+
+#write global_const_type.zig {
+const p = @import("main.zig").p;
+const g: u64 = 7;
+fn r() u64 { return g; }
+fn sz() usize { return @sizeOf(@TypeOf(g)); }
+pub fn go() void { p("{d} {d}", .{r(), sz()}); }
+#}
+
+#write const_value.zig {
+const p = @import("main.zig").p;
+const g: u32 = 77;
+const g2 = g * 2;
+fn r() u32 { return g2; }
+pub fn go() void { p("{d}", .{r()}); }
+#}
+
+#write int_width.zig {
+const p = @import("main.zig").p;
+const T = u32;
+var x: T = 200;
+fn f(a: T) T { return a +% x; }
+pub fn go() void { p("{d}", .{f(100)}); }
+#}
+
+#write reify.zig {
+const p = @import("main.zig").p;
+const T = @Struct(.auto, null, &.{ "a", "b" }, &.{ u16, u32 }, &.{ .{}, .{} });
+var t: T = .{ .a = 1, .b = 2 };
+fn g() u32 { return t.b; }
+pub fn go() void { p("{d} {d}", .{g(), @sizeOf(T)}); }
+#}
+
+#write fn_ptr_table.zig {
+const p = @import("main.zig").p;
+fn a() u32 { return 1; }
+fn b() u32 { return 2; }
+const t = [_]*const fn () u32{ a, a, b };
+var i: usize = 1;
+pub fn go() void { p("{d} {d}", .{t[i](), t.len}); }
+#}
+
+#write struct_default.zig {
+const p = @import("main.zig").p;
+const Q = struct { a: u32 = 3, b: u8 = 1 };
+var q: Q = .{};
+pub fn go() void { const z: Q = .{ .b = 3 }; p("{d} {d}", .{q.a, z.a}); }
+#}
+
+#write sentinel.zig {
+const p = @import("main.zig").p;
+const s: [*:9]const u8 = &[_:9]u8{ 5, 6 };
+pub fn go() void { p("{d}", .{s[2]}); }
+#}
+
+#write tuple.zig {
+const p = @import("main.zig").p;
+const A = u16;
+const T = struct { A, u32 };
+var t: T = .{ 1, 2 };
+pub fn go() void { t[1] += 1; p("{d} {d}", .{t[0], t[1]}); }
+#}
+
+#write vector.zig {
+const p = @import("main.zig").p;
+const T = @Vector(4, f32);
+var t: T = .{ 1, 2, 3, 4 };
+fn g(v: T) T { return v + t; }
+pub fn go() void { p("{any}", .{@as([4]f32, g(t))}); }
+#}
+
+#write test_fn_deleted.zig {
+const p = @import("main.zig").p;
+fn b() u32 { return 3; }
+pub fn go() void { p("{d}", .{b()}); }
+#}
+
+#update {
+change again#}
+#check stdout {
+2 true 3 b 0 1
+40 true a a
+true B
+B
+Three 3
+One 3
+one
+234 256
+234 256
+301
+34 45
+4 2 2 16
+5 5
+a
+b
+d
+false true
+257
+7 8
+154
+300
+2 8
+1 3
+3 3
+9
+1 3
+{ 2, 4, 6, 8 }
+3
+#}

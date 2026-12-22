@@ -15951,7 +15951,10 @@ fn zirClosureGet(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstDat
     const src = block.nodeOffset(src_node);
 
     const capture_ty = switch (captures.get(ip)[extended.small].unwrap()) {
-        .@"comptime" => |index| return Air.internedToRef(index),
+        .@"comptime" => |index| {
+            try sema.declareValueLayoutDependencies(index, src);
+            return Air.internedToRef(index);
+        },
         .runtime => |index| index,
         .nav_val => |nav| return sema.analyzeNavVal(block, src, nav),
         .nav_ref => |nav| return sema.analyzeNavRef(block, src, nav),
@@ -31065,6 +31068,13 @@ fn analyzeNavRefInner(sema: *Sema, block: *Block, src: LazySrcLoc, orig_nav_inde
 
     const nav_resolved = ip.getNav(nav_index).resolved.?;
 
+    if (!is_ref) {
+        try sema.declareValueLayoutDependencies(nav_resolved.value, src);
+    } else if (zcu.comp.config.incremental and ip.zigTypeTag(nav_resolved.type) != .@"fn") {
+        // Whether the type has runtime bits decides how the pointer is lowered.
+        try sema.ensureLayoutResolved(.fromInterned(nav_resolved.type), src, .constant);
+    }
+
     const is_runtime: bool = runtime: {
         if (nav_resolved.@"threadlocal") break :runtime true;
         if (nav_resolved.value == .none) {
@@ -35039,6 +35049,7 @@ const ComptimeStoreResult = @import("Sema/comptime_ptr_access.zig").ComptimeStor
 pub const type_resolution = @import("Sema/type_resolution.zig");
 pub const ensureLayoutResolved = type_resolution.ensureLayoutResolved;
 pub const ensureStructDefaultsResolved = type_resolution.ensureStructDefaultsResolved;
+pub const declareValueLayoutDependencies = type_resolution.declareValueLayoutDependencies;
 
 pub fn getStdLangType(sema: *Sema, src: LazySrcLoc, decl: Zcu.StdLangDecl) SemaError!Type {
     assert(decl.kind() == .type);

@@ -1,0 +1,49 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const S = struct { a: u8, b: u32 };
+inline fn deleted(s: S) u32 {
+    return s.a + s.b;
+}
+inline fn becomesConst(s: S) u32 {
+    return s.a + s.b;
+}
+fn stays(s: S) u32 {
+    return s.b;
+}
+pub fn main() !void {
+    var s: S = .{ .a = 1, .b = 2 };
+    _ = &s;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d} {d}\n", .{ deleted(s), becomesConst(s), stays(s) });
+}
+#}
+#update
+#check stdout {
+3 3 2
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const S = struct { b: u64, a: u8 };
+const becomesConst = 5;
+fn stays(s: S) u64 {
+    return s.b;
+}
+pub fn main() !void {
+    var s: S = .{ .a = 1, .b = 2 };
+    _ = &s;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    try w.interface.print("{d} {d}\n", .{ becomesConst, stays(s) });
+}
+#}
+#update {
+delete functions and change the type of their parameter#}
+#check stdout {
+5 2
+#}

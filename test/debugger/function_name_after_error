@@ -1,0 +1,342 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const S = @import("s.zig").S;
+inline fn inlined(s: S) void {
+    if (s.a == 1) trace();
+}
+pub fn main() void {
+    openable();
+    var s: S = .{ .a = 1, .b = 2 };
+    _ = &s;
+    // Gives the linker the time to handle the new layout of `S` before the analysis of `inlined`.
+    comptime var n: u32 = 0;
+    @setEvalBranchQuota(200_000);
+    inline for (0..100) |_| comptime {
+        for (0..1000) |_| n += 1;
+    };
+    inlined(s);
+}
+noinline fn trace() void {
+    var addrs: [16]usize = undefined;
+    const st = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addrs);
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    std.debug.writeStackTrace(&st, .{ .writer = &w, .mode = .no_color }) catch {};
+    var it = std.mem.splitScalar(u8, w.buffered(), '\n');
+    while (it.next()) |line| {
+        const start = std.mem.find(u8, line, "main.zig:") orelse continue;
+        const address = std.mem.find(u8, line[start..], ": 0x") orelse continue;
+        const name = std.mem.find(u8, line[start..], " in ") orelse continue;
+        print("{s}{s}\n", .{ line[start..][0..address], line[start..][name..] });
+    }
+}
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+fn print(comptime fmt: []const u8, args: anytype) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt, args) catch {};
+}
+#}
+#write s.zig {
+pub const S = struct { a: u32, b: u8 };
+#}
+#update
+#check stdout {
+main.zig:4:24 in inlined (main.zig)
+main.zig:16:12 in main (main.zig)
+#}
+
+#write main.zig {
+const std = @import("std");
+const S = @import("s.zig").S;
+inline fn inlined(s: S) void {
+    if (s.a == 1) trace();
+    gone();
+}
+pub fn main() void {
+    openable();
+    var s: S = .{ .a = 1, .b = 2 };
+    _ = &s;
+    // Gives the linker the time to handle the new layout of `S` before the analysis of `inlined`.
+    comptime var n: u32 = 0;
+    @setEvalBranchQuota(200_000);
+    inline for (0..100) |_| comptime {
+        for (0..1000) |_| n += 1;
+    };
+    inlined(s);
+}
+noinline fn trace() void {
+    var addrs: [16]usize = undefined;
+    const st = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addrs);
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    std.debug.writeStackTrace(&st, .{ .writer = &w, .mode = .no_color }) catch {};
+    var it = std.mem.splitScalar(u8, w.buffered(), '\n');
+    while (it.next()) |line| {
+        const start = std.mem.find(u8, line, "main.zig:") orelse continue;
+        const address = std.mem.find(u8, line[start..], ": 0x") orelse continue;
+        const name = std.mem.find(u8, line[start..], " in ") orelse continue;
+        print("{s}{s}\n", .{ line[start..][0..address], line[start..][name..] });
+    }
+}
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+fn print(comptime fmt: []const u8, args: anytype) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt, args) catch {};
+}
+#}
+#write s.zig {
+pub const S = struct { a: u32, b: u16 };
+#}
+#update {
+break the function and change the type of its parameter#}
+#check errors {
+main.zig:5:5: error: use of undeclared identifier 'gone'
+#}
+
+#write main.zig {
+const std = @import("std");
+const S = @import("s.zig").S;
+inline fn inlined(s: S) void {
+    if (s.a == 1) trace();
+}
+pub fn main() void {
+    openable();
+    var s: S = .{ .a = 1, .b = 2 };
+    _ = &s;
+    // Gives the linker the time to handle the new layout of `S` before the analysis of `inlined`.
+    comptime var n: u32 = 0;
+    @setEvalBranchQuota(200_000);
+    inline for (0..100) |_| comptime {
+        for (0..1000) |_| n += 1;
+    };
+    inlined(s);
+}
+noinline fn trace() void {
+    var addrs: [16]usize = undefined;
+    const st = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addrs);
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    std.debug.writeStackTrace(&st, .{ .writer = &w, .mode = .no_color }) catch {};
+    var it = std.mem.splitScalar(u8, w.buffered(), '\n');
+    while (it.next()) |line| {
+        const start = std.mem.find(u8, line, "main.zig:") orelse continue;
+        const address = std.mem.find(u8, line[start..], ": 0x") orelse continue;
+        const name = std.mem.find(u8, line[start..], " in ") orelse continue;
+        print("{s}{s}\n", .{ line[start..][0..address], line[start..][name..] });
+    }
+}
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+fn print(comptime fmt: []const u8, args: anytype) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt, args) catch {};
+}
+#}
+#update {
+fix the function#}
+#check stdout {
+main.zig:4:24 in inlined (main.zig)
+main.zig:16:12 in main (main.zig)
+#}
+
+#write main.zig {
+const std = @import("std");
+const S = @import("s.zig").S;
+// moved
+inline fn inlined(s: S) void {
+    if (s.a == 1) trace();
+}
+pub fn main() void {
+    openable();
+    var s: S = .{ .a = 1, .b = 2 };
+    _ = &s;
+    // Gives the linker the time to handle the new layout of `S` before the analysis of `inlined`.
+    comptime var n: u32 = 0;
+    @setEvalBranchQuota(200_000);
+    inline for (0..100) |_| comptime {
+        for (0..1000) |_| n += 1;
+    };
+    inlined(s);
+}
+noinline fn trace() void {
+    var addrs: [16]usize = undefined;
+    const st = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addrs);
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    std.debug.writeStackTrace(&st, .{ .writer = &w, .mode = .no_color }) catch {};
+    var it = std.mem.splitScalar(u8, w.buffered(), '\n');
+    while (it.next()) |line| {
+        const start = std.mem.find(u8, line, "main.zig:") orelse continue;
+        const address = std.mem.find(u8, line[start..], ": 0x") orelse continue;
+        const name = std.mem.find(u8, line[start..], " in ") orelse continue;
+        print("{s}{s}\n", .{ line[start..][0..address], line[start..][name..] });
+    }
+}
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+fn print(comptime fmt: []const u8, args: anytype) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt, args) catch {};
+}
+#}
+#write s.zig {
+pub const S = struct { a: u32, b: u64 };
+#}
+#update {
+change the type and move the function#}
+#check stdout {
+main.zig:5:24 in inlined (main.zig)
+main.zig:17:12 in main (main.zig)
+#}
+
+#write main.zig {
+const std = @import("std");
+const S = @import("s.zig").S;
+// moved
+inline fn inlined(s: S) void {
+    if (s.a == 1) trace();
+    gone();
+}
+pub fn main() void {
+    openable();
+    var s: S = .{ .a = 1, .b = 2 };
+    _ = &s;
+    // Gives the linker the time to handle the new layout of `S` before the analysis of `inlined`.
+    comptime var n: u32 = 0;
+    @setEvalBranchQuota(200_000);
+    inline for (0..100) |_| comptime {
+        for (0..1000) |_| n += 1;
+    };
+    inlined(s);
+}
+noinline fn trace() void {
+    var addrs: [16]usize = undefined;
+    const st = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addrs);
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    std.debug.writeStackTrace(&st, .{ .writer = &w, .mode = .no_color }) catch {};
+    var it = std.mem.splitScalar(u8, w.buffered(), '\n');
+    while (it.next()) |line| {
+        const start = std.mem.find(u8, line, "main.zig:") orelse continue;
+        const address = std.mem.find(u8, line[start..], ": 0x") orelse continue;
+        const name = std.mem.find(u8, line[start..], " in ") orelse continue;
+        print("{s}{s}\n", .{ line[start..][0..address], line[start..][name..] });
+    }
+}
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+fn print(comptime fmt: []const u8, args: anytype) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt, args) catch {};
+}
+#}
+#write s.zig {
+pub const S = struct { a: u32, b: u32 };
+#}
+#update {
+break it again#}
+#check errors {
+main.zig:6:5: error: use of undeclared identifier 'gone'
+#}
+
+#write main.zig {
+const std = @import("std");
+const S = @import("s.zig").S;
+inline fn inlined(s: S) void {
+    if (s.a == 1) trace();
+}
+pub fn main() void {
+    openable();
+    var s: S = .{ .a = 1, .b = 2 };
+    _ = &s;
+    // Gives the linker the time to handle the new layout of `S` before the analysis of `inlined`.
+    comptime var n: u32 = 0;
+    @setEvalBranchQuota(200_000);
+    inline for (0..100) |_| comptime {
+        for (0..1000) |_| n += 1;
+    };
+    inlined(s);
+}
+noinline fn trace() void {
+    var addrs: [16]usize = undefined;
+    const st = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addrs);
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    std.debug.writeStackTrace(&st, .{ .writer = &w, .mode = .no_color }) catch {};
+    var it = std.mem.splitScalar(u8, w.buffered(), '\n');
+    while (it.next()) |line| {
+        const start = std.mem.find(u8, line, "main.zig:") orelse continue;
+        const address = std.mem.find(u8, line[start..], ": 0x") orelse continue;
+        const name = std.mem.find(u8, line[start..], " in ") orelse continue;
+        print("{s}{s}\n", .{ line[start..][0..address], line[start..][name..] });
+    }
+}
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+fn print(comptime fmt: []const u8, args: anytype) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt, args) catch {};
+}
+#}
+#write s.zig {
+pub const S = struct { a: u32, b: u16 };
+#}
+#update {
+fix it again#}
+#check stdout {
+main.zig:4:24 in inlined (main.zig)
+main.zig:16:12 in main (main.zig)
+#}

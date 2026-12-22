@@ -10143,6 +10143,14 @@ fn updateConstInner(
                 else => {},
                 .@"extern" => return,
                 .func => |func| {
+                    // The debug info belongs to the NAV, which has another value now if the type of
+                    // the function has changed.
+                    const resolved = pt.zcu.intern_pool.getNav(func.owner_nav).resolved orelse return;
+                    if (resolved.value != val) return;
+                    // We may get here because a type in the signature has changed. If the function was
+                    // deleted, or not analyzed in this update yet, then it has no body, and what we
+                    // have for it remains right.
+                    if (func.zir_body_inst.resolve(&pt.zcu.intern_pool) == null) return;
                     const fi = try elf.dwarf.getFunc(func.owner_nav);
                     switch (fi.get(&elf.dwarf).state) {
                         .unresolved => {},

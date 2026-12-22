@@ -69,13 +69,19 @@ symbols: std.ArrayList(Symbol),
 globals: std.array_hash_map.Auto(String, Global),
 global_pending_index: u32,
 navs: std.array_hash_map.Auto(InternPool.Nav.Index, Symbol.Index),
-uavs: std.array_hash_map.Auto(InternPool.Index, Symbol.Index),
+uavs: std.array_hash_map.Auto(InternPool.Index, struct {
+    si: Symbol.Index,
+    /// The `Zcu.generation` in which the contents of this UAV were last generated.
+    generation: u32,
+}),
 lazy: std.EnumArray(link.File.LazySymbol.Kind, struct {
     map: std.array_hash_map.Auto(InternPool.Index, Symbol.Index),
     pending_index: u32,
 }),
 pending_uavs: std.array_hash_map.Auto(Node.UavMapIndex, struct {
     alignment: InternPool.Alignment,
+    /// Whether to generate the contents again even if the alignment is sufficient.
+    outdated: bool,
 }),
 relocs: std.ArrayList(Reloc),
 first_free_reloc: Reloc.Index,
@@ -303,7 +309,7 @@ pub const Node = union(enum) {
         }
 
         pub fn symbol(umi: UavMapIndex, coff: *const Coff) Symbol.Index {
-            return coff.uavs.values()[@backingInt(umi)];
+            return coff.uavs.values()[@backingInt(umi)].si;
         }
     };
 
@@ -2954,7 +2960,10 @@ fn uavMapIndex(coff: *Coff, uav_val: InternPool.Index) !Node.UavMapIndex {
     const gpa = coff.base.comp.gpa;
     try coff.symbols.ensureUnusedCapacity(gpa, 1);
     const sym_gop = try coff.uavs.getOrPut(gpa, uav_val);
-    if (!sym_gop.found_existing) sym_gop.value_ptr.* = coff.addSymbolAssumeCapacity();
+    if (!sym_gop.found_existing) sym_gop.value_ptr.* = .{
+        .si = coff.addSymbolAssumeCapacity(),
+        .generation = coff.base.comp.zcu.?.generation,
+    };
     return @fromBackingInt(@intCast(sym_gop.index));
 }
 
@@ -5572,7 +5581,13 @@ pub fn uavSymbol(
     try coff.pending_uavs.ensureUnusedCapacity(gpa, 1);
     const umi = try coff.uavMapIndex(uav_val);
     const si = umi.symbol(coff);
-    const need_update: bool = update: {
+    // A type layout may have changed since an earlier update. Everything which uses this UAV depends on
+    // the same layouts, so if one did change then we are certain to get here.
+    const generation = &coff.uavs.values()[@backingInt(umi)].generation;
+    const outdated = generation.* != zcu.generation and
+        Zcu.value_layout_deps.dependsOnLayout(&zcu.intern_pool, uav_val);
+    generation.* = zcu.generation;
+    const need_update: bool = outdated or update: {
         const existing_ni = si.get(coff).ni.unwrap() orelse break :update true;
         break :update Alignment.compare(.fromIp(uav_align), .gt, existing_ni.alignment(&coff.mf));
     };
@@ -5580,9 +5595,11 @@ pub fn uavSymbol(
         const gop = coff.pending_uavs.getOrPutAssumeCapacity(umi);
         if (gop.found_existing) {
             gop.value_ptr.alignment = gop.value_ptr.alignment.max(uav_align);
+            gop.value_ptr.outdated = gop.value_ptr.outdated or outdated;
         } else {
             gop.value_ptr.* = .{
                 .alignment = uav_align,
+                .outdated = outdated,
             };
             coff.const_prog_node.increaseEstimatedTotalItems(1);
         }
@@ -6175,7 +6192,7 @@ fn genPending(coff: *Coff, pt: Zcu.PerThread) Error!void {
     while (coff.pending_uavs.pop()) |pending_uav| {
         const sub_prog_node = coff.idleProgNode(coff.const_prog_node, .{ .uav = pending_uav.key });
         defer sub_prog_node.end();
-        coff.genUav(pt, pending_uav.key, pending_uav.value.alignment) catch |err| switch (err) {
+        coff.genUav(pt, pending_uav.key, pending_uav.value.alignment, pending_uav.value.outdated) catch |err| switch (err) {
             else => |e| return e,
             error.MappedFileIo => return comp.link_diags.fail(
                 "linker failed to lower constant: {t}",
@@ -6195,6 +6212,7 @@ fn genUav(
     pt: Zcu.PerThread,
     umi: Node.UavMapIndex,
     uav_align: InternPool.Alignment,
+    outdated: bool,
 ) !void {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
@@ -6221,7 +6239,7 @@ fn genUav(
                 sym.section_number = sec_si.get(coff).section_number;
             },
             else => {
-                if (Alignment.compare(
+                if (!outdated and Alignment.compare(
                     si.get(coff).ni.unwrap().?.alignment(&coff.mf),
                     .gte,
                     .fromIp(uav_align),

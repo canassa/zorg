@@ -691,7 +691,11 @@ pub fn uavSymbol(
     if (self.uavs.get(uav)) |metadata| {
         const sym = self.symbols.items[metadata.symbol_index];
         const existing_alignment = sym.getAtom(macho_file).?.alignment;
-        if (uav_alignment.order(existing_alignment).compare(.lte))
+        // A type layout may have changed since an earlier update. Everything which uses this UAV
+        // depends on the same layouts, so gets the new symbol.
+        const outdated = metadata.generation != zcu.generation and
+            Zcu.value_layout_deps.dependsOnLayout(&zcu.intern_pool, uav);
+        if (!outdated and uav_alignment.order(existing_alignment).compare(.lte))
             return @fromBackingInt(@intCast(metadata.symbol_index));
     }
 
@@ -713,7 +717,10 @@ pub fn uavSymbol(
             .{e},
         ),
     };
-    try self.uavs.put(gpa, uav, .{ .symbol_index = @backingInt(sym_index) });
+    try self.uavs.put(gpa, uav, .{
+        .symbol_index = @backingInt(sym_index),
+        .generation = zcu.generation,
+    });
     return sym_index;
 }
 
@@ -1708,6 +1715,8 @@ const AvMetadata = struct {
     symbol_index: Symbol.Index,
     /// A list of all exports aliases of this Av.
     exports: std.ArrayList(Symbol.Index) = .empty,
+    /// Only used for `Uav`s: the `Zcu.generation` in which it was generated.
+    generation: u32 = 0,
 };
 
 const LazySymbolMetadata = struct {

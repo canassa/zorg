@@ -4180,6 +4180,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                 }
                 const cmp_ra = try isel.allocIntReg();
                 defer isel.freeReg(cmp_ra);
+                try isel.vacateLiveRegisters();
                 const end_label = isel.instructions.items.len;
                 try isel.movImmediate(named_ra.w(), 0);
                 for (0..enum_ty.enumFields(zcu).len) |tag_index| {
@@ -4214,6 +4215,7 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                 const enum_vi = try isel.use(un_op);
                 const cmp_ra = try isel.allocIntReg();
                 defer isel.freeReg(cmp_ra);
+                try isel.vacateLiveRegisters();
                 const end_label = isel.instructions.items.len;
                 if (ptr_part_ra) |ra| try isel.movImmediate(ra.x(), 0);
                 if (len_part_ra) |ra| try isel.movImmediate(ra.x(), 0);
@@ -12359,15 +12361,11 @@ fn switchChain(isel: *Select, inst: Air.Inst.Index, loop: ?*Loop, cond_int_info:
     var cond_reg: Register = undefined;
     var cases_it = switch_br.iterateCases();
     while (cases_it.next()) |case| {
-        const next_label = isel.instructions.items.len;
-        const next_live_registers = isel.live_registers;
-        try isel.body(case.body, null);
-        if (final_case) {
-            final_case = false;
-            continue;
-        }
-        try isel.merge(&next_live_registers, .{});
-        if (cond_mat == null) {
+        // Take the condition's register at the start of the next arm, as for
+        // a `cond_br`: a live value it displaces is reloaded there, and by the
+        // merge below in this arm. Displacing it after the merge would reload
+        // it in this arm only.
+        if (!final_case and cond_mat == null) {
             const cond_ra = if (loop != null) try isel.allocIntReg() else cond_ra: {
                 const cond_vi = try isel.use(cond_ref);
                 cond_mat = try cond_vi.matReg(isel);
@@ -12379,6 +12377,14 @@ fn switchChain(isel: *Select, inst: Air.Inst.Index, loop: ?*Loop, cond_int_info:
                 33...64 => cond_ra.x(),
             };
         }
+        const next_label = isel.instructions.items.len;
+        const next_live_registers = isel.live_registers;
+        try isel.body(case.body, null);
+        if (final_case) {
+            final_case = false;
+            continue;
+        }
+        try isel.merge(&next_live_registers, .{});
         if (case.ranges.len == 0 and case.items.len == 1 and Constant.fromInterned(
             case.items[0].toInterned().?,
         ).getUnsignedInt(zcu) == 0) {
@@ -12438,6 +12444,7 @@ fn switchWide(isel: *Select, inst: Air.Inst.Index, loop: ?*Loop, int_info: std.l
     }
     var cases_it = switch_br.iterateCases();
     while (cases_it.next()) |case| {
+        if (!final_case) try isel.vacateLiveRegisters();
         const next_label = isel.instructions.items.len;
         const next_live_registers = isel.live_registers;
         try isel.body(case.body, null);
@@ -12557,21 +12564,43 @@ fn switchTable(
 
     const case_labels = try gpa.alloc(u32, switch_br.cases_len);
     defer gpa.free(case_labels);
-    var default_label: u32 = undefined;
     var cases_it = switch_br.iterateCases();
-    if (switch_br.else_body_len > 0) {
+    // Without an else prong, the first prong also takes the values that
+    // cannot occur, as in the compare chain.
+    const default_case = if (switch_br.else_body_len > 0) default_case: {
         while (cases_it.next()) |_| {}
         try isel.body(cases_it.elseBody(), null);
-        default_label = @intCast(isel.instructions.items.len);
         cases_it = switch_br.iterateCases();
-    } else {
-        // Without an else prong, the first prong also takes the values that
-        // cannot occur, as in the compare chain.
+        break :default_case null;
+    } else default_case: {
         const case = cases_it.next().?;
         try isel.body(case.body, null);
-        default_label = @intCast(isel.instructions.items.len);
-        case_labels[case.idx] = default_label;
-    }
+        break :default_case case.idx;
+    };
+    // Take the registers of the dispatch at the start of this prong: a live
+    // value they displace is reloaded there, and by the merges below in the
+    // others. A reload after the `br` would never run.
+    const cond_reg: Register, const cond_mat: ?Value.Materialize = if (loop != null) cond: {
+        const cond_ra = try isel.allocIntReg();
+        break :cond .{ switch (int_info.bits) {
+            else => unreachable,
+            1...32 => cond_ra.w(),
+            33...64 => cond_ra.x(),
+        }, null };
+    } else cond: {
+        const cond_mat = try (try isel.use(switch_br.operand)).matReg(isel);
+        break :cond .{ switch (int_info.bits) {
+            else => unreachable,
+            1...32 => cond_mat.ra.w(),
+            33...64 => cond_mat.ra.x(),
+        }, cond_mat };
+    };
+    const addr_ra = try isel.allocIntReg();
+    defer isel.freeReg(addr_ra);
+    const idx_ra = try isel.allocIntReg();
+    defer isel.freeReg(idx_ra);
+    const default_label: u32 = @intCast(isel.instructions.items.len);
+    if (default_case) |case_index| case_labels[case_index] = default_label;
     // As in the compare chain, each prong keeps the register assignments of
     // the prongs selected before it, so the registers at the dispatch agree
     // with every prong's entry.
@@ -12593,25 +12622,6 @@ fn switchTable(
     }
     const table_label = isel.instructions.items.len;
 
-    const cond_reg: Register, const cond_mat: ?Value.Materialize = if (loop != null) cond: {
-        const cond_ra = try isel.allocIntReg();
-        break :cond .{ switch (int_info.bits) {
-            else => unreachable,
-            1...32 => cond_ra.w(),
-            33...64 => cond_ra.x(),
-        }, null };
-    } else cond: {
-        const cond_mat = try (try isel.use(switch_br.operand)).matReg(isel);
-        break :cond .{ switch (int_info.bits) {
-            else => unreachable,
-            1...32 => cond_mat.ra.w(),
-            33...64 => cond_mat.ra.x(),
-        }, cond_mat };
-    };
-    const addr_ra = try isel.allocIntReg();
-    defer isel.freeReg(addr_ra);
-    const idx_ra = try isel.allocIntReg();
-    defer isel.freeReg(idx_ra);
     const idx_reg = rangeCheckReg(cond_reg, switch (cond_reg.format.general) {
         .word => idx_ra.w(),
         .doubleword => idx_ra.x(),
@@ -14901,6 +14911,15 @@ fn vacateBranchReg(isel: *Select, ra: Register.Alias) !void {
     assert(live_vi.* == .free);
 }
 
+/// Reloads every live value from memory at this point, for comparisons that
+/// take registers between several branches to it: a value they displaced would
+/// be reloaded after some of the branches only.
+fn vacateLiveRegisters(isel: *Select) !void {
+    for (merge_registers) |ra| {
+        if (!isel.promotion.pinned_value_regs.contains(ra)) _ = try isel.fillMemory(ra);
+    }
+}
+
 fn fillMemory(isel: *Select, dst_ra: Register.Alias) Error!bool {
     const dst_live_vi = isel.live_registers.getPtr(dst_ra);
     const dst_vi = switch (dst_live_vi.*) {
@@ -15092,7 +15111,9 @@ fn merge(
                         assert(actual_vi.* == .free);
                     },
                     .allocating => actual_vi.* = .free,
-                    .free => unreachable,
+                    // A reload for an earlier register spilled the value
+                    // here to use the register as scratch.
+                    .free => {},
                 }
                 try expected_vi.liveIn(isel, ra, expected_live_registers);
             },

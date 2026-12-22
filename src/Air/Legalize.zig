@@ -178,6 +178,9 @@ pub const Feature = enum {
     /// Replace `mul_safe` with an explicit safety check which `call`s the panic function on failure.
     /// Not compatible with `scalarize_mul_safe`.
     expand_mul_safe,
+    /// Replace `mul_safe` of an unsigned integer of at most 64 bits and a constant with a comparison
+    /// to the greatest integer whose product fits, and a `mul_wrap` or `shl`.
+    expand_mul_safe_constant,
 
     /// Replace `div_ceil` with truncating division followed by a remainder based adjustment for integers,
     /// or division followed by ceil for floats.
@@ -539,6 +542,11 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 } else if (l.features.has(.scalarize_mul_safe)) {
                     if (l.typeOf(bin_op.lhs).isVector(zcu)) {
                         continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .bin_op));
+                    }
+                }
+                if (l.features.has(.expand_mul_safe_constant)) {
+                    if (try l.safeMulConstantBlockPayload(inst)) |payload| {
+                        continue :inst l.replaceInst(inst, .block, payload);
                     }
                 }
             },
@@ -2700,6 +2708,63 @@ fn safeArithmeticBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index, overflow_
     try condbr.finish(l);
     return .{ .ty_pl = .{
         .ty = operand_ty,
+        .payload = try l.addBlockBody(main_block.body()),
+    } };
+}
+
+fn safeMulConstantBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!?Air.Inst.Data {
+    const pt = l.pt;
+    const zcu = pt.zcu;
+    const bin_op = l.air_instructions.items(.data)[@backingInt(orig_inst)].bin_op;
+    const ty = l.typeOf(bin_op.lhs);
+    if (ty.zigTypeTag(zcu) != .int) return null;
+    const info = ty.intInfo(zcu);
+    if (info.signedness != .unsigned or info.bits > 64) return null;
+
+    const operand, const constant = if (bin_op.rhs.toInterned()) |rhs|
+        .{ bin_op.lhs, rhs }
+    else if (bin_op.lhs.toInterned()) |lhs|
+        .{ bin_op.rhs, lhs }
+    else
+        return null;
+    if (zcu.intern_pool.isUndef(constant)) return null;
+    const factor = Value.fromInterned(constant).toUnsignedInt(zcu);
+    if (factor == 0) return null;
+
+    // %orig = block({
+    //   %1 = cmp_gt(%x, @max_operand)
+    //   %2 = cond_br(%1, {
+    //     %3 = call(@panic.integerOverflow, [])
+    //     %4 = unreach()
+    //   }, {
+    //     %5 = mul_wrap(%x, @factor), or shl for a power of two
+    //     %6 = br(%orig, %5)
+    //   })
+    // })
+    var inst_buf: [6]Air.Inst.Index = undefined;
+    try l.air_instructions.ensureUnusedCapacity(zcu.gpa, inst_buf.len);
+    var main_block: Block = .init(&inst_buf);
+    if (factor == 1) {
+        main_block.addBr(l, orig_inst, operand);
+        _ = main_block.stealRemainingCapacity();
+    } else {
+        const max = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - info.bits);
+        const max_operand = Air.internedToRef((try pt.intValue(ty, max / factor)).toIntern());
+        const overflows = try main_block.addCmp(l, .gt, operand, max_operand, .{});
+        var condbr: CondBr = .init(l, overflows.toRef(), &main_block, .{ .true = .cold });
+        condbr.then_block = .init(main_block.stealRemainingCapacity());
+        try condbr.then_block.addPanic(l, .integer_overflow);
+        condbr.else_block = .init(condbr.then_block.stealRemainingCapacity());
+        const product = if (std.math.isPowerOfTwo(factor)) product: {
+            const amount = try pt.intValue(try pt.intType(.unsigned, Type.smallestUnsignedBits(info.bits - 1)), std.math.log2_int(u64, factor));
+            break :product condbr.else_block.addBinOp(l, .shl, operand, Air.internedToRef(amount.toIntern()));
+        } else condbr.else_block.addBinOp(l, .mul_wrap, operand, Air.internedToRef(constant));
+        condbr.else_block.addBr(l, orig_inst, product.toRef());
+        _ = condbr.else_block.stealRemainingCapacity();
+        try condbr.finish(l);
+    }
+    return .{ .ty_pl = .{
+        .ty = ty,
         .payload = try l.addBlockBody(main_block.body()),
     } };
 }

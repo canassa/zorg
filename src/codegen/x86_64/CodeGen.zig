@@ -33403,7 +33403,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .div_trunc => |air_tag| {
+            .div_trunc => |air_tag| if (!try cg.airDivPowerOfTwo(inst)) {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 const ty = cg.typeOf(bin_op.lhs);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
@@ -36421,7 +36421,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .div_floor => |air_tag| {
+            .div_floor => |air_tag| if (!try cg.airDivPowerOfTwo(inst)) {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 const ty = cg.typeOf(bin_op.lhs);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
@@ -38113,7 +38113,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .rem, .rem_optimized => |air_tag| {
+            .rem, .rem_optimized => |air_tag| if (!try cg.airDivPowerOfTwo(inst)) {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
@@ -39895,7 +39895,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .mod, .mod_optimized => |air_tag| {
+            .mod, .mod_optimized => |air_tag| if (!try cg.airDivPowerOfTwo(inst)) {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
@@ -176804,6 +176804,35 @@ fn placeDyingArgs(
         }
     }
     return placed_regs;
+}
+
+/// Lowers an unsigned division or remainder by a constant power of two to a shift or a mask.
+/// Returns whether it did.
+fn airDivPowerOfTwo(cg: *CodeGen, inst: Air.Inst.Index) !bool {
+    const zcu = cg.pt.zcu;
+    const bin_op = cg.air.instructions.items(.data)[@backingInt(inst)].bin_op;
+    const ty = cg.typeOf(bin_op.lhs);
+    if (ty.zigTypeTag(zcu) != .int or !ty.isUnsignedInt(zcu) or ty.abiSize(zcu) > 8) return false;
+    const divisor_val: Value = .fromInterned(bin_op.rhs.toInterned() orelse return false);
+    if (divisor_val.isUndef(zcu)) return false;
+    const divisor = divisor_val.toUnsignedInt(zcu);
+    if (!std.math.isPowerOfTwo(divisor) or divisor > 1 << 31) return false;
+
+    try cg.spillEflagsIfOccupied();
+    var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
+    while (try ops[0].toRegClass(true, .general_purpose, cg)) {}
+    const reg = ops[0].tracking(cg).short.register;
+    switch (cg.air.instructions.items(.tag)[@backingInt(inst)]) {
+        else => unreachable,
+        .div_trunc, .div_floor => if (divisor != 1) try cg.asmRegisterImmediate(
+            .{ ._r, .sh },
+            registerAlias(reg, @intCast(ty.abiSize(zcu))),
+            .u(std.math.log2_int(u64, divisor)),
+        ),
+        .rem, .mod => try cg.asmRegisterImmediate(.{ ._, .@"and" }, reg.to32(), .u(divisor - 1)),
+    }
+    try ops[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
+    return true;
 }
 
 fn genCall(cg: *CodeGen, info: union(enum) {

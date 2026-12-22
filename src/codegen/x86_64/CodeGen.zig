@@ -181629,6 +181629,20 @@ fn airAtomicStore(self: *CodeGen, inst: Air.Inst.Index, order: std.lang.AtomicOr
     return self.finishAir(inst, result, .{ bin_op.lhs, bin_op.rhs, .none });
 }
 
+/// The byte that repeats in all `abi_size` bytes of a value in memory, if it is known.
+fn repeatedByte(value: MCValue, abi_size: u31) ?u8 {
+    switch (value) {
+        .undef => return 0xaa,
+        .immediate => |imm| {
+            if (abi_size > 8) return null;
+            const byte: u8 = @truncate(imm);
+            for (1..abi_size) |index| if (@as(u8, @truncate(imm >> @intCast(8 * index))) != byte) return null;
+            return byte;
+        },
+        else => return null,
+    }
+}
+
 fn airMemset(self: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
     const pt = self.pt;
     const zcu = pt.zcu;
@@ -181695,9 +181709,20 @@ fn airMemset(self: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
             try self.genInlineMemset(dst_ptr, src_val, len, .{ .safety = safety });
             break :result;
         }
-        if (src_val == .undef and len == .immediate) {
-            // Every byte is the same.
-            try self.genInlineMemset(dst_ptr, src_val, .{ .immediate = elem_abi_size * len.immediate }, .{ .safety = safety });
+        if (repeatedByte(src_val, elem_abi_size)) |byte| {
+            const byte_len: MCValue = switch (len) {
+                .immediate => |len_imm| .{ .immediate = elem_abi_size * len_imm },
+                else => byte_len: {
+                    const reg = try self.register_manager.allocReg(null, abi.RegisterClass.gp);
+                    try self.spillEflagsIfOccupied();
+                    try self.genSetReg(reg, .usize, len, .{});
+                    try self.asmRegisterRegisterImmediate(.{ .i_, .mul }, reg, reg, .u(elem_abi_size));
+                    break :byte_len .{ .register = reg };
+                },
+            };
+            const byte_len_lock = if (byte_len.getReg()) |reg| self.register_manager.lockReg(reg) else null;
+            defer if (byte_len_lock) |lock| self.register_manager.unlockReg(lock);
+            try self.genInlineMemset(dst_ptr, .{ .immediate = byte }, byte_len, .{ .safety = safety });
             break :result;
         }
 

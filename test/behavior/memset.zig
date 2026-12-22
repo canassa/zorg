@@ -393,3 +393,72 @@ test "@memset of an empty slice keeps the values around it" {
     try expect(memsetWithLiveValues(buf[0..len], 9, &values) == 661);
     try expect(buf[0] == 9 and buf[1] == 9 and buf[2] == 9);
 }
+
+test "@memset slices to values whose bytes are all the same" {
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn fill(comptime T: type, comptime value: T, slice: []T) void {
+            @memset(slice, value);
+        }
+        fn check(comptime T: type, comptime value: T, before: T) !void {
+            var array: [35]T = undefined;
+            for (0..34) |len| {
+                @memset(&array, before);
+                fill(T, value, array[1..][0..len]);
+                try expect(array[0] == before);
+                for (array[1..][0..len]) |elem| try expect(elem == value);
+                for (array[1 + len ..]) |elem| try expect(elem == before);
+            }
+        }
+    };
+    try S.check(u8, 7, 1);
+    try S.check(u16, 0, 0x1234);
+    try S.check(u16, 0x7171, 0x1234);
+    try S.check(i16, -1, 0x1234);
+    try S.check(i16, 0xab, 0x1234);
+    try S.check(u31, 0, 0x12345678);
+    try S.check(u32, 0x01010101, 0);
+    try S.check(u32, 0x01010102, 0);
+    try S.check(u32, 0x01000101, 0);
+    try S.check(i32, -1, 0);
+    try S.check(f32, 0, 1.5);
+    try S.check(u33, 0, 1);
+    try S.check(u64, 0, 0x123456789abcdef0);
+    try S.check(u64, 0xffffffff, 0);
+    try S.check(i64, -1, 0);
+    try S.check(?*u8, null, @ptrFromInt(0x1000));
+    try S.check(u128, 0, 1);
+    try S.check(u128, 0x0101010101010101, 1);
+}
+
+test "@memset slices to undefined" {
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn fill(comptime T: type, slice: []T) void {
+            @memset(slice, undefined);
+        }
+        fn check(comptime T: type) !void {
+            var bytes: [20 * @sizeOf(T)]u8 align(@alignOf(T)) = undefined;
+            const array: *[20]T = @ptrCast(&bytes);
+            for (0..19) |len| {
+                @memset(&bytes, 0x11);
+                fill(T, array[1..][0..len]);
+                for (bytes[0..@sizeOf(T)]) |byte| try expect(byte == 0x11);
+                const filled = bytes[@sizeOf(T)..][0 .. len * @sizeOf(T)];
+                if (builtin.mode == .debug or builtin.mode == .safe)
+                    for (filled) |byte| try expect(byte == 0xaa);
+                for (bytes[(1 + len) * @sizeOf(T) ..]) |byte| try expect(byte == 0x11);
+            }
+        }
+    };
+    try S.check(u8);
+    try S.check(u32);
+    try S.check([3]u8);
+    try S.check([4]u64);
+    try S.check(extern struct { a: u8, b: u64 });
+    try S.check(struct { a: [100]u8, b: u32 });
+}

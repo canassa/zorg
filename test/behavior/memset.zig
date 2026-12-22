@@ -364,3 +364,32 @@ test "@memset an array field with every register in use" {
     try expect(S.fill(1, &holder, 1, &values) == 12);
     try expect(holder.array[0] == 1 and holder.array[1] == 1 and holder.array[2] == 1);
 }
+
+noinline fn memsetWithLiveValues(items: []u32, fill: u32, p: *const [9]u64) u64 {
+    const a = p[0];
+    const b = p[1];
+    const c = p[2];
+    const d = p[3];
+    const e = p[4];
+    const f = p[5];
+    const g = p[6];
+    const h = p[7];
+    const i = p[8];
+    @memset(items, fill);
+    return a +% b *% 3 +% c *% 5 +% d *% 7 +% e *% 11 +% f *% 13 +% g *% 17 +% h *% 19 +% i *% 23;
+}
+
+test "@memset of an empty slice keeps the values around it" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    var buf: [3]u32 = @splat(0);
+    var len: usize = 0;
+    _ = &len;
+    const values: [9]u64 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    try expect(memsetWithLiveValues(buf[0..len], 9, &values) == 661);
+    len = 3;
+    try expect(memsetWithLiveValues(buf[0..len], 9, &values) == 661);
+    try expect(buf[0] == 9 and buf[1] == 9 and buf[2] == 9);
+}

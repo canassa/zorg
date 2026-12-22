@@ -181413,6 +181413,10 @@ fn airMemset(self: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
 
                 try self.spillEflagsIfOccupied();
                 try self.genSetReg(len_reg, .usize, len, .{});
+                // Make room for the registers allocated below now: a value spilled after the jump
+                // would not be in its slot when the length is zero.
+                _ = try self.register_manager.allocRegs(2, @splat(null), abi.RegisterClass.gp);
+                _ = try self.register_manager.allocReg(null, abi.RegisterClass.sse);
                 try self.asmRegisterRegister(.{ ._, .@"test" }, len_reg, len_reg);
 
                 const skip_reloc = try self.asmJccReloc(.z, undefined);

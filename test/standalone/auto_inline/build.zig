@@ -1,0 +1,41 @@
+const std = @import("std");
+
+/// `-fauto-inline` and `-fno-auto-inline` change which calls the self-hosted backends inline.
+pub fn build(b: *std.Build) void {
+    const test_step = b.step("test", "Test the program");
+    b.default_step = test_step;
+
+    const target = b.graph.host;
+    switch (target.result.cpu.arch) {
+        .x86_64, .aarch64 => {},
+        else => return,
+    }
+    if (target.result.ofmt != .elf) return;
+
+    for ([_]struct { std.builtin.Optimize, ?bool, bool }{
+        .{ .debug, null, false },
+        .{ .debug, true, true },
+        .{ .debug, false, false },
+        .{ .safe, null, true },
+        .{ .safe, true, true },
+        .{ .safe, false, false },
+    }) |case| for ([_]bool{ false, true }) |strip| {
+        const optimize, const auto_inline, const expect_inlined = case;
+        const exe = b.addExecutable(.{
+            .name = "main",
+            .use_llvm = false,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("main.zig"),
+                .optimize = optimize,
+                .target = target,
+                .strip = strip,
+            }),
+        });
+        exe.auto_inline = auto_inline;
+
+        const run = b.addRunArtifact(exe);
+        run.addArg(if (expect_inlined) "inlined" else "called");
+        run.expectExitCode(0);
+        test_step.dependOn(&run.step);
+    };
+}

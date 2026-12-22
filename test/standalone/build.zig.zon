@@ -135,6 +135,9 @@
         .issue_12706 = .{
             .path = "issue_12706",
         },
+        .auto_inline = .{
+            .path = "auto_inline",
+        },
         .strip_empty_loop = .{
             .path = "strip_empty_loop",
         },

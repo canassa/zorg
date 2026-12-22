@@ -1,0 +1,165 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn p(comptime fmt: []const u8, args: anytype) void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt ++ "\n", args) catch {};
+}
+pub fn main() void {
+    @import("const_to_var.zig").go();
+    @import("const_to_var3.zig").go();
+    @import("var_align.zig").go();
+    @import("var_align_infer.zig").go();
+    @import("threadlocal.zig").go();
+}
+#}
+
+#write const_to_var.zig {
+const p = @import("main.zig").p;
+var x = @as(u32, 5);
+fn r() u32 { return x; }
+pub fn go() void { @constCast(&x).* = if (@typeInfo(@TypeOf(&x)).pointer.attrs.@"const") 5 else 6; p("{d}", .{r()}); }
+#}
+
+#write const_to_var3.zig {
+const p = @import("main.zig").p;
+const x = @as(u32, 5);
+fn r() u32 { return x; }
+pub fn go() void {  p("{d}", .{r()}); }
+#}
+
+#write var_align.zig {
+const p = @import("main.zig").p;
+var pad: u8 = 1;
+var x: u8 align(16) = 5;
+fn r() usize { return @alignOf(@TypeOf(x)) * 0 + @typeInfo(@TypeOf(&x)).pointer.attrs.@"align".?; }
+pub fn go() void { pad += 1; p("{d} {d} {d}", .{r(), @intFromPtr(&x) % 16, x}); }
+#}
+
+#write var_align_infer.zig {
+const p = @import("main.zig").p;
+const AL = 16;
+var x align(AL) = @as(u8, 5);
+fn r() usize { return @typeInfo(@TypeOf(&x)).pointer.attrs.@"align".?; }
+pub fn go() void { p("{d} {d} {d}", .{r(), @intFromPtr(&x) % AL, x}); }
+#}
+
+#write threadlocal.zig {
+const std = @import("std");
+const p = @import("main.zig").p;
+threadlocal var x: u32 = 5;
+fn r() *u32 { return &x; }
+pub fn go() void { r().* += 1; const t = std.Thread.spawn(.{}, th, .{}) catch unreachable; t.join(); p("{d}", .{r().*}); }
+fn th() void { r().* += 10; }
+#}
+
+#update
+#check stdout {
+6
+5
+16 0 5
+16 0 5
+6
+#}
+
+#write const_to_var.zig {
+const p = @import("main.zig").p;
+const x = @as(u32, 5);
+fn r() u32 { return x; }
+pub fn go() void { @constCast(&x).* = if (@typeInfo(@TypeOf(&x)).pointer.attrs.@"const") 5 else 6; p("{d}", .{r()}); }
+#}
+
+#write const_to_var3.zig {
+const p = @import("main.zig").p;
+var x = @as(u32, 5);
+fn r() u32 { return x; }
+pub fn go() void { x = 8; p("{d}", .{r()}); }
+#}
+
+#write var_align.zig {
+const p = @import("main.zig").p;
+var pad: u8 = 1;
+var x: u8 align(64) = 5;
+fn r() usize { return @alignOf(@TypeOf(x)) * 0 + @typeInfo(@TypeOf(&x)).pointer.attrs.@"align".?; }
+pub fn go() void { pad += 1; p("{d} {d} {d}", .{r(), @intFromPtr(&x) % 64, x}); }
+#}
+
+#write var_align_infer.zig {
+const p = @import("main.zig").p;
+const AL = 64;
+var x align(AL) = @as(u8, 5);
+fn r() usize { return @typeInfo(@TypeOf(&x)).pointer.attrs.@"align".?; }
+pub fn go() void { p("{d} {d} {d}", .{r(), @intFromPtr(&x) % AL, x}); }
+#}
+
+#write threadlocal.zig {
+const std = @import("std");
+const p = @import("main.zig").p;
+ var x: u32 = 5;
+fn r() *u32 { return &x; }
+pub fn go() void { r().* += 1; const t = std.Thread.spawn(.{}, th, .{}) catch unreachable; t.join(); p("{d}", .{r().*}); }
+fn th() void { r().* += 10; }
+#}
+
+#update {
+change#}
+#check stdout {
+5
+8
+64 0 5
+64 0 5
+16
+#}
+
+#write const_to_var.zig {
+const p = @import("main.zig").p;
+var x = @as(u32, 5);
+fn r() u32 { return x; }
+pub fn go() void { @constCast(&x).* = if (@typeInfo(@TypeOf(&x)).pointer.attrs.@"const") 5 else 6; p("{d}", .{r()}); }
+#}
+
+#write const_to_var3.zig {
+const p = @import("main.zig").p;
+const x = @as(u32, 5);
+fn r() u32 { return x; }
+pub fn go() void {  p("{d}", .{r()}); }
+#}
+
+#write var_align.zig {
+const p = @import("main.zig").p;
+var pad: u8 = 1;
+var x: u8 align(32) = 5;
+fn r() usize { return @alignOf(@TypeOf(x)) * 0 + @typeInfo(@TypeOf(&x)).pointer.attrs.@"align".?; }
+pub fn go() void { pad += 1; p("{d} {d} {d}", .{r(), @intFromPtr(&x) % 32, x}); }
+#}
+
+#write var_align_infer.zig {
+const p = @import("main.zig").p;
+const AL = 4096;
+var x align(AL) = @as(u8, 5);
+fn r() usize { return @typeInfo(@TypeOf(&x)).pointer.attrs.@"align".?; }
+pub fn go() void { p("{d} {d} {d}", .{r(), @intFromPtr(&x) % AL, x}); }
+#}
+
+#write threadlocal.zig {
+const std = @import("std");
+const p = @import("main.zig").p;
+threadlocal var x: u32 = 5;
+fn r() *u32 { return &x; }
+pub fn go() void { r().* += 1; const t = std.Thread.spawn(.{}, th, .{}) catch unreachable; t.join(); p("{d}", .{r().*}); }
+fn th() void { r().* += 10; }
+#}
+
+#update {
+change again#}
+#check stdout {
+6
+5
+32 0 5
+4096 0 5
+6
+#}

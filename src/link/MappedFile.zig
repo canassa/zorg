@@ -647,7 +647,7 @@ pub const Node = extern struct {
         pub fn delete(ni: Node.Index, gpa: Allocator, mf: *MappedFile) Allocator.Error!void {
             const node = ni.get(mf);
             assert(node.first == .none and node.last == .none); // has children
-            mf.removeNodesFromChildList(gpa, ni, ni);
+            try mf.removeNodesFromChildList(gpa, ni, ni);
             const updated = node.flags.moved or node.flags.resized or node.flags.next_moved;
             node.* = undefined;
             node.next = ni.toOptional();

@@ -1883,6 +1883,17 @@ fn analyzeNavVal(
         }
     }
 
+    const new_resolved: InternPool.Nav.Resolved = .{
+        .type = nav_ty.toIntern(),
+        .@"align" = modifiers.@"align",
+        .@"linksection" = modifiers.@"linksection",
+        .@"addrspace" = modifiers.@"addrspace",
+        .@"const" = is_const,
+        .@"threadlocal" = zir_decl.is_threadlocal,
+        .is_extern_decl = zir_decl.linkage == .@"extern",
+        .value = nav_val.toIntern(),
+    };
+
     // We're about to resolve the value of the Nav. This causes the information about what the value
     // was last update to be lost; therefore, if the `nav_ty` is currently out of date, it would
     // incorrectly think it was unchanged when eventually analyzed. To avoid this, we need to detect
@@ -1901,8 +1912,9 @@ fn analyzeNavVal(
         }
         const type_outdated: bool = type_outdated: {
             if (prev_type_failed) break :type_outdated true;
-            const r = old_nav.resolved orelse break :type_outdated true;
-            break :type_outdated r.type != nav_ty.toIntern();
+            var r = old_nav.resolved orelse break :type_outdated true;
+            r.value = new_resolved.value;
+            break :type_outdated !std.meta.eql(r, new_resolved);
         };
         if (type_outdated) {
             try zcu.markDependeeOutdated(.marked_po, .{ .nav_ty = nav_id });
@@ -1910,16 +1922,7 @@ fn analyzeNavVal(
             try zcu.markPoDependeeUpToDate(.{ .nav_ty = nav_id });
         }
     }
-    ip.resolveNav(io, nav_id, .{
-        .type = nav_ty.toIntern(),
-        .@"align" = modifiers.@"align",
-        .@"linksection" = modifiers.@"linksection",
-        .@"addrspace" = modifiers.@"addrspace",
-        .@"const" = is_const,
-        .@"threadlocal" = zir_decl.is_threadlocal,
-        .is_extern_decl = zir_decl.linkage == .@"extern",
-        .value = nav_val.toIntern(),
-    });
+    ip.resolveNav(io, nav_id, new_resolved);
 
     if (zir_decl.linkage == .@"export") {
         const export_src = block.src(.{ .token_offset = @fromBackingInt(@intCast(@intFromBool(zir_decl.is_pub))) });
@@ -1943,8 +1946,9 @@ fn analyzeNavVal(
         try zcu.ensureFuncBodyAnalysisQueued(nav_val.toIntern());
     }
 
+    // How the value may be used also depends on the other fields, for example on `const`.
     return if (old_nav.resolved) |old_resolved| .{
-        .val_changed = old_resolved.value != nav_val.toIntern(),
+        .val_changed = !std.meta.eql(old_resolved, new_resolved),
     } else .{
         .val_changed = true,
     };

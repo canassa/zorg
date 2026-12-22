@@ -11,6 +11,7 @@ const Writer = std.Io.Writer;
 const Air = @import("../../Air.zig");
 const Allocator = std.mem.Allocator;
 const Emit = @import("Emit.zig");
+const Jumps = @import("Jumps.zig");
 const Lower = @import("Lower.zig");
 const Mir = @import("Mir.zig");
 const Promotion = @import("Promotion.zig");
@@ -1119,6 +1120,10 @@ fn generateInner(
     };
 
     if (!mod.strip) _ = try function.asmPseudo(.pseudo_dbg_end_none);
+
+    // Inline assembly can refer to its labels in other ways than by jumps.
+    if (std.mem.findScalar(Air.Inst.Tag, function.air.instructions.items(.tag), .assembly) == null)
+        Jumps.simplify(function.mir_instructions.slice(), function.mir_table.items);
 
     try function.mir_extra.shrinkToLen(gpa);
     try function.mir_string_bytes.shrinkToLen(gpa);

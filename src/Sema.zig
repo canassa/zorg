@@ -15955,7 +15955,10 @@ fn zirClosureGet(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstDat
             try sema.declareValueLayoutDependencies(index, src);
             return Air.internedToRef(index);
         },
-        .runtime => |index| index,
+        .runtime => |index| ty: {
+            try sema.declareValueLayoutDependencies(index, src);
+            break :ty index;
+        },
         .nav_val => |nav| return sema.analyzeNavVal(block, src, nav),
         .nav_ref => |nav| return sema.analyzeNavRef(block, src, nav),
     };
@@ -31068,11 +31071,13 @@ fn analyzeNavRefInner(sema: *Sema, block: *Block, src: LazySrcLoc, orig_nav_inde
 
     const nav_resolved = ip.getNav(nav_index).resolved.?;
 
-    if (!is_ref) {
+    if (!is_ref or ip.zigTypeTag(nav_resolved.type) == .@"fn") {
+        // A function with a comptime-only type is not referenced, and has no address.
         try sema.declareValueLayoutDependencies(nav_resolved.value, src);
-    } else if (zcu.comp.config.incremental and ip.zigTypeTag(nav_resolved.type) != .@"fn") {
+    } else if (zcu.comp.config.incremental) {
         // Whether the type has runtime bits decides how the pointer is lowered.
         try sema.ensureLayoutResolved(.fromInterned(nav_resolved.type), src, .constant);
+        try sema.declareValueLayoutDependencies(nav_resolved.type, src);
     }
 
     const is_runtime: bool = runtime: {

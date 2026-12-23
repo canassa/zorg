@@ -1,0 +1,156 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const p = @import("ptrs.zig");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+/// Compares the bytes of a constant, read from memory, with an address known at runtime.
+noinline fn check(name: []const u8, ptr: anytype, want: *const u8) void {
+    const v: *const volatile @TypeOf(ptr.*) = ptr;
+    const x = v.*;
+    const got = switch (@typeInfo(@TypeOf(x)).pointer.size) {
+        .slice => @intFromPtr(x.ptr),
+        else => @intFromPtr(x),
+    };
+    if (got != @intFromPtr(want)) print("{s} is stale\n", .{name});
+}
+fn print(comptime fmt: []const u8, args: anytype) void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt, args) catch {};
+}
+
+pub fn main() void {
+    const s = @import("state.zig").get();
+    check("slice_of_slice", &p.slice_of_slice, &s.b[1]);
+    check("slice_of_slice_of_slice", &p.slice_of_slice_of_slice, &s.b[2]);
+    check("elem_of_slice", &p.elem_of_slice, &s.b[2]);
+    check("field_of_nested", &p.field_of_nested, &s.nested.y[0]);
+    check("elem_of_nested", &p.elem_of_nested, &s.nested.y[1]);
+    check("table", &p.table[1], &s.b[1]);
+    check("with_default", &p.with_default.a, &s.b[1]);
+    check("through_ptr", &p.through_ptr, &s.b[2]);
+    check("anon", p.anon(), &s.b[1]);
+    check("arg_result", &p.arg_result, &s.b[1]);
+    check("tuple_field", &p.tuple_field, &s.b[1]);
+    check("tuple_type", &p.tupleType(), &s.b[1]);
+    check("anon_field", &p.anon_field, &s.b[1]);
+    check("anon_type", &p.anonType(), &s.b[0]);
+    check("reified_default", &p.reified_default, &s.b[0]);
+    check("sentinel", &p.sentinel(), &s.b[2]);
+    print("checked\n", .{});
+}
+#}
+
+#write ptrs.zig {
+const state = &@import("state.zig").state;
+
+const b: []u8 = &state.b;
+const nested = &state.nested;
+
+pub const slice_of_slice = b[1..];
+pub const slice_of_slice_of_slice = slice_of_slice[1..];
+pub const elem_of_slice = &b[2];
+pub const field_of_nested = &nested.y;
+const nested_y = &nested.y;
+pub const elem_of_nested = &nested_y[1];
+pub const table: [2][]u8 = .{ b[2..], b[1..] };
+const Default = struct { a: []u8 = b[1..] };
+pub const with_default: Default = .{};
+const ptr_to_b = &b;
+pub const through_ptr = ptr_to_b.*[2..];
+pub fn anon() *const []u8 {
+    return &b[1..];
+}
+fn from(comptime s: *const []u8) *u8 {
+    return &s.*[1];
+}
+pub const arg_result = from(&b);
+
+// These constants are part of a type.
+const tuple = .{ b, 1 };
+pub const tuple_field = tuple[0][1..];
+var tuple_var: @TypeOf(tuple) = undefined;
+pub noinline fn tupleType() []u8 {
+    return tuple_var[0][1..];
+}
+const anon_struct = .{ .ptr = &b[0], .slice = b };
+pub const anon_field = anon_struct.slice[1..];
+pub noinline fn anonType() *u8 {
+    return anon_struct.ptr;
+}
+const Reified = @Struct(.auto, null, &.{"x"}, &.{*u8}, &.{.{ .default_value_ptr = @ptrCast(&anon_struct.ptr) }});
+pub const reified_default = (Reified{}).x;
+const terminated: [1:&b[2]]*u8 = .{&b[0]};
+const terminated_slice: [:&b[2]]const *u8 = &terminated;
+pub noinline fn sentinel() *u8 {
+    return terminated_slice[terminated_slice.len];
+}
+#}
+
+#write state.zig {
+const State = struct { a: u8, b: [3]u8, nested: struct { x: u8, y: [2]u8 } };
+pub var state: State = undefined;
+pub noinline fn get() *State {
+    return &state;
+}
+#}
+#update {
+initial version#}
+#check stdout {
+checked
+#}
+
+#write state.zig {
+const State = struct { a: [4]u64, b: [3]u8, nested: struct { x: [4]u64, y: [2]u8 } };
+pub var state: State = undefined;
+pub noinline fn get() *State {
+    return &state;
+}
+#}
+#update {
+larger field#}
+#check stdout {
+checked
+#}
+
+#write state.zig {
+const State = struct { a: u16, b: [3]u8, nested: struct { x: u16, y: [2]u8 } };
+pub var state: State = undefined;
+pub noinline fn get() *State {
+    return &state;
+}
+#}
+#update {
+smaller field#}
+#check stdout {
+checked
+#}
+
+#write state.zig {
+const State = struct { front: u64, a: u8, b: [3]u8, nested: struct { x: u8, y: [2]u8 } };
+pub var state: State = undefined;
+pub noinline fn get() *State {
+    return &state;
+}
+#}
+#update {
+new first field#}
+#check stdout {
+checked
+#}
+
+#write state.zig {
+const State = struct { a: u8, b: [3]u8, nested: struct { x: u8, y: [2]u8 } };
+pub var state: State = undefined;
+pub noinline fn get() *State {
+    return &state;
+}
+#}
+#update {
+back to the initial version#}
+#check stdout {
+checked
+#}

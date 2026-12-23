@@ -11,15 +11,26 @@
 /// whether to visit that one too: constants can share the ones they point to, so a walk which does not
 /// remember them can take exponential time.
 /// Types nested in a container are not visited, because its layout already depends on theirs.
-/// `val` may be a type, in which case only the comptime-known fields of tuple types matter.
+/// `val` may be a type, in which case only the values in it matter: comptime-known fields of tuple
+/// types and sentinels.
 pub fn visit(ip: *const InternPool, val: InternPool.Index, visitor: anytype) @TypeOf(visitor).Error!void {
     if (val == .none) return;
     switch (ip.indexToKey(val)) {
         // Types
-        .array_type => |array| try visit(ip, array.child, visitor),
+        .array_type => |array| {
+            try visit(ip, array.child, visitor);
+            try visit(ip, array.sentinel, visitor);
+        },
         .opt_type => |child| try visit(ip, child, visitor),
         .error_union_type => |eu| try visit(ip, eu.payload_type, visitor),
-        .ptr_type => |ptr| try visit(ip, ptr.child, visitor),
+        .ptr_type => |ptr| {
+            try visit(ip, ptr.child, visitor);
+            try visit(ip, ptr.sentinel, visitor);
+        },
+        .func_type => |func| {
+            for (func.param_types.get(ip)) |param_ty| try visit(ip, param_ty, visitor);
+            try visit(ip, func.return_type, visitor);
+        },
         .tuple_type => |tuple| {
             for (tuple.types.get(ip)) |field_ty| try visit(ip, field_ty, visitor);
             for (tuple.values.get(ip)) |field_val| try visit(ip, field_val, visitor);
@@ -49,6 +60,10 @@ pub fn visit(ip: *const InternPool, val: InternPool.Index, visitor: anytype) @Ty
             .bytes => {},
             .elems, .repeated_elem => {
                 try visitType(ip, aggregate.ty, visitor);
+                switch (ip.indexToKey(aggregate.ty)) {
+                    .array_type => |array| try visit(ip, array.sentinel, visitor),
+                    else => {},
+                }
                 for (aggregate.storage.values()) |elem| {
                     // Usually, all elements of an array are integers or floats.
                     switch (ip.indexToKey(elem)) {
@@ -61,6 +76,8 @@ pub fn visit(ip: *const InternPool, val: InternPool.Index, visitor: anytype) @Ty
                 }
             },
         },
+        .func => |func| try visitType(ip, func.ty, visitor),
+        .@"extern" => |@"extern"| try visitType(ip, @"extern".ty, visitor),
         .ptr => |ptr| switch (ptr.base_addr) {
             .int, .comptime_alloc, .comptime_field => {},
             // A pointer to something with no runtime bits is a constant.
@@ -85,7 +102,8 @@ fn visitBase(ip: *const InternPool, base: InternPool.Index, visitor: anytype) @T
     try visit(ip, base, visitor);
 }
 
-/// Visits the containers which decide the size and alignment of `ty`.
+/// Visits the containers which decide the size and alignment of `ty`, or whether a function of this
+/// type exists at runtime.
 fn visitType(ip: *const InternPool, ty: InternPool.Index, visitor: anytype) @TypeOf(visitor).Error!void {
     switch (ip.indexToKey(ty)) {
         .struct_type, .union_type, .enum_type => try visitor.container(ty),
@@ -95,6 +113,10 @@ fn visitType(ip: *const InternPool, ty: InternPool.Index, visitor: anytype) @Typ
         .error_union_type => |eu| try visitType(ip, eu.payload_type, visitor),
         .tuple_type => |tuple| for (tuple.types.get(ip)) |field_ty| {
             try visitType(ip, field_ty, visitor);
+        },
+        .func_type => |func| {
+            for (func.param_types.get(ip)) |param_ty| try visitType(ip, param_ty, visitor);
+            try visitType(ip, func.return_type, visitor);
         },
         else => {},
     }
@@ -271,7 +293,11 @@ pub const Cache = struct {
 
         var found: Set = .empty;
         defer found.deinit(gpa);
-        try visit(ip, val, Collect{ .cache = cache, .gpa = gpa, .ip = ip, .found = &found });
+        const collect: Collect = .{ .cache = cache, .gpa = gpa, .ip = ip, .found = &found };
+        try visit(ip, val, collect);
+        // Values in its type can be used through `val` too.
+        const ty = ip.typeOf(val);
+        if (ty != .type_type) try visit(ip, ty, collect);
 
         const range: Range = .{
             .start = @intCast(cache.containers.items.len),

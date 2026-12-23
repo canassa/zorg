@@ -464,3 +464,198 @@ test "integer constants as sse register asm inputs" {
     try S.check(i64, -1);
     try S.check(i64, -2);
 }
+
+test "clobbered registers are not used for class operands (x86_64)" {
+    if (builtin.target.cpu.arch != .x86_64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
+
+    const S = struct {
+        noinline fn output() u64 {
+            return asm volatile (
+                \\ movq $777, %[r]
+                \\ movq $0, %%rax
+                \\ movq $0, %%rcx
+                \\ movq $0, %%rdx
+                : [r] "=r" (-> u64),
+                :
+                : .{ .rax = true, .rcx = true, .rdx = true });
+        }
+        noinline fn subRegister() u64 {
+            return asm volatile (
+                \\ movq $777, %[r]
+                \\ movb $0, %%al
+                \\ movl $0, %%ecx
+                \\ movw $0, %%dx
+                : [r] "=r" (-> u64),
+                :
+                : .{ .al = true, .ecx = true, .dx = true });
+        }
+        noinline fn input(a: u64, b: u64) u64 {
+            // Both parameters arrive in a clobbered register, and they are needed after it.
+            const r = asm volatile (
+                \\ movq $0, %%rdi
+                \\ movq $0, %%rsi
+                \\ movq $0, %%rcx
+                \\ movq $0, %%rdx
+                \\ movq %[a], %[r]
+                \\ addq %[b], %[r]
+                : [r] "=&r" (-> u64),
+                : [a] "r" (a),
+                  [b] "r" (b),
+                : .{ .rdi = true, .rsi = true, .rcx = true, .rdx = true });
+            return r +% a *% 1000 +% b *% 1000000;
+        }
+        noinline fn inputOutput(a: u64) u64 {
+            var v = a;
+            asm volatile (
+                \\ movq $0, %%rax
+                \\ movq $0, %%rdi
+                \\ addq $1, %[v]
+                : [v] "+r" (v),
+                :
+                : .{ .rax = true, .rdi = true });
+            return v;
+        }
+        noinline fn tied(a: u64) u64 {
+            return asm volatile (
+                \\ movq $0, %%rax
+                \\ movq $0, %%rdi
+                \\ addq $1, %[r]
+                : [r] "=r" (-> u64),
+                : [a] "0" (a),
+                : .{ .rax = true, .rdi = true });
+        }
+        noinline fn oneLeft(a: u64) u64 {
+            return asm volatile (
+                \\ movq $0, %%rax
+                \\ movq $0, %%rdi
+                \\ movq $0, %%r14
+                \\ addq $1, %[r]
+                : [r] "=r" (-> u64),
+                : [a] "0" (a),
+                : .{ .rax = true, .rcx = true, .rdx = true, .rbx = true, .rsi = true, .rdi = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .r12 = true, .r13 = true, .r14 = true });
+        }
+        noinline fn sse(a: f64) f64 {
+            var v = a;
+            asm volatile (
+                \\ xorps %%xmm0, %%xmm0
+                \\ xorps %%xmm1, %%xmm1
+                \\ addsd %[v], %[v]
+                : [v] "+x" (v),
+                :
+                : .{ .xmm0 = true, .ymm1 = true });
+            return v;
+        }
+        noinline fn named(a: u64) u64 {
+            return asm volatile (
+                \\ movq %%rdi, %%rcx
+                : [r] "={rcx}" (-> u64),
+                : [a] "{rdi}" (a),
+                : .{ .rcx = true, .edi = true });
+        }
+    };
+    try expectEqual(777, S.output());
+    try expectEqual(777, S.subRegister());
+    try expectEqual(5007012, S.input(7, 5));
+    try expectEqual(778, S.inputOutput(777));
+    try expectEqual(778, S.tied(777));
+    try expectEqual(778, S.oneLeft(777));
+    try expectEqual(3.0, S.sse(1.5));
+    try expectEqual(777, S.named(777));
+}
+
+test "class operands next to operands in named registers (x86_64)" {
+    if (builtin.target.cpu.arch != .x86_64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
+
+    const S = struct {
+        noinline fn raxOutputs() u64 {
+            var x: u64 = 0;
+            var y: u64 = 0;
+            asm volatile (
+                \\ movq $1, %[x]
+                \\ movq $2, %[y]
+                : [x] "=r" (x),
+                  [y] "={rax}" (y),
+            );
+            return x * 10 + y;
+        }
+        noinline fn raxInputs(a: u64, b: u64) u64 {
+            return asm volatile (
+                \\ movq %[a], %[r]
+                \\ subq %[b], %[r]
+                : [r] "=&r" (-> u64),
+                : [a] "r" (a),
+                  [b] "{rax}" (b),
+            );
+        }
+        noinline fn rcxOutputs() u64 {
+            var x: u64 = 0;
+            var y: u64 = 0;
+            asm volatile (
+                \\ movq $1, %[x]
+                \\ movq $2, %[y]
+                : [x] "=r" (x),
+                  [y] "={rcx}" (y),
+            );
+            return x * 10 + y;
+        }
+        noinline fn rcxInputs(a: u64, b: u64) u64 {
+            return asm volatile (
+                \\ movq %[a], %[r]
+                \\ subq %[b], %[r]
+                : [r] "=&r" (-> u64),
+                : [a] "r" (a),
+                  [b] "{rcx}" (b),
+            );
+        }
+        noinline fn rdxOutputs() u64 {
+            var x: u64 = 0;
+            var y: u64 = 0;
+            asm volatile (
+                \\ movq $1, %[x]
+                \\ movq $2, %[y]
+                : [x] "=r" (x),
+                  [y] "={rdx}" (y),
+            );
+            return x * 10 + y;
+        }
+        noinline fn rdxInputs(a: u64, b: u64) u64 {
+            return asm volatile (
+                \\ movq %[a], %[r]
+                \\ subq %[b], %[r]
+                : [r] "=&r" (-> u64),
+                : [a] "r" (a),
+                  [b] "{rdx}" (b),
+            );
+        }
+        noinline fn rdiOutputs() u64 {
+            var x: u64 = 0;
+            var y: u64 = 0;
+            asm volatile (
+                \\ movq $1, %[x]
+                \\ movq $2, %[y]
+                : [x] "=r" (x),
+                  [y] "={rdi}" (y),
+            );
+            return x * 10 + y;
+        }
+        noinline fn rdiInputs(a: u64, b: u64) u64 {
+            return asm volatile (
+                \\ movq %[a], %[r]
+                \\ subq %[b], %[r]
+                : [r] "=&r" (-> u64),
+                : [a] "r" (a),
+                  [b] "{rdi}" (b),
+            );
+        }
+    };
+    try expectEqual(12, S.raxOutputs());
+    try expectEqual(9, S.raxInputs(14, 5));
+    try expectEqual(12, S.rcxOutputs());
+    try expectEqual(9, S.rcxInputs(14, 5));
+    try expectEqual(12, S.rdxOutputs());
+    try expectEqual(9, S.rdxInputs(14, 5));
+    try expectEqual(12, S.rdiOutputs());
+    try expectEqual(9, S.rdiInputs(14, 5));
+}

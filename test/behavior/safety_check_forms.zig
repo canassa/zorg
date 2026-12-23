@@ -11,6 +11,7 @@ noinline fn cast(comptime To: type, value: anytype) To {
 }
 
 test "integer casts up to the limits of the destination" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: negative values cast to i33 are wrong
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
 

@@ -1083,7 +1083,9 @@ pub const Index = enum(u32) {
                     assert(first_part_value.offset_from_parent == 0);
                     // A first part already live in its own register is
                     // inserted like the others.
-                    const insert_first_part = !first_part_value.flags.is_padding and
+                    const insert_first_part = if (first_part_value.flags.is_padding)
+                        !ra.isVector()
+                    else
                         first_part_vi.register(isel) != null;
                     if (insert_first_part) part_it = vi.parts(isel);
                     const first_part_ra = if (insert_first_part or first_part_value.flags.is_padding or
@@ -1100,7 +1102,7 @@ pub const Index = enum(u32) {
 
                     const vi_size = vi.size(isel);
                     while (part_it.next()) |part_vi| {
-                        if (part_vi.get(isel).flags.is_padding) continue;
+                        if (part_vi.get(isel).flags.is_padding and ra.isVector()) continue;
                         const part_offset, const part_size = part_vi.position(isel);
                         const part_mat = try part_vi.matReg(isel);
                         const part_int_ra = if (!ra.isVector() and part_mat.ra.isVector()) try isel.allocIntReg() else part_mat.ra;
@@ -1529,6 +1531,16 @@ pub const Index = enum(u32) {
         };
     }
 
+    /// Whether the value is a constant or an address, or a part of one.
+    fn hasConstantRoot(vi: Value.Index, isel: *Select) bool {
+        _, const root_vi = vi.valueParent(isel);
+        return switch (root_vi.parent(isel)) {
+            .constant, .stack_address => true,
+            .unallocated, .stack_slot, .address => false,
+            .value => unreachable,
+        };
+    }
+
     /// The memory location of a value that lives in a stack slot,
     /// allocating the slot if necessary, or null for any other memory.
     pub fn stackLocation(initial_vi: Value.Index, isel: *Select) ?struct { base: Register.Alias, offset: i65 } {
@@ -1675,29 +1687,55 @@ pub const FieldPartIterator = struct {
     field_size: u64,
     next_offset: u64,
 
-    pub fn splitParts(isel: *Select, vi: Value.Index, offset: u64, parts: anytype) bool {
+    /// Splits `vi`, at `offset` of its type, into `parts`. The padding around a
+    /// single part gets parts of its own, so the field has its exact width. With
+    /// `keep_padding`, so does the padding between and after several parts.
+    fn splitParts(isel: *Select, vi: Value.Index, offset: u64, parts: []const Partition.Part, keep_padding: bool) bool {
         if (parts.len == 0) return false;
-        const before_size = if (parts.len == 1) parts[0].offset - offset else 0;
-        const after_offset = if (parts.len == 1) before_size + parts[0].size else vi.size(isel);
-        const after_size = vi.size(isel) - after_offset;
-        assert(parts.len != 1 or before_size > 0 or after_size > 0);
-        // A single runtime field can leave padding in the tracked value. Keep
-        // that span in separate parts so the field has its exact width.
-        vi.setParts(isel, @as(Value.PartsLen, @intCast(parts.len)) +
-            @as(Value.PartsLen, @intFromBool(before_size > 0)) +
-            @as(Value.PartsLen, @intFromBool(after_size > 0)));
-        if (before_size > 0) vi.addPart(isel, 0, before_size).get(isel).flags.is_padding = true;
-        for (parts) |part| {
-            const subpart_vi = vi.addPart(isel, part.offset - offset, part.size);
-            if (@hasField(@TypeOf(part), "signedness")) {
-                if (part.signedness) |signedness| subpart_vi.setSignedness(isel, signedness);
+        const end = offset + vi.size(isel);
+        const split_padding = parts.len == 1 or keep_padding;
+        var parts_len: Value.PartsLen = @intCast(parts.len);
+        if (split_padding) {
+            var part_end = offset;
+            for (parts) |part| {
+                parts_len += @intFromBool(part.offset > part_end);
+                part_end = part.offset + part.size;
             }
-            if (@hasField(@TypeOf(part), "is_vector")) {
-                if (part.is_vector) subpart_vi.setIsVector(isel);
-            }
+            parts_len += @intFromBool(end > part_end);
         }
-        if (after_size > 0) vi.addPart(isel, after_offset, after_size).get(isel).flags.is_padding = true;
+        vi.setParts(isel, parts_len);
+        var part_end = offset;
+        for (parts) |part| {
+            if (split_padding) addPadding(isel, vi, part_end - offset, part.offset - offset);
+            const subpart_vi = vi.addPart(isel, part.offset - offset, part.size);
+            if (part.signedness) |signedness| subpart_vi.setSignedness(isel, signedness);
+            if (part.is_vector) subpart_vi.setIsVector(isel);
+            part_end = part.offset + part.size;
+        }
+        if (split_padding) addPadding(isel, vi, part_end - offset, end - offset);
         return true;
+    }
+
+    fn addPadding(isel: *Select, vi: Value.Index, start: u64, end: u64) void {
+        if (start == end) return;
+        vi.addPart(isel, start, end - start).get(isel).flags.is_padding = true;
+    }
+
+    /// Splits the padding `vi`, at `offset` of its type, which an over-aligned
+    /// field can make larger than a register. No field follows it, so it is
+    /// split at multiples of a register's size.
+    fn splitPadding(isel: *Select, vi: Value.Index, offset: u64) void {
+        const size = vi.size(isel);
+        const stride = @as(u64, 1) << Value.partLog2Stride(size);
+        const first_size = stride - offset % stride;
+        assert(first_size < size);
+        vi.setParts(isel, @intCast(1 + @divCeil(size - first_size, stride)));
+        var part_offset: u64 = 0;
+        while (part_offset < size) {
+            const part_size = @min(if (part_offset == 0) first_size else stride, size - part_offset);
+            vi.addPart(isel, part_offset, part_size).get(isel).flags.is_padding = true;
+            part_offset += part_size;
+        }
     }
 
     /// Parts of the span `offset..offset + size` of an aggregate that
@@ -1710,6 +1748,8 @@ pub const FieldPartIterator = struct {
         offset: u64,
         size: u64,
         max_part_size: u64,
+        /// Whether copies keep the padding between the fields.
+        keep_padding: bool = false,
         parts: [Value.max_parts]Part = undefined,
         len: Value.PartsLen = 0,
 
@@ -1761,7 +1801,9 @@ pub const FieldPartIterator = struct {
         pub fn split(partition: *Partition, isel: *Select, vi: Value.Index) bool {
             const parts = partition.parts[0..partition.len];
             for (parts) |*part| part.is_vector = part.is_vector and Value.isVectorSize(part.size);
-            return splitParts(isel, vi, partition.offset, parts);
+            // A larger value is copied in memory, and can have too many parts.
+            const keep_padding = partition.keep_padding and partition.size <= 16;
+            return splitParts(isel, vi, partition.offset, parts, keep_padding);
         }
     };
 
@@ -1835,6 +1877,10 @@ pub const FieldPartIterator = struct {
                 continue;
             }
             try isel.values.ensureUnusedCapacity(zcu.gpa, Value.max_parts);
+            if (vi.get(isel).flags.is_padding and size > 8) {
+                splitPadding(isel, vi, offset);
+                continue;
+            }
             var skip_padding = false;
             type_key: switch (ip.indexToKey(ty.toIntern())) {
                 else => return isel.fail("Value.FieldPartIterator.next({f})", .{isel.fmtType(ty)}),
@@ -2011,6 +2057,7 @@ pub const FieldPartIterator = struct {
                         },
                     }
                     var partition: Partition = .init(offset, size);
+                    partition.keep_padding = CallAbiIterator.hasOverAlignedField(zcu, loaded_struct);
                     var field_end: u64 = 0;
                     var field_it = loaded_struct.iterateRuntimeOrder(ip);
                     while (field_it.next()) |field_index| {
@@ -2071,6 +2118,7 @@ pub const FieldPartIterator = struct {
                         } },
                     }
                     var partition: Partition = .init(offset, size);
+                    partition.keep_padding = CallAbiIterator.hasOverAlignedField(zcu, loaded_union);
                     const union_layout = ZigType.getUnionLayout(loaded_union, zcu);
                     const tag_offset = union_layout.tagOffset();
                     const payload_offset = union_layout.payloadOffset();
@@ -2207,7 +2255,13 @@ pub const Materialize = struct {
         var offset: u64 = 0;
         const size = mat.vi.size(isel);
         free: while (true) {
-            if (vi.get(isel).flags.is_padding) break :free try mat.emitUndefined(isel, size);
+            if (vi.get(isel).flags.is_padding) {
+                // Not every definition of the value defines its padding, so it
+                // is never live in a register. A copy keeps it in memory.
+                if (mat.vi.hasConstantRoot(isel)) break :free try mat.emitUndefined(isel, size);
+                if (mat.vi.stackLocation(isel)) |location|
+                    break :free try isel.loadReg(mat.ra, size, .unsigned, location.base, location.offset);
+            }
             if (vi.register(isel)) |ra| {
                 // This is a part of the value in `ra`, in a register of either
                 // class: the float payload of an optional returned in a

@@ -226,14 +226,12 @@ pub fn param(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
                     // Fields that end within the first eight bytes, as in
                     // `struct { a: u8 align(16) }`, leave the second
                     // register only padding.
-                    const padding = parts_len < part_sizes.len;
-                    if (padding) part_sizes[1] = size - 8;
-                    it.integers(isel, wip_vi, part_sizes);
-                    if (padding) if (wip_vi.parts(isel).only() == null) {
-                        var part_it = wip_vi.parts(isel);
-                        _ = part_it.next();
-                        part_it.next().?.get(isel).flags.is_padding = true;
-                    };
+                    if (parts_len < part_sizes.len)
+                        it.integerAndPadding(isel, wip_vi)
+                    else if (hasOverAlignedField(zcu, loaded_struct))
+                        it.integers(isel, wip_vi, .{ 8, size - 8 })
+                    else
+                        it.integers(isel, wip_vi, part_sizes);
                 },
                 else => it.indirect(isel, wip_vi),
             }
@@ -313,7 +311,13 @@ pub fn param(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
                         sizes[part_index] = @max(sizes[part_index], @min(end, 8));
                         if (end > 8) sizes[part_index + 1] = @max(sizes[part_index + 1], end - 8);
                     }
-                    it.integers(isel, wip_vi, sizes);
+                    // As for structs: `extern union { a: u8 align(16) }`.
+                    if (sizes[1] == 0)
+                        it.integerAndPadding(isel, wip_vi)
+                    else if (hasOverAlignedField(zcu, loaded_union))
+                        it.integers(isel, wip_vi, .{ 8, wip_vi.size(isel) - 8 })
+                    else
+                        it.integers(isel, wip_vi, sizes);
                 },
                 else => it.indirect(isel, wip_vi),
             }
@@ -367,6 +371,18 @@ pub fn ret(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
         },
     }
     return wip_vi;
+}
+
+/// Whether a field of the struct or union type has a larger alignment than its
+/// type. The padding which that leaves is kept by copies.
+pub fn hasOverAlignedField(zcu: *Zcu, loaded_type: anytype) bool {
+    const ip = &zcu.intern_pool;
+    for (0.., loaded_type.field_types.get(ip)) |field_index, field_type| {
+        const field_align = loaded_type.field_aligns.getOrNone(ip, field_index);
+        if (field_align == .none) continue;
+        if (field_align.compare(.gt, ZigType.fromInterned(field_type).abiAlignment(zcu))) return true;
+    }
+    return false;
 }
 
 pub const FundamentalDataType = enum {
@@ -504,6 +520,14 @@ pub fn integers(it: *CallAbiIterator, isel: *Select, wip_vi: Value.Index, part_s
     wip_vi.setParts(isel, part_sizes.len);
     for (0.., part_sizes) |part_index, part_size|
         it.integer(isel, wip_vi.addPart(isel, 8 * part_index, part_size));
+}
+
+/// A 16-byte value whose second register holds only padding.
+fn integerAndPadding(it: *CallAbiIterator, isel: *Select, wip_vi: Value.Index) void {
+    it.integers(isel, wip_vi, @splat(8));
+    // Passed on the stack, it has no parts yet.
+    if (wip_vi.parts(isel).only() != null) return;
+    wip_vi.partAtOffset(isel, 8).get(isel).flags.is_padding = true;
 }
 
 pub fn vector(it: *CallAbiIterator, isel: *Select, wip_vi: Value.Index) void {

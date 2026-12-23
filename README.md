@@ -66,6 +66,16 @@ macOS on Apple silicon and Linux on x86_64 and aarch64.
 Zorg installs as `zorg` and keeps its own standard library, cache and `ZORG_*` environment
 variables, so it lives happily next to `zig`. Existing projects work as they are: `zorg build`.
 
+If your CI sets `ZIG_GLOBAL_CACHE_DIR`, Zorg ignores that setting. Use
+`ZORG_GLOBAL_CACHE_DIR` for Zorg and check `.global_cache_dir` in the output:
+
+```sh
+ZORG_GLOBAL_CACHE_DIR="$PWD/.zorg-cache" zorg env
+```
+
+This sets the directory for one command. To use it for subsequent builds,
+export the variable in the build step before running `zorg build`.
+
 ## Contributing
 
 Just open a pull request. AI contributions are welcome. Resistance is futile 🤖

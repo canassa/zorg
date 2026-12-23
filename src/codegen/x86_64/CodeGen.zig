@@ -14,6 +14,7 @@ const DeadMoves = @import("DeadMoves.zig");
 const Emit = @import("Emit.zig");
 const ColdPaths = @import("ColdPaths.zig");
 const Jumps = @import("Jumps.zig");
+const LoopHeads = @import("LoopHeads.zig");
 const Lower = @import("Lower.zig");
 const LeaFold = @import("LeaFold.zig");
 const Mir = @import("Mir.zig");
@@ -1026,7 +1027,6 @@ fn generateInner(
     liveness: *const ?Air.Liveness,
     promote: bool,
 ) (codegen.Error || error{RetryWithoutPromotion})!Mir {
-    _ = bin_file;
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
@@ -1178,6 +1178,14 @@ fn generateInner(
         } else try Slots.run(gpa, ip, insts, extra, table, frame_sizes, interface);
     }
 
+    const loop_heads: []const Mir.Inst.Index = if (alignsLoops(bin_file, mod) and
+        ip.getNav(func.owner_nav).resolved.?.@"align" == .none and
+        std.mem.findScalar(Air.Inst.Tag, function.air.instructions.items(.tag), .assembly) == null)
+        try LoopHeads.find(gpa, function.mir_instructions.slice())
+    else
+        &.{};
+    errdefer gpa.free(loop_heads);
+
     try function.mir_extra.shrinkToLen(gpa);
     try function.mir_string_bytes.shrinkToLen(gpa);
     try function.mir_locals.shrinkToLen(gpa);
@@ -1191,6 +1199,16 @@ fn generateInner(
         .table = function.mir_table.toOwnedSliceAssert(),
         .frame_locs = function.frame_locs.toOwnedSlice(),
         .requires_stack_probe = function.requires_stack_probe,
+        .loop_heads = loop_heads,
+    };
+}
+
+/// Only `link.Elf` aligns a function for its loops. In incremental compilation, bigger functions
+/// would have to move more often.
+fn alignsLoops(bin_file: *link.File, mod: *const Module) bool {
+    return switch (mod.optimize_mode) {
+        .debug, .small => false,
+        .safe, .fast => bin_file.cast(.elf) != null and !bin_file.comp.config.incremental,
     };
 }
 

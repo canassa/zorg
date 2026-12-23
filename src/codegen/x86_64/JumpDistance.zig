@@ -15,11 +15,8 @@ const max_jump_len = 6;
 const max_inst_len = 15;
 const unknown_len = 1 << 8;
 
-/// An upper bound of the length of the code for a MIR instruction.
-fn maxLen(mir: *const Mir, index: Mir.Inst.Index) u32 {
-    const tag = mir.instructions.items(.tag)[index];
-    const op = mir.instructions.items(.ops)[index];
-    const data = mir.instructions.items(.data)[index];
+/// Whether the instruction has no code.
+pub fn isEmpty(op: Mir.Inst.Ops) bool {
     return switch (op) {
         .pseudo_dbg_line_stmt_line_column,
         .pseudo_dbg_line_line_column,
@@ -35,7 +32,18 @@ fn maxLen(mir: *const Mir, index: Mir.Inst.Index) u32 {
         .pseudo_dbg_var_m,
         .pseudo_dbg_var_val,
         .pseudo_dead_none,
-        => 0,
+        => true,
+        else => false,
+    };
+}
+
+/// An upper bound of the length of the code for a MIR instruction.
+fn maxLen(mir: *const Mir, index: Mir.Inst.Index) u32 {
+    const tag = mir.instructions.items(.tag)[index];
+    const op = mir.instructions.items(.ops)[index];
+    const data = mir.instructions.items(.data)[index];
+    if (isEmpty(op)) return 0;
+    return switch (op) {
         .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => 2 * max_jump_len,
         .none => if (tag == .nop) 1 else max_inst_len,
         .inst => if (tag == .j) max_jump_len else max_inst_len,

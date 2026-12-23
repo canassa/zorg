@@ -135,6 +135,17 @@ pub const AnyMir = union {
         };
     }
 
+    /// The alignment that the code needs besides the default one, unless the function has its own.
+    pub fn alignment(mir: *const AnyMir, zcu: *const Zcu) InternPool.Alignment {
+        return switch (target_util.zigBackend(&zcu.root_mod.resolved_target.result, zcu.comp.config.use_llvm)) {
+            .stage2_x86_64 => if (dev.env.supports(.x86_64_backend) and mir.x86_64.loop_heads.len > 0)
+                @import("codegen/x86_64/LoopHeads.zig").alignment
+            else
+                .@"1",
+            else => .@"1",
+        };
+    }
+
     pub fn deinit(mir: *AnyMir, zcu: *const Zcu) void {
         const gpa = zcu.gpa;
         const backend = target_util.zigBackend(&zcu.root_mod.resolved_target.result, zcu.comp.config.use_llvm);

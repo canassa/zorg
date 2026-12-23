@@ -37,3 +37,35 @@ test "jumps of every distance" {
         };
     }
 }
+
+/// Jumps over a loop, which can start with padding that aligns it.
+noinline fn overLoop(comptime n: usize, start: u32, count: u32, skip: bool) u32 {
+    @setRuntimeSafety(false);
+    var x = start;
+    var i: u32 = 0;
+    while (i < 3) : (i += 1) {
+        if (skip) {
+            x ^= 5;
+        } else {
+            inline for (0..n) |_| x +%= 3;
+            var j: u32 = 0;
+            while (j < count) : (j += 1) x ^= j;
+        }
+        if (x == start) continue;
+        var k = count;
+        while (k > 0) : (k -= 1) x *%= 3;
+        var l = count;
+        while (l > 0) : (l -= 1) x +%= l;
+        inline for (0..n) |_| x ^= i;
+    }
+    return x;
+}
+
+test "jumps over loops" {
+    @setEvalBranchQuota(100000);
+    inline for (0..48) |n| {
+        inline for (.{ true, false }) |skip| inline for (.{ 0, 1, 5 }) |count| {
+            try expectEqual(comptime overLoop(n, n, count, skip), overLoop(n, n, count, skip));
+        };
+    }
+}

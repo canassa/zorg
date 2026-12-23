@@ -516,6 +516,13 @@ pub fn flush(
     self.linked_once = true;
 
     if (self.getZigObject()) |zo| try zo.flush(self, tid);
+
+    // Everything from here on is done again in every update, so its errors are found again too.
+    const first_msg = diags.msgs.items.len;
+    defer for (diags.msgs.items[first_msg..]) |*msg| {
+        msg.until_next_update = true;
+    };
+
     if (self.base.isStaticLib()) return relocatable.flushStaticLib(self, comp);
     if (self.base.isObject()) return relocatable.flushObject(self, comp);
 

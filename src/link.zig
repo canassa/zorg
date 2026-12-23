@@ -88,6 +88,8 @@ pub const Diags = struct {
         source_location: SourceLocation = .none,
         msg: []const u8,
         notes: []Msg = &.{},
+        /// See `addUpdateError`.
+        until_next_update: bool = false,
 
         fn string(
             msg: *const Msg,
@@ -236,6 +238,38 @@ pub const Diags = struct {
     pub fn addError(diags: *Diags, comptime format: []const u8, args: anytype) void {
         @branchHint(.cold);
         return addErrorSourceLocation(diags, .none, format, args);
+    }
+
+    /// Like `addError`, but the next incremental update starts without the error. Only for a problem
+    /// which the linker finds again in every update for as long as it exists.
+    pub fn addUpdateError(diags: *Diags, comptime format: []const u8, args: anytype) void {
+        @branchHint(.cold);
+        const gpa = diags.gpa;
+        const io = diags.io;
+        const eu_main_msg = std.fmt.allocPrint(gpa, format, args);
+        diags.mutex.lockUncancelable(io);
+        defer diags.mutex.unlock(io);
+        if (addErrorLockedFallible(diags, .none, eu_main_msg)) {
+            diags.msgs.items[diags.msgs.items.len - 1].until_next_update = true;
+        } else |err| switch (err) {
+            error.OutOfMemory => diags.setAllocFailureLocked(),
+        }
+    }
+
+    pub fn clearUpdateErrors(diags: *Diags) void {
+        const io = diags.io;
+        diags.mutex.lockUncancelable(io);
+        defer diags.mutex.unlock(io);
+        var len: usize = 0;
+        for (diags.msgs.items) |*msg| {
+            if (msg.until_next_update) {
+                msg.deinit(diags.gpa);
+            } else {
+                diags.msgs.items[len] = msg.*;
+                len += 1;
+            }
+        }
+        diags.msgs.shrinkRetainingCapacity(len);
     }
 
     pub fn addErrorSourceLocation(diags: *Diags, sl: SourceLocation, comptime format: []const u8, args: anytype) void {

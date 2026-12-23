@@ -4719,7 +4719,7 @@ fn runCodegenInner(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) e
     Air.Verify.run(pt, func_index, air);
 
     if (codegen.wantsForwarding(pt, nav)) {
-        try Air.Forward.run(zcu, air);
+        try Air.Forward.run(pt, air);
         Air.Verify.run(pt, func_index, air);
     }
 

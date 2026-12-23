@@ -150,6 +150,9 @@
         .strip_struct_init = .{
             .path = "strip_struct_init",
         },
+        .volatile_partial_load = .{
+            .path = "volatile_partial_load",
+        },
         .zerolength_check = .{
             .path = "zerolength_check",
         },

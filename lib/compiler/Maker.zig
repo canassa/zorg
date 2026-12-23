@@ -476,6 +476,8 @@ pub fn main(init: process.Init.Minimal) !void {
                 graph.debug_compile_errors = true;
             } else if (mem.eql(u8, arg, "--debug-incremental")) {
                 graph.debug_incremental = true;
+            } else if (mem.eql(u8, arg, "--debug-check-incremental")) {
+                graph.debug_check_incremental = true;
             } else if (mem.eql(u8, arg, "--debug-pkg-config")) {
                 debug_pkg_config = true;
             } else if (mem.eql(u8, arg, "--debug-rt")) {

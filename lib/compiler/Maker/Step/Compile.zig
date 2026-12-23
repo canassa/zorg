@@ -609,6 +609,7 @@ fn lowerZigArgs(
 
     try addBool(gpa, zig_args, "--debug-compile-errors", graph.debug_compile_errors);
     try addBool(gpa, zig_args, "--debug-incremental", graph.debug_incremental);
+    try addBool(gpa, zig_args, "--debug-check-incremental", graph.debug_check_incremental);
     try addBool(gpa, zig_args, "--verbose-air", graph.verbose_air);
     try addBool(gpa, zig_args, "--verbose-llvm-ir", graph.verbose_llvm_ir);
     try addBool(gpa, zig_args, "--verbose-link", graph.verbose_link or conf_comp.flags.verbose_link);

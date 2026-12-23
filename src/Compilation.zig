@@ -177,6 +177,8 @@ debug_compiler_runtime_libs: ?std.lang.Optimize,
 debug_compile_errors: bool,
 /// Do not check this field directly. Instead, use the `debugIncremental` wrapper function.
 debug_incremental: bool,
+/// Whether to compare results which an incremental update keeps with new ones. Slow.
+check_incremental: bool,
 /// `-fauto-inline`, `-fno-auto-inline` or `--debug-auto-inline`.
 auto_inline: ?Air.Inline.Override,
 /// `--debug-inline-stats`. Always `false` without debug extensions.
@@ -1569,6 +1571,7 @@ pub const CreateOptions = struct {
     debug_compiler_runtime_libs: ?std.lang.Optimize = null,
     debug_compile_errors: bool = false,
     debug_incremental: bool = false,
+    check_incremental: bool = false,
     auto_inline: ?Air.Inline.Override = null,
     debug_inline_stats: bool = false,
     debug_slots: SlotsMode = .on,
@@ -2145,6 +2148,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .debug_compiler_runtime_libs = options.debug_compiler_runtime_libs,
             .debug_compile_errors = options.debug_compile_errors,
             .debug_incremental = options.debug_incremental,
+            .check_incremental = options.check_incremental,
             .auto_inline = options.auto_inline,
             .debug_slots = options.debug_slots,
             .debug_inline_stats = options.debug_inline_stats,
@@ -4024,8 +4028,7 @@ pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
         var added_any_analysis_error = false;
         for (sorted_failed_analysis.items(.key), sorted_failed_analysis.items(.value)) |anal_unit, error_msg| {
             if (comp.config.incremental) {
-                const refs = try zcu.resolveReferences();
-                if (!refs.contains(anal_unit)) continue;
+                if (!try zcu.isReachable(anal_unit)) continue;
             }
 
             std.log.scoped(.zcu).debug("analysis error '{s}' reported from unit '{f}'", .{
@@ -4096,12 +4099,10 @@ pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
         // Otherwise, we just show the compile log output, with no error.
         const include_compile_log_sources = bundle.root_list.items.len == 0;
 
-        const refs = try zcu.resolveReferences();
-
         var messages: std.ArrayList(Zcu.ErrorMsg) = .empty;
         defer messages.deinit(gpa);
         for (zcu.compile_logs.keys(), zcu.compile_logs.values()) |logging_unit, compile_log| {
-            if (!refs.contains(logging_unit)) continue;
+            if (!try zcu.isReachable(logging_unit)) continue;
             try messages.append(gpa, .{
                 .src_loc = compile_log.src(),
                 .msg = "", // populated later, but must be valid for `sort` call below
@@ -4151,8 +4152,9 @@ pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
     // very common way for incremental compilation bugs to manifest, so let's always check it.
     if (comp.zcu) |zcu| if (comp.config.incremental and bundle.root_list.items.len == 0) {
         for (zcu.transitive_failed_analysis.keys()) |failed_unit| {
+            if (!try zcu.isReachable(failed_unit)) continue;
             const refs = try zcu.resolveReferences();
-            var ref = refs.get(failed_unit) orelse continue;
+            var ref = refs.get(failed_unit).?;
             // This AU is referenced and has a transitive compile error, meaning it referenced something with a compile error.
             // However, we haven't reported any such error.
             // This is a compiler bug.

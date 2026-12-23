@@ -812,6 +812,8 @@ const compile_usage =
     \\  --debug-rt[=mode]            Build compiler runtime libraries with [mode] optimization
     \\                               (debug if [=mode] is omitted)
     \\  --debug-incremental          Enable incremental compilation debug features
+    \\  --debug-check-incremental    Compare what an incremental update keeps with new results,
+    \\                               and crash if they differ
     \\  --debug-auto-inline=[t]      Inline calls of callees costing up to [t], 'tiny[:t]' for only
     \\                               those without loops and calls, 'all' eligible callees, or
     \\                               'off', in every optimization mode
@@ -945,6 +947,7 @@ fn buildOutputType(
     var listen: Listen = .none;
     var debug_compile_errors = false;
     var debug_incremental = false;
+    var check_incremental = false;
     var auto_inline: ?Air.Inline.Override = null;
     var debug_inline_stats = false;
     var debug_slots: @FieldType(Compilation.CreateOptions, "debug_slots") = .on;
@@ -1499,6 +1502,8 @@ fn buildOutputType(
                         } else {
                             warn("Zig was compiled without debug extensions. --debug-incremental has no effect.", .{});
                         }
+                    } else if (mem.eql(u8, arg, "--debug-check-incremental")) {
+                        check_incremental = true;
                     } else if (mem.cutPrefix(u8, arg, "--debug-auto-inline=")) |rest| {
                         if (build_options.enable_debug_extensions) {
                             auto_inline = Air.Inline.Override.parse(rest) orelse
@@ -3784,6 +3789,7 @@ fn buildOutputType(
         .subsystem = subsystem,
         .debug_compile_errors = debug_compile_errors,
         .debug_incremental = debug_incremental,
+        .check_incremental = check_incremental,
         .auto_inline = auto_inline,
         .debug_inline_stats = debug_inline_stats,
         .debug_slots = debug_slots,

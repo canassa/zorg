@@ -451,6 +451,11 @@ const mnemonic_table: [inst_tags_len * inst_fixes_len]?Mnemonic = table: {
     break :table table;
 };
 
+/// `null` if there is no such instruction.
+pub fn mnemonicOf(fixes: Mir.Inst.Fixes, tag: Mir.Inst.Tag) ?Mnemonic {
+    return mnemonic_table[@backingInt(tag) * inst_fixes_len + @backingInt(fixes)];
+}
+
 fn generic(lower: *Lower, inst: Mir.Inst) Error!void {
     @setEvalBranchQuota(2_000);
     const fixes = switch (inst.ops) {

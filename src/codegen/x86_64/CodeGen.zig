@@ -12,6 +12,7 @@ const Air = @import("../../Air.zig");
 const Allocator = std.mem.Allocator;
 const DeadMoves = @import("DeadMoves.zig");
 const Emit = @import("Emit.zig");
+const Flags = @import("Flags.zig");
 const ColdPaths = @import("ColdPaths.zig");
 const Jumps = @import("Jumps.zig");
 const LoopHeads = @import("LoopHeads.zig");
@@ -195010,22 +195011,9 @@ const Select = struct {
     };
 
     fn writesFlags(body: []const Instruction) bool {
-        for (body) |inst| switch (inst[2]) {
-            // The instructions on vectors and floats have the same names.
-            .add, .adc, .sub, .sbb, .@"and", .@"or", .xor, .neg, .cmp, .@"test", .mul, .div => switch (inst[1]) {
-                ._, .i_ => return true,
-                else => {},
-            },
-            .sh, .sa, .ro, .rc => switch (inst[1]) {
-                ._l, ._r, ._ld, ._rd => return true,
-                else => {},
-            },
-            // `inc` and `dec`
-            .in, .de => if (inst[1] == ._c) return true,
-            .bt, .bs, .bls, .andn, .bextr, .bzhi, .lzcnt, .tzcnt, .popcnt, .comi, .ucomi, .call => return true,
-            else => {},
-        };
-        return false;
+        return for (body) |inst| {
+            if (Flags.isWrittenBy(inst[1], inst[2])) break true;
+        } else false;
     }
 };
 fn select(

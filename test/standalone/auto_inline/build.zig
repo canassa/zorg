@@ -39,4 +39,30 @@ pub fn build(b: *std.Build) void {
         run.expectExitCode(0);
         test_step.dependOn(&run.step);
     };
+
+    // Only the x86_64 backend inlines more costly leaves.
+    if (target.result.cpu.arch != .x86_64) return;
+    const exe = b.addExecutable(.{
+        .name = "leaf",
+        .use_llvm = false,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("leaf.zig"),
+            .optimize = .safe,
+            .target = target,
+        }),
+    });
+    for ([_]struct { []const u8, []const u8, u8 }{
+        .{ "leaf", "0", 0 },
+        .{ "leaf", "63", 0 },
+        .{ "leaf", "64", 1 },
+        .{ "costly", "0", 1 },
+        .{ "withCall", "0", 1 },
+        .{ "withLoop", "0", 1 },
+    }) |case| {
+        const callee, const index, const exit_code = case;
+        const run = b.addRunArtifact(exe);
+        run.addArgs(&.{ callee, index });
+        run.expectExitCode(exit_code);
+        test_step.dependOn(&run.step);
+    }
 }

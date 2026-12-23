@@ -16,6 +16,12 @@ pub const Error = Allocator.Error;
 pub const default_threshold = 12;
 /// The same for `-Osafe` and `-Ofast`, except on aarch64. A higher value gains less than it adds to compile time.
 pub const optimized_threshold = 18;
+/// The same for callees without loops and calls in `Mode.optimized`. Such a callee gains the most
+/// from inlining, because without a call the caller can keep its values in registers.
+pub const optimized_leaf_threshold = 30;
+/// How many copies of one callee `optimized_leaf_threshold` may add. The few callees which are called
+/// from hundreds of places would cost more compile time than all others together.
+pub const max_leaf_copies = 64;
 
 /// The `-f[no-]auto-inline` or `--debug-auto-inline` setting, which overrides whether and how the
 /// pass runs. The pass still only runs for the backends that `Mode.init` lists.
@@ -50,6 +56,7 @@ pub const Override = union(enum) {
                 .threshold => |threshold| .{ 3, threshold },
                 .tiny => |threshold| .{ 4, threshold },
                 .all => .{ 5, 0 },
+                .optimized => .{ 6, 0 },
             },
         };
         return @as(u64, kind) << 32 | threshold;
@@ -63,6 +70,9 @@ pub const Mode = union(enum) {
     threshold: u32,
     /// Like `threshold`, but only callees without loops and calls (see `isLeaf`).
     tiny: u32,
+    /// Like `threshold` with `optimized_threshold`, but accepts some more costly callees that
+    /// are leaves. See `optimized_leaf_threshold`.
+    optimized,
     /// Inline every call whose callee is eligible, whatever its cost and wherever the call is.
     /// Only callees of cost up to `all_limit` are cached. For testing the pass.
     all,
@@ -90,7 +100,13 @@ pub const Mode = union(enum) {
             .debug => if (run_debug) .{ .tiny = default_threshold } else null,
             // TODO: raise this for aarch64 as well once `merge` in `codegen/aarch64/Select.zig` is fixed,
             // which crashes on or miscompiles some inlined calls.
-            .safe, .fast => .{ .threshold = if (backend == .stage2_aarch64) default_threshold else optimized_threshold },
+            .safe, .fast => if (backend == .stage2_aarch64)
+                .{ .threshold = default_threshold }
+            else if (config.incremental)
+                // `Cached.leaf_copies` would depend on the updates before.
+                .{ .threshold = optimized_threshold }
+            else
+                .optimized,
             .small => .{ .threshold = default_threshold },
         };
     }
@@ -113,12 +129,14 @@ pub const Mode = union(enum) {
     pub fn cacheLimit(mode: Mode) u32 {
         return switch (mode) {
             .threshold, .tiny => |threshold| threshold *| loop_factor,
+            .optimized => @max(optimized_threshold * loop_factor, optimized_leaf_threshold),
             .all => all_limit,
         };
     }
 };
 
-/// A compact copy of the AIR of a function that may be inlined. It is immutable once created.
+/// A compact copy of the AIR of a function that may be inlined. It is immutable once created,
+/// except for `leaf_copies`.
 pub const Cached = struct {
     /// The function this is the AIR of. Never a coerced function.
     func: InternPool.Index,
@@ -144,6 +162,8 @@ pub const Cached = struct {
     /// Changes whenever the AIR changes. Incremental compilation compares it to decide whether
     /// the callers that inlined this function must be analyzed again.
     hash: u64,
+    /// How many calls were inlined only because of `optimized_leaf_threshold`.
+    leaf_copies: u32 = 0,
 
     pub const Param = struct {
         /// The runtime parameter, i.e. the call operand, that the `arg` receives.
@@ -437,7 +457,7 @@ pub fn directCallees(gpa: Allocator, ip: *const InternPool, air: *const Air, mod
     for (survey.sites.items) |site| {
         switch (mode) {
             .all => {},
-            .threshold, .tiny => if (site.cold) continue,
+            .threshold, .tiny, .optimized => if (site.cold) continue,
         }
         try callees.put(gpa, air.instructions.items(.data)[@backingInt(site.inst)].pl_op.operand.toInterned().?, {});
     }
@@ -502,13 +522,20 @@ pub fn run(
         }
         switch (mode) {
             .all => {},
-            .threshold, .tiny => |threshold| {
+            .threshold, .tiny, .optimized => {
                 if (site.cold or cached.cold) {
                     if (stat) |s| s.cold += 1;
                     continue;
                 }
+                const threshold = switch (mode) {
+                    .threshold, .tiny => |threshold| threshold,
+                    .optimized => optimized_threshold,
+                    .all => unreachable,
+                };
                 const limit = if (site.in_loop) threshold *| Mode.loop_factor else threshold;
-                if (cached.cost > limit or (mode == .tiny and !cached.leaf)) {
+                const costly_leaf = mode == .optimized and cached.cost > limit and cached.leaf and
+                    cached.cost <= optimized_leaf_threshold and cached.leaf_copies < max_leaf_copies;
+                if ((cached.cost > limit and !costly_leaf) or (mode == .tiny and !cached.leaf)) {
                     if (stat) |s| s.too_costly += 1;
                     continue;
                 }
@@ -517,6 +544,7 @@ pub fn run(
                     continue;
                 }
                 budget -= cached.cost;
+                cached.leaf_copies += @intFromBool(costly_leaf);
             },
         }
         if (stat) |s| s.inlined += 1;

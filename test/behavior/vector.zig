@@ -2278,3 +2278,55 @@ test "small lanes that need more than one register as arguments and results" {
     try S.Pass(@Vector(17, i5)).check(@splat(-3), .{ 1, -2, 3, -4, 5, -6, 7, -8, 9, -10, 11, -12, 13, -14, 15, -16, 0 });
     try S.Pass(@Vector(17, i7)).check(@splat(-3), .{ 1, -2, 3, -4, 5, -6, 7, -8, 9, -10, 11, -12, 13, -14, 15, -64, 63 });
 }
+
+test "result of a comparison is used after operations on vectors" {
+    const S = struct {
+        noinline fn splat(a: u64, b: u64, out: *@Vector(8, u64)) bool {
+            const is_equal = a == b;
+            out.* = @splat(b);
+            return is_equal;
+        }
+        noinline fn not(a: u64, b: u64, x: *const [4]u64, out: *[4]u64) bool {
+            const is_less = a < b;
+            out.* = ~@as(@Vector(4, u64), x.*);
+            return is_less;
+        }
+        noinline fn neg(a: u64, b: u64, x: *const [16]f32, out: *[16]f32) bool {
+            const is_less = a < b;
+            out.* = -@as(@Vector(16, f32), x.*);
+            return is_less;
+        }
+        noinline fn abs(a: u64, b: u64, x: *const [16]f32, out: *[16]f32) bool {
+            const is_less = a < b;
+            out.* = @abs(@as(@Vector(16, f32), x.*));
+            return is_less;
+        }
+        noinline fn shlSat(a: u64, b: u64, x: u32, n: u5, out: *u32) bool {
+            const is_less = a < b;
+            out.* = x <<| n;
+            return is_less;
+        }
+    };
+    var ints: @Vector(8, u64) = undefined;
+    try expect(S.splat(5, 5, &ints));
+    try expect(!S.splat(4, 5, &ints));
+    try expect(ints[7] == 5);
+
+    var words: [4]u64 = undefined;
+    try expect(S.not(1, 2, &.{ 1, 2, 3, 4 }, &words));
+    try expect(!S.not(2, 1, &.{ 1, 2, 3, 4 }, &words));
+    try expect(words[3] == ~@as(u64, 4));
+
+    var floats: [16]f32 = undefined;
+    try expect(S.neg(1, 2, &@splat(3), &floats));
+    try expect(!S.neg(2, 1, &@splat(3), &floats));
+    try expect(floats[15] == -3);
+    try expect(S.abs(1, 2, &@splat(-3), &floats));
+    try expect(!S.abs(2, 1, &@splat(-3), &floats));
+    try expect(floats[15] == 3);
+
+    var word: u32 = undefined;
+    try expect(S.shlSat(1, 2, 3, 2, &word));
+    try expect(!S.shlSat(2, 1, 3, 2, &word));
+    try expect(word == 12);
+}

@@ -195008,6 +195008,25 @@ const Select = struct {
             };
         }
     };
+
+    fn writesFlags(body: []const Instruction) bool {
+        for (body) |inst| switch (inst[2]) {
+            // The instructions on vectors and floats have the same names.
+            .add, .adc, .sub, .sbb, .@"and", .@"or", .xor, .neg, .cmp, .@"test", .mul, .div => switch (inst[1]) {
+                ._, .i_ => return true,
+                else => {},
+            },
+            .sh, .sa, .ro, .rc => switch (inst[1]) {
+                ._l, ._r, ._ld, ._rd => return true,
+                else => {},
+            },
+            // `inc` and `dec`
+            .in, .de => if (inst[1] == ._c) return true,
+            .bt, .bs, .bls, .andn, .bextr, .bzhi, .lzcnt, .tzcnt, .popcnt, .comi, .ucomi, .call => return true,
+            else => {},
+        };
+        return false;
+    }
 };
 fn select(
     cg: *CodeGen,
@@ -195126,7 +195145,8 @@ fn select(
             @memcpy(s_src_temps[0..src_temps.len], src_temps);
             std.mem.swap(Temp, &s_src_temps[pattern.commute[0]], &s_src_temps[pattern.commute[1]]);
 
-            if (case.clobbers.eflags) try cg.spillEflagsIfOccupied();
+            // Many cases with loops or masks do not say that they write the flags.
+            if (cg.eflags_inst != null and (case.clobbers.eflags or Select.writesFlags(case.each.once))) try cg.spillEflagsIfOccupied();
 
             var tmp_owned: [s_tmp_temps.len]bool = @splat(false);
             for (s_tmp_temps, &tmp_owned, case.extra_temps) |*temp, *owned, tmp_spec| temp.*, owned.* = try tmp_spec.create(&s);

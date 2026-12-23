@@ -1017,6 +1017,8 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
         // namespace contents). We must do this after updating ZIR refs above, since `scanNamespace`
         // calls will track some instructions.
         try pt.updateFileRootStructType(file_index);
+
+        if (zcu.references) |*refs| try refs.fileChanges(gpa, file_index);
     }
 }
 
@@ -3780,6 +3782,8 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
 
+    if (zcu.comp.check_incremental) try zcu.checkReferences();
+
     // All exports are checked again below. An export can collide or not without a change to its unit.
     for (zcu.failed_exports.values()) |msg| msg.destroy(gpa);
     zcu.failed_exports.clearRetainingCapacity();
@@ -3792,16 +3796,14 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
     var alive_exports: std.ArrayList(Zcu.Export.Index) = .empty;
     defer alive_exports.deinit(gpa);
 
-    const unit_references = try zcu.resolveReferences();
-
     try alive_exports.ensureUnusedCapacity(gpa, zcu.single_exports.count());
     for (zcu.single_exports.keys(), zcu.single_exports.values()) |exporter, export_idx| {
-        if (!unit_references.contains(exporter)) continue;
+        if (!try zcu.isReachable(exporter)) continue;
         alive_exports.appendAssumeCapacity(export_idx);
     }
 
     for (zcu.multi_exports.keys(), zcu.multi_exports.values()) |exporter, info| {
-        if (!unit_references.contains(exporter)) continue;
+        if (!try zcu.isReachable(exporter)) continue;
         try alive_exports.ensureUnusedCapacity(gpa, info.len);
         for (0..info.len) |off| {
             const export_idx: Zcu.Export.Index = @fromBackingInt(@intCast(info.index + off));

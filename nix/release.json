@@ -1,16 +1,16 @@
 {
-  "version": "0.17.1+zorg.8",
-  "tag": "v0.17.1-zorg.8",
+  "version": "0.17.1+zorg.9",
+  "tag": "v0.17.1-zorg.9",
   "aarch64-darwin": {
-    "url": "https://github.com/canassa/zorg/releases/download/v0.17.1-zorg.8/zorg-aarch64-macos-0.17.1-zorg.8.tar.xz",
-    "hash": "sha256-8bF9vJBREvih7o9KSZhtigXoNGLNn/jk2zMXMamqRlY="
+    "url": "https://github.com/canassa/zorg/releases/download/v0.17.1-zorg.9/zorg-aarch64-macos-0.17.1-zorg.9.tar.xz",
+    "hash": "sha256-IDClGe8O2JlJo/kTOoZaNEyaPIgz+n23gajsuscZnT0="
   },
   "x86_64-linux": {
-    "url": "https://github.com/canassa/zorg/releases/download/v0.17.1-zorg.8/zorg-x86_64-linux-0.17.1-zorg.8.tar.xz",
-    "hash": "sha256-cMFDpWiJNubnET+a2CiQnS8mpk22kjJ1IjpFoCZYGfM="
+    "url": "https://github.com/canassa/zorg/releases/download/v0.17.1-zorg.9/zorg-x86_64-linux-0.17.1-zorg.9.tar.xz",
+    "hash": "sha256-05E8U512Za68d0BWo4bdQ+qW5gjNz3Oqfc3l3NHVTjc="
   },
   "aarch64-linux": {
-    "url": "https://github.com/canassa/zorg/releases/download/v0.17.1-zorg.8/zorg-aarch64-linux-0.17.1-zorg.8.tar.xz",
-    "hash": "sha256-Nxb18m0jRgo/AcswhwgTAZeL/9Ig0jSBTD3Xkf0JWsY="
+    "url": "https://github.com/canassa/zorg/releases/download/v0.17.1-zorg.9/zorg-aarch64-linux-0.17.1-zorg.9.tar.xz",
+    "hash": "sha256-A9LzIEg54dhNLtuAb5JXMbrYLKmUbP4L0EP2qV3BzwI="
   }
 }

@@ -179963,6 +179963,10 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
                 .register => |src_reg| switch (dst_regs[0].class()) {
                     .general_purpose => switch (src_reg.class()) {
                         else => unreachable,
+                        .general_purpose, .gphi => {
+                            assert(self.isTupleOfParts(ty, dst_regs.len));
+                            return self.genCopy(ty, dst_mcv, try self.copyToTmpFrame(ty, src_mcv, opts), opts);
+                        },
                         .sse => if (ty.abiSize(zcu) <= 16) {
                             if (self.hasFeature(.avx)) {
                                 try self.asmRegisterRegister(.{ .v_q, .mov }, dst_regs[0].to64(), src_reg.to128());
@@ -180036,6 +180040,7 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
                     try self.genSetReg(src_addr_reg, .usize, src_mcv.address(), opts);
                     break :src_info .{ .addr_reg = src_addr_reg, .addr_lock = src_addr_lock };
                 },
+                .register_overflow => return self.genCopy(ty, dst_mcv, try self.copyToTmpFrame(ty, src_mcv, opts), opts),
                 .air_ref => |src_ref| return self.genCopy(ty, dst_mcv, try self.resolveInst(src_ref), opts),
                 else => return self.fail("TODO implement genCopy for {s} of {f}", .{
                     @tagName(src_mcv), ty.fmt(zcu),
@@ -180515,7 +180520,12 @@ fn genSetReg(
         .register_quadruple,
         => |src_regs| switch (dst_reg.class()) {
             .general_purpose => switch (src_regs[0].class()) {
-                .general_purpose => try cg.genSetReg(dst_reg, ty, .{ .register = src_regs[0] }, opts),
+                .general_purpose => if (cg.isTupleOfParts(ty, src_regs.len))
+                    // The parts are fields, all of them in one register now.
+                    try cg.genSetReg(dst_reg, ty, try cg.copyToTmpFrame(ty, src_mcv, opts), opts)
+                else
+                    // The low part of a larger value.
+                    try cg.genSetReg(dst_reg, ty, .{ .register = src_regs[0] }, opts),
                 else => unreachable,
             },
             .sse => switch (src_regs[0].class()) {
@@ -180830,6 +180840,27 @@ fn genSetReg(
         }),
         .air_ref => |src_ref| try cg.genSetReg(dst_reg, ty, try cg.resolveInst(src_ref), opts),
     }
+}
+
+/// Whether each of `parts_len` registers holds a field of `ty`, for example the value and the overflow bit
+/// of `@subWithOverflow`. The value can still be small enough for one register. A larger value can also be
+/// split into eightbytes, which are its fields only if field `i` starts at byte `8 * i`.
+fn isTupleOfParts(cg: *CodeGen, ty: Type, parts_len: usize) bool {
+    const zcu = cg.pt.zcu;
+    switch (zcu.intern_pool.indexToKey(ty.toIntern())) {
+        .tuple_type => |tuple_type| if (tuple_type.types.len != parts_len) return false,
+        else => return false,
+    }
+    if (ty.abiSize(zcu) > 8) for (0..parts_len) |field_index| {
+        if (ty.structFieldOffset(field_index, zcu) != 8 * field_index) return false;
+    };
+    return true;
+}
+
+fn copyToTmpFrame(cg: *CodeGen, ty: Type, src_mcv: MCValue, opts: CopyOptions) InnerError!MCValue {
+    const frame_index = try cg.allocFrameIndex(.initSpill(ty, cg.pt.zcu));
+    try cg.genSetMem(.{ .frame = frame_index }, 0, ty, src_mcv, opts);
+    return .{ .load_frame = .{ .index = frame_index } };
 }
 
 /// A value of 3, 5 or 6 bytes only lives in memory, so its slot was written in
@@ -185525,6 +185556,16 @@ const Temp = struct {
 
     fn writeRegs(dst: Temp, disp: i32, src_ty: Type, src_regs: []const Register, cg: *CodeGen) InnerError!void {
         const zcu = cg.pt.zcu;
+        if (cg.isTupleOfParts(src_ty, src_regs.len)) {
+            const field_types = zcu.intern_pool.indexToKey(src_ty.toIntern()).tuple_type.types;
+            for (src_regs, 0..) |src_reg, field_index| try dst.writeReg(
+                disp + @as(i32, @intCast(src_ty.structFieldOffset(field_index, zcu))),
+                .fromInterned(field_types.get(&zcu.intern_pool)[field_index]),
+                src_reg,
+                cg,
+            );
+            return;
+        }
         const classes = std.mem.sliceTo(&abi.classifySystemV(src_ty, zcu, cg.target, .other), .none);
         var next_class_index: u4 = 0;
         var part_disp = disp;

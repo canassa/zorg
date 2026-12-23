@@ -1309,3 +1309,28 @@ test "compare optional error sets" {
     try expect(S.eqlSingleton(error.B, error.B));
     try expect(!S.eqlSingleton(null, error.B));
 }
+
+test "error union payload with padding in each element" {
+    const S = struct {
+        noinline fn get(comptime T: type, x: T) error{Fail}!T {
+            return x;
+        }
+        noinline fn check(comptime T: type, x: T) !void {
+            const e = get(T, x);
+            const by_catch = e catch return error.Fail;
+            const by_try = try e;
+            const by_if = if (e) |y| y else |err| return err;
+            for ([_]T{ by_catch, by_try, by_if }) |y| {
+                try expect(y[0] == x[0]);
+                try expect(y[1] == x[1]);
+            }
+        }
+    };
+    try S.check([2]u13, .{ 0x1fff, 0x1427 });
+    try S.check([2]i13, .{ -1, -4096 });
+    try S.check([2]u3, .{ 7, 5 });
+    try S.check([2]u20, .{ 0xfffff, 0x81234 });
+    try S.check([2]bool, .{ true, true });
+    try S.check(@Vector(2, u13), .{ 0x1fff, 0x1427 });
+    try S.check(@Vector(2, bool), .{ true, true });
+}

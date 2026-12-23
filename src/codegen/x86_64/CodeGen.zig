@@ -184347,7 +184347,12 @@ fn truncateRegister(self: *CodeGen, ty: Type, reg: Register) !void {
     const zcu = pt.zcu;
     const int_info: InternPool.Key.IntType = if (ty.isAbiInt(zcu)) ty.intInfo(zcu) else .{
         .signedness = .unsigned,
-        .bits = @intCast(if (ty.hasBitRepresentation(zcu)) ty.bitSize(zcu) else ty.abiSize(zcu) * 8),
+        .bits = @intCast(switch (ty.zigTypeTag(zcu)) {
+            // Each element has padding, except for the bits of a vector of `bool`.
+            .array => ty.abiSize(zcu) * 8,
+            .vector => if (ty.childType(zcu).toIntern() == .bool_type) ty.bitSize(zcu) else ty.abiSize(zcu) * 8,
+            else => if (ty.hasBitRepresentation(zcu)) ty.bitSize(zcu) else ty.abiSize(zcu) * 8,
+        }),
     };
     const shift = std.math.cast(u6, 64 - int_info.bits % 64) orelse return;
     try self.spillEflagsIfOccupied();

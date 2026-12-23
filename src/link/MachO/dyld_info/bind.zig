@@ -52,6 +52,7 @@ pub const Bind = struct {
                 const seg = macho_file.segments.items[seg_id];
                 for (relocs) |rel| {
                     if (rel.type != .unsigned or rel.meta.length != 3 or rel.tag != .@"extern") continue;
+                    if (rel.isTargetUndef(atom.*, macho_file)) continue;
                     const rel_offset = rel.offset - atom.off;
                     const addend = rel.addend + rel.getRelocAddend(cpu_arch);
                     const sym = rel.getTargetSymbol(atom.*, macho_file);
@@ -306,6 +307,7 @@ pub const WeakBind = struct {
                 const seg = macho_file.segments.items[seg_id];
                 for (relocs) |rel| {
                     if (rel.type != .unsigned or rel.meta.length != 3 or rel.tag != .@"extern") continue;
+                    if (rel.isTargetUndef(atom.*, macho_file)) continue;
                     const rel_offset = rel.offset - atom.off;
                     const addend = rel.addend + rel.getRelocAddend(cpu_arch);
                     const sym = rel.getTargetSymbol(atom.*, macho_file);

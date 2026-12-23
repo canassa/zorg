@@ -2,6 +2,7 @@
 #skip x86_64-linux-none-incremental-llvm-lld-nopic
 #skip x86_64-windows-none-incremental-selfhosted-old-pic
 #skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+#skip aarch64-macos-incremental-selfhosted-old-pie
 
 #exe {
 -Mroot=main.zig

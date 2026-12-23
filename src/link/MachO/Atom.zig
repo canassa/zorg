@@ -600,9 +600,7 @@ pub fn resolveRelocs(self: Atom, macho_file: *MachO, buffer: []u8) !void {
         const rel_offset: usize = @intCast(rel.offset - self.off);
         const subtractor = if (rel.meta.has_subtractor) relocs[i - 1] else null;
 
-        if (rel.tag == .@"extern") {
-            if (rel.getTargetSymbol(self, macho_file).getFile(macho_file) == null) continue;
-        }
+        if (rel.isTargetUndef(self, macho_file)) continue;
 
         stream.end = rel_offset;
         self.resolveRelocInner(rel, subtractor, buffer, macho_file, &stream) catch |err| {

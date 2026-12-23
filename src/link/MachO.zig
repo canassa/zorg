@@ -344,8 +344,18 @@ pub fn deinit(self: *MachO) void {
 fn resetLinkState(self: *MachO) void {
     const gpa = self.base.comp.gpa;
 
-    // What the Zig object counted into the output symbol table.
-    if (self.getZigObject()) |zo| zo.output_symtab_ctx = .{};
+    if (self.getZigObject()) |zo| {
+        // What the Zig object counted into the output symbol table.
+        zo.output_symtab_ctx = .{};
+        // The places of its symbols in `resolver`.
+        @memset(zo.globals.items, 0);
+        // What the last link decided about its symbols, which can have other definitions now.
+        for (zo.symbols.items) |*sym| {
+            sym.sect_flags.store(0, .seq_cst);
+            sym.flags.import = false;
+            sym.flags.@"export" = false;
+        }
+    }
 
     const first_input: File.Index = (self.zig_object orelse 0) + 1;
     for (
@@ -1616,6 +1626,11 @@ fn reportUndefs(self: *MachO) !void {
     if (self.undefs.keys().len == 0) return; // Nothing to do
 
     const gpa = self.base.comp.gpa;
+    if (self.getZigObject()) |zo| {
+        try zo.removeUnusedUndefs(self);
+        if (self.undefs.count() == 0) return;
+    }
+
     const diags = &self.base.comp.link_diags;
     const max_notes = 4;
 

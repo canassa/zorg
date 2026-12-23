@@ -1,0 +1,227 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig ../change_exported_names/0/main.zig
+#update
+#check stdout {
+1 2
+#}
+
+#write main.zig ../change_exported_names/1/main.zig
+#update {
+names move to the other function#}
+#check stdout {
+2 1
+#}
+
+#write main.zig ../change_exported_names/2/main.zig
+#update {
+one function with two names#}
+#check stdout {
+2 2
+#}
+
+#write main.zig ../change_exported_names/3/main.zig
+#update {
+one name is removed#}
+#check errors {
+error: undefined symbol: _foo
+    note: referenced by main.o:_main.call
+#}
+
+#write main.zig ../change_exported_names/4/main.zig
+#update {
+removed name returns with another function#}
+#check stdout {
+1 2
+#}
+
+#write main.zig ../change_exported_names/5/main.zig
+#update {
+name replaced by another one#}
+#check errors {
+error: undefined symbol: _foo
+    note: referenced by main.o:_main.call
+#}
+
+#write main.zig ../change_exported_names/6/main.zig
+#update {
+undo#}
+#check stdout {
+1 2
+#}
+
+#write main.zig ../change_exported_names/7/main.zig
+#update {
+no exports#}
+#check errors {
+error: undefined symbol: _bar
+    note: referenced by main.o:_main.callOther
+error: undefined symbol: _foo
+    note: referenced by main.o:_main.call
+#}
+
+#write main.zig ../change_exported_names/8/main.zig
+#update {
+no exports and no uses#}
+#check stdout {
+0
+#}
+
+#write main.zig ../change_exported_names/9/main.zig
+#update {
+uses return with a weak and a strong export#}
+#check stdout {
+2 1
+#}
+
+#write main.zig ../change_exported_names/10/main.zig
+#update {
+the strong export becomes the weak one#}
+#check stdout {
+1 1
+#}
+
+#write main.zig ../change_exported_names/11/main.zig
+#update {
+only the weak export remains#}
+#check stdout {
+2 1
+#}
+
+#write main.zig ../change_exported_names/12/main.zig
+#update {
+hidden#}
+#check stdout {
+1 2
+#}
+
+#write main.zig ../change_exported_names/13/main.zig
+#update {
+not hidden any more#}
+#check stdout {
+2 1
+#}
+
+#write main.zig ../change_exported_names/14/main.zig
+#update {
+export of a declaration#}
+#check stdout {
+1 3
+#}
+
+#write main.zig ../change_exported_names/15/main.zig
+#update {
+declaration becomes extern#}
+#check errors {
+error: undefined symbol: _bar
+    note: referenced by main.o:_main.callOther
+#}
+
+#write main.zig ../change_exported_names/16/main.zig
+#update {
+extern declaration is defined elsewhere#}
+#check stdout {
+1 2
+#}
+
+#write main.zig ../change_exported_names/17/main.zig
+#update {
+declaration is exported again#}
+#check stdout {
+1 4
+#}
+
+#write main.zig ../change_exported_names/18/main.zig
+#update {
+function becomes a variable#}
+#check stdout {
+1 5
+#}
+
+#write main.zig ../change_exported_names/19/main.zig
+#update {
+variable becomes a constant#}
+#check stdout {
+1 6
+#}
+
+#write main.zig ../change_exported_names/20/main.zig
+#update {
+variable becomes a function#}
+#check stdout {
+1 7
+#}
+
+#write main.zig ../change_exported_names/21/main.zig
+#update {
+names get hidden#}
+#check stdout {
+1 2 0
+#}
+
+#write main.zig ../change_exported_names/22/main.zig
+#update {
+new functions while the names stay hidden#}
+#check stdout {
+1 2 36
+#}
+
+#write main.zig ../change_exported_names/23/main.zig
+#update {
+more new functions while the names stay hidden#}
+#check stdout {
+1 2 780
+#}
+
+#write main.zig ../change_exported_names/24/main.zig
+#update {
+the names are visible again#}
+#check stdout {
+2 1 1225
+#}
+
+#write main.zig ../change_exported_names/25/main.zig
+#update {
+new functions while the names are visible#}
+#check stdout {
+2 1 3160
+#}
+
+#write main.zig ../change_exported_names/26/main.zig
+#update {
+the use becomes weak#}
+#check stdout {
+1 2
+#}
+
+#write main.zig ../change_exported_names/27/main.zig
+#update {
+only a weak use of a removed name#}
+#check errors {
+error: undefined symbol: _foo
+    note: referenced by main.o:_main.weak_foo
+#}
+
+#write main.zig ../change_exported_names/28/main.zig
+#update {
+the use is not weak any more#}
+#check errors {
+error: undefined symbol: _foo
+    note: referenced by main.o:_main.call
+#}
+
+#write main.zig ../change_exported_names/29/main.zig
+#update {
+the use is weak again#}
+#check errors {
+error: undefined symbol: _foo
+    note: referenced by main.o:_main.weak_foo
+#}

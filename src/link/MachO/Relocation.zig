@@ -21,6 +21,12 @@ pub fn getTargetSymbol(rel: Relocation, atom: Atom, macho_file: *MachO) *Symbol 
     return ref.getSymbol(macho_file).?;
 }
 
+/// Whether nothing defines the target. Only code and data which is not used any more after an
+/// incremental update can refer to such a symbol, see `ZigObject.removeUnusedUndefs`.
+pub fn isTargetUndef(rel: Relocation, atom: Atom, macho_file: *MachO) bool {
+    return rel.tag == .@"extern" and rel.getTargetSymbolRef(atom, macho_file).getFile(macho_file) == null;
+}
+
 pub fn getTargetAtom(rel: Relocation, atom: Atom, macho_file: *MachO) *Atom {
     assert(rel.tag == .local);
     return atom.getFile(macho_file).getAtom(rel.target).?;

@@ -362,6 +362,58 @@ pub fn claimUnresolved(self: *ZigObject, macho_file: *MachO) void {
     }
 }
 
+/// After an incremental update, code and data which is not part of the program any more is still in the
+/// output. It does not require definitions of the symbols which it uses.
+pub fn removeUnusedUndefs(self: *ZigObject, macho_file: *MachO) !void {
+    const zcu = macho_file.base.comp.zcu.?;
+    if (zcu.generation == 0) return;
+    const gpa = zcu.gpa;
+    const ip = &zcu.intern_pool;
+
+    // Go from everything reachable to what it refers to, for example constants.
+    var used: std.array_hash_map.Auto(Atom.Index, void) = .empty;
+    defer used.deinit(gpa);
+    for (self.navs.keys(), self.navs.values()) |nav_index, metadata| {
+        const atom_index = self.symbols.items[metadata.symbol_index].atom_ref.index;
+        const resolved = ip.getNav(nav_index).resolved orelse continue;
+        if (resolved.value == .none) continue;
+        if (switch (ip.indexToKey(resolved.value)) {
+            .@"extern" => false, // the atom is from before
+            .func => try zcu.isReachable(.wrap(.{ .func = ip.unwrapCoercedFunc(resolved.value) })),
+            else => try zcu.isReachable(.wrap(.{ .nav_val = nav_index })),
+        }) try used.put(gpa, atom_index, {});
+    }
+    var i: usize = 0;
+    while (i < used.count()) : (i += 1) {
+        const atom = self.getAtom(used.keys()[i]) orelse continue;
+        for (atom.getRelocs(macho_file)) |rel| {
+            if (rel.tag != .@"extern") continue;
+            const ref = self.symbols.items[rel.target].atom_ref;
+            if (ref.file == self.index) try used.put(gpa, ref.index, {});
+        }
+    }
+
+    var undef_i: usize = macho_file.undefs.count();
+    while (undef_i > 0) {
+        undef_i -= 1;
+        switch (macho_file.undefs.values()[undef_i]) {
+            .refs => |*refs| {
+                var len: usize = 0;
+                for (refs.items) |ref| {
+                    if (ref.file == self.index and !used.contains(ref.index)) continue;
+                    refs.items[len] = ref;
+                    len += 1;
+                }
+                refs.shrinkRetainingCapacity(len);
+                if (len > 0) continue;
+                refs.deinit(gpa);
+                macho_file.undefs.swapRemoveAt(undef_i);
+            },
+            else => {},
+        }
+    }
+}
+
 pub fn scanRelocs(self: *ZigObject, macho_file: *MachO) !void {
     for (self.getAtoms()) |atom_index| {
         const atom = self.getAtom(atom_index) orelse continue;

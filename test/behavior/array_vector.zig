@@ -141,12 +141,10 @@ test "pointer elements" {
 }
 
 test "bool elements" {
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: vectors of these types as arguments
     try testLengths(bool);
 }
 
 test "elements with padding" {
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: vectors of these types as arguments
     inline for (.{ u1, u7, i24, u65, f80 }) |T| try testLengths(T);
 }
 

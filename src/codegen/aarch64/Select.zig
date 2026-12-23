@@ -15520,7 +15520,12 @@ pub fn checkVectorCallConv(isel: *Select, func_type: InternPool.Key.FuncType) !v
 }
 
 fn vectorAbiMatchesLlvm(isel: *Select, ty: ZigType) bool {
-    const info = isel.vectorAbi(ty) orelse return true;
+    const info = isel.vectorAbi(ty) orelse {
+        const zcu = isel.pt.zcu;
+        // Passed in memory or as the scalar of a single lane, except for lanes
+        // that fit one register only before they are promoted.
+        return !ty.isVector(zcu) or ty.bitSize(zcu) > 128 or ty.vectorLen(zcu) == 1;
+    };
     if (std.math.isPowerOfTwo(info.lanes)) return true;
     return info.lane_bits == @max(8, std.math.ceilPowerOfTwo(u16, info.bits) catch unreachable);
 }

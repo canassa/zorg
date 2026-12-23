@@ -2227,3 +2227,54 @@ test "runtime index into comptime-known array of aggregates holding a vector" {
     try S.doTheTest();
     try comptime S.doTheTest();
 }
+
+test "small lanes that need more than one register as arguments and results" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        fn Pass(comptime V: type) type {
+            const len = @typeInfo(V).vector.len;
+            const Lane = @typeInfo(V).vector.child;
+            return struct {
+                noinline fn select(first: bool, a: V, before: u64, b: V) V {
+                    return if (first and before == 7) a else b;
+                }
+                noinline fn flip(a: V, b: V, c: V) V {
+                    return (a ^ b) ^ c;
+                }
+                noinline fn lane(before: f64, v: V, index: usize, after: u32) Lane {
+                    const array: [len]Lane = v;
+                    return if (before == 1.5 and after == 9) array[index] else array[0];
+                }
+                fn check(a: [len]Lane, b: [len]Lane) !void {
+                    try expect(std.mem.eql(Lane, &a, &@as([len]Lane, select(true, a, 7, b))));
+                    try expect(std.mem.eql(Lane, &b, &@as([len]Lane, select(false, a, 7, b))));
+                    try expect(std.mem.eql(Lane, &a, &@as([len]Lane, flip(b, a, b))));
+                    for (a, 0..) |expected, index| try expect(lane(1.5, a, index, 9) == expected);
+                }
+            };
+        }
+        fn bits(comptime Lane: type, comptime len: usize) !void {
+            var a: [len]Lane = undefined;
+            var b: [len]Lane = undefined;
+            for (&a, &b, 0..) |*x, *y, i| {
+                const third = i % 3 == 0;
+                x.* = if (Lane == bool) third else @intFromBool(third);
+                y.* = if (Lane == bool) !third else @intFromBool(!third);
+            }
+            try Pass(@Vector(len, Lane)).check(a, b);
+        }
+    };
+    try S.bits(bool, 17);
+    try S.bits(bool, 32);
+    try S.bits(bool, 64);
+    try S.bits(u1, 17);
+    try S.bits(u1, 100);
+    try S.Pass(@Vector(5, u24)).check(.{ 1, 0xfffffe, 3, 0x800000, 5 }, .{ 6, 7, 0xabcdef, 9, 0xffffff });
+    try S.Pass(@Vector(5, i24)).check(.{ 1, -2, 3, -0x800000, 5 }, .{ 6, 7, -8, 9, 0x7fffff });
+    try S.Pass(@Vector(17, i5)).check(@splat(-3), .{ 1, -2, 3, -4, 5, -6, 7, -8, 9, -10, 11, -12, 13, -14, 15, -16, 0 });
+    try S.Pass(@Vector(17, i7)).check(@splat(-3), .{ 1, -2, 3, -4, 5, -6, 7, -8, 9, -10, 11, -12, 13, -14, 15, -64, 63 });
+}

@@ -12316,7 +12316,10 @@ fn beginLoopSwitch(isel: *Select, inst: Air.Inst.Index) !*Loop {
 fn loadLoopSwitchCondition(isel: *Select, inst: Air.Inst.Index, reg: Register) !void {
     const cond_vi = isel.live_values.get(inst).?;
     const slot = cond_vi.parent(isel).stack_slot;
-    try isel.loadReg(reg.alias, cond_vi.size(isel), cond_vi.signedness(isel), slot.base, slot.offset);
+    const zcu = isel.pt.zcu;
+    const cond_ty = isel.air.typeOf(isel.air.unwrapSwitch(inst).operand, &zcu.intern_pool);
+    const signedness: std.lang.Signedness = if (cond_ty.isAbiInt(zcu)) cond_ty.intInfo(zcu).signedness else .unsigned;
+    try isel.loadReg(reg.alias, cond_vi.size(isel), signedness, slot.base, slot.offset);
     isel.freeReg(reg.alias);
 }
 

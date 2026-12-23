@@ -2797,6 +2797,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
     const arena = arena_allocator.allocator();
 
     comp.clearMiscFailures();
+    comp.link_diags.clearUpdateErrors();
     comp.last_update_was_cache_hit = false;
     if (comp.time_report) |*tr| {
         tr.deinit(gpa); // this is information about an old update

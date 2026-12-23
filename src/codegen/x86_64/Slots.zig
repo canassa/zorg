@@ -7,6 +7,8 @@
 //! Only slots which nothing takes the address of take part: no store through a pointer and no call can
 //! change them. An instruction that is not listed in `effectOf` may write any register.
 //!
+//! On the way, it lets instructions read registers from where they were copied, see `Copies.zig`.
+//!
 //! `dropStores` then removes the stores of bytes that nothing loads, in any part of the function. Slots that
 //! debug info refers to are left alone by both, so a debugger can read and write variables.
 //!
@@ -22,7 +24,7 @@ ip: *const InternPool,
 tags: []Mir.Inst.Tag,
 ops: []Mir.Inst.Ops,
 datas: []Mir.Inst.Data,
-extra: []const u32,
+extra: []u32,
 /// Whether the address of a slot is used other than for direct accesses, by `FrameIndex`.
 excluded: std.bit_set.Dynamic,
 /// For each instruction, `no_label`, `opaque_label` or an index into `states` for a label
@@ -107,7 +109,7 @@ pub fn runVerified(
     gpa: Allocator,
     ip: *const InternPool,
     insts: Slice,
-    extra: []const u32,
+    extra: []u32,
     table: []const Mir.Inst.Index,
     frame_sizes: []const u31,
     target: *const std.Target,
@@ -116,10 +118,12 @@ pub fn runVerified(
     var before_list = insts.toMultiArrayList();
     before_list = try before_list.clone(gpa);
     defer before_list.deinit(gpa);
+    const before_extra = try gpa.dupe(u32, extra);
+    defer gpa.free(before_extra);
     try run(gpa, ip, insts, extra, table, frame_sizes);
     const before: Mir = .{
         .instructions = before_list.slice(),
-        .extra = extra,
+        .extra = before_extra,
         .string_bytes = &.{},
         .locals = &.{},
         .table = table,
@@ -127,10 +131,11 @@ pub fn runVerified(
     };
     var after = before;
     after.instructions = insts;
+    after.extra = extra;
     try SlotCheck.run(gpa, ip, target, cc, before, after);
 }
 
-pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []const u32, table: []const Mir.Inst.Index, frame_sizes: []const u31) Allocator.Error!void {
+pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []u32, table: []const Mir.Inst.Index, frame_sizes: []const u31) Allocator.Error!void {
     var slots: Slots = .{
         .gpa = gpa,
         .ip = ip,
@@ -154,7 +159,7 @@ pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []const u
     try slots.dropStores(frame_sizes);
 }
 
-/// Returns whether any access of a slot is left.
+/// Returns whether any access of a slot or any copy is left.
 fn excludeAddressed(slots: *Slots) bool {
     for ([_]bits.FrameIndex{ .ret_addr, .base_ptr, .stack_frame, .call_frame }) |frame|
         slots.excluded.set(@backingInt(frame));
@@ -162,6 +167,9 @@ fn excludeAddressed(slots: *Slots) bool {
     for (slots.tags, slots.ops, slots.datas) |tag, op, data| {
         switch (op) {
             .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => slots.excluded.set(@backingInt(data.fa.index)),
+            .rr => if (tag == .mov) {
+                any = true;
+            },
             else => if (memoryPayload(op, data)) |payload| {
                 const mem = memory(slots.extra, payload);
                 if (mem.info.base != .frame) continue;
@@ -198,12 +206,14 @@ const State = struct {
     holders: u16 = 0,
     /// Whether bits 32 to 63 of each register are zero.
     is_dword: u16 = 0,
+    copies: Copies.State = .{},
 
     fn forget(state: *State, reg: Register) void {
         if (reg == .none or !isGp(reg)) return;
         state.held[gpId(reg)] = @splat(.none);
         state.holders &= ~bit(reg);
         state.is_dword &= ~bit(reg);
+        state.copies.forget(reg);
     }
 
     fn add(state: *State, reg: Register, bytes: Bytes) void {
@@ -253,6 +263,7 @@ const State = struct {
             if (size == 0) entry.* = .none else entry.size = size;
         };
         state.is_dword &= other.is_dword;
+        state.copies.merge(&other.copies);
     }
 };
 
@@ -291,7 +302,17 @@ fn reuse(slots: *Slots) Allocator.Error!void {
         slots.useRegister(@intCast(index), &state);
         const tag = slots.tags[index];
         const op = slots.ops[index];
+        const effect: Effect = if (slots.isThreadLocal(op, slots.datas[index])) .unknown else effectOf(tag, op, slots.datas[index]);
+        const old = slots.datas[index];
+        if (state.copies.copied != 0 and tag != .pseudo) switch (effect) {
+            .none, .first, .first_ax_dx, .call => Copies.readOriginals(&state.copies, tag, op, &slots.datas[index], slots.extra),
+            .both, .end, .unknown => {},
+        };
         const data = slots.datas[index];
+        if (Copies.isCopy(tag, op, data) and state.copies.has(data.rr.r1, data.rr.r2, state.is_dword)) {
+            slots.kill(@intCast(index));
+            continue;
+        }
         if (isJump(tag, op)) {
             const label = &slots.labels[data.inst.inst];
             switch (label.*) {
@@ -304,11 +325,11 @@ fn reuse(slots: *Slots) Allocator.Error!void {
                 else => slots.states.items[label.*].merge(&state),
             }
         }
-        switch (if (slots.isThreadLocal(op, data)) .unknown else effectOf(tag, op, data)) {
+        switch (effect) {
             .none => {},
-            .first => slots.writeFirst(&state, tag, op, data),
+            .first => slots.writeFirst(&state, tag, op, data, old),
             .first_ax_dx => {
-                slots.writeFirst(&state, tag, op, data);
+                slots.writeFirst(&state, tag, op, data, old);
                 state.forget(.rax);
                 state.forget(.rdx);
             },
@@ -327,6 +348,7 @@ fn reuse(slots: *Slots) Allocator.Error!void {
             .end => reachable = false,
             .unknown => state = .{},
         }
+        if (effect == .call) state.copies.call();
     }
 }
 
@@ -384,7 +406,9 @@ fn useRegister(slots: *Slots, index: Mir.Inst.Index, state: *State) void {
 }
 
 /// Follows an instruction that writes its first operand and no other register or memory.
-fn writeFirst(slots: *const Slots, state: *State, tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) void {
+/// `old` is the instruction before `Copies` changed what it reads. The registers there hold the same bytes, and
+/// can do so for longer.
+fn writeFirst(slots: *const Slots, state: *State, tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data, old: Mir.Inst.Data) void {
     const is_move = tag == .mov and switch (op) {
         .rr => data.rr.fixes == ._,
         .rm, .mr => data.rx.fixes == ._,
@@ -395,7 +419,9 @@ fn writeFirst(slots: *const Slots, state: *State, tag: Mir.Inst.Tag, op: Mir.Ins
         state.write(access);
         if (!is_move or !data.rx.r1.isClass(.general_purpose)) return;
         const bytes = slots.trackable(access) orelse return;
-        if (byteSize(data.rx.r1.size()) == bytes.size) state.add(data.rx.r1, bytes);
+        if (byteSize(data.rx.r1.size()) != bytes.size) return;
+        state.add(data.rx.r1, bytes);
+        if (old.rx.r1 != data.rx.r1) state.add(old.rx.r1, bytes);
         return;
     }
     const reg = firstRegister(op, data) orelse return;
@@ -404,11 +430,11 @@ fn writeFirst(slots: *const Slots, state: *State, tag: Mir.Inst.Tag, op: Mir.Ins
     var held: [2]Bytes = @splat(.none);
     if (reg.isClass(.general_purpose)) switch (op) {
         .rr => if (is_move and data.rr.r2.isClass(.general_purpose)) {
-            held = state.held[gpId(data.rr.r2)];
+            held = state.held[gpId(old.rr.r2)];
             const size = byteSize(reg.size());
             for (&held) |*entry| entry.size = @min(entry.size, size);
         } else if (tag == .movzx and data.rr.r2.isClass(.general_purpose)) {
-            held = state.held[gpId(data.rr.r2)];
+            held = state.held[gpId(old.rr.r2)];
             const size = byteSize(data.rr.r2.size());
             for (&held) |*entry| entry.size = @min(entry.size, size);
         },
@@ -419,7 +445,9 @@ fn writeFirst(slots: *const Slots, state: *State, tag: Mir.Inst.Tag, op: Mir.Ins
         },
         else => {},
     };
+    const is_dword = state.is_dword;
     state.forget(reg);
+    if (Copies.isCopy(tag, op, data)) state.copies.copy(reg, data.rr.r2, is_dword);
     for (held) |bytes| if (bytes.size > 0) state.add(reg, bytes);
     switch (tag) {
         // These write the whole register if their result has 32 bits.
@@ -618,7 +646,7 @@ pub fn memory(extra: []const u32, payload: u32) Mir.Memory {
 }
 
 /// 0 if it is not known.
-fn byteSize(size: bits.Memory.Size) u8 {
+pub fn byteSize(size: bits.Memory.Size) u8 {
     return switch (size) {
         .byte, .low_byte => 1,
         .word => 2,
@@ -632,7 +660,7 @@ fn byteSize(size: bits.Memory.Size) u8 {
     };
 }
 
-fn isGp(reg: Register) bool {
+pub fn isGp(reg: Register) bool {
     return reg != .none and switch (reg.class()) {
         .general_purpose, .gphi => true,
         else => false,
@@ -640,11 +668,11 @@ fn isGp(reg: Register) bool {
 }
 
 /// ah to bh are parts of rax to rbx.
-fn gpId(reg: Register) u4 {
+pub fn gpId(reg: Register) u4 {
     return @intCast(reg.to64().id());
 }
 
-fn bit(reg: Register) u16 {
+pub fn bit(reg: Register) u16 {
     return @as(u16, 1) << gpId(reg);
 }
 
@@ -655,6 +683,7 @@ const Air = @import("../../Air.zig");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const bits = @import("bits.zig");
+const Copies = @import("Copies.zig");
 const InternPool = @import("../../InternPool.zig");
 const isJump = @import("Jumps.zig").isJump;
 const Mir = @import("Mir.zig");

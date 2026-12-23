@@ -176042,10 +176042,12 @@ fn genBinOpMir(
                 .register_offset => |ro| assert(ro.off == 0),
                 else => unreachable,
             }
-            for (dst_mcv.getRegs(), 0..) |dst_reg, dst_reg_i| {
-                const dst_reg_lock = self.register_manager.lockReg(dst_reg);
-                defer if (dst_reg_lock) |lock| self.register_manager.unlockReg(lock);
-
+            // The address of a constant must not go to a part of the destination.
+            const dst_regs = dst_mcv.getRegs();
+            var dst_reg_locks: [4]?RegisterLock = @splat(null);
+            for (dst_regs, dst_reg_locks[0..dst_regs.len]) |dst_reg, *lock| lock.* = self.register_manager.lockReg(dst_reg);
+            defer for (dst_reg_locks) |opt_lock| if (opt_lock) |lock| self.register_manager.unlockReg(lock);
+            for (dst_regs, 0..) |dst_reg, dst_reg_i| {
                 const mir_limb_tag: Mir.Inst.FixedTag = switch (dst_reg_i) {
                     0 => mir_tag,
                     1 => switch (mir_tag[1]) {

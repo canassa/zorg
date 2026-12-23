@@ -54,11 +54,20 @@ const Value = struct {
     kind: enum { entry, def, phi, unknown },
     inst: Index = 0,
     loc: Loc,
+    /// This many low bytes of it, with zeros above them.
+    extended: u8 = 8,
 
     const unknown: Value = .{ .kind = .unknown, .loc = .{ .reg = 0 } };
 
-    fn key(value: Value) [5]u32 {
-        return .{ @backingInt(value.kind), value.inst, value.loc.reg, value.loc.frame, @bitCast(value.loc.off) };
+    fn key(value: Value) [6]u32 {
+        return .{ @backingInt(value.kind), value.inst, value.loc.reg, value.loc.frame, @bitCast(value.loc.off), value.extended };
+    }
+
+    /// Whether this is `other`, or made from it.
+    fn isFrom(value: Value, other: Value) bool {
+        var all = value;
+        all.extended = other.extended;
+        return std.meta.eql(all, other);
     }
 
     pub fn format(value: Value, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -157,6 +166,18 @@ const State = struct {
         return @max(by_name, by_label, if (old == new) state.same[old] else 0);
     }
 
+    /// Whether the low bytes of both registers are at the same place in some slot. Bytes that were stored in parts
+    /// and loaded together have several names there.
+    fn sameInSlot(state: *const State, a: Reg, b: Reg, size: u8) bool {
+        for (state.slots.items) |x| {
+            if (x.toReg().common(a) < size) continue;
+            for (state.slots.items) |y| {
+                if (x.frame == y.frame and x.off == y.off and y.toReg().common(b) >= size) return true;
+            }
+        }
+        return false;
+    }
+
     /// Finds out which registers are the same, before their names are lost.
     fn compare(state: *State) void {
         for (&state.same, &state.new_regs, 0..) |*same, *new_reg, id| {
@@ -175,12 +196,12 @@ const State = struct {
     /// Makes all places that still have `value` unknown, because its definition runs again.
     fn retire(state: *State, value: Value) void {
         for ([_]*[16]Reg{ &state.regs, &state.new_regs }) |regs| for (regs) |*reg| {
-            if (std.meta.eql(reg.value, value)) reg.size = 0;
-            if (std.meta.eql(reg.whole, value)) reg.whole = .unknown;
+            if (reg.value.isFrom(value)) reg.size = 0;
+            if (reg.whole.isFrom(value)) reg.whole = .unknown;
         };
         var i: usize = 0;
         while (i < state.slots.items.len) {
-            if (std.meta.eql(state.slots.items[i].value, value)) _ = state.slots.swapRemove(i) else i += 1;
+            if (state.slots.items[i].value.isFrom(value)) _ = state.slots.swapRemove(i) else i += 1;
         }
     }
 
@@ -236,6 +257,11 @@ const State = struct {
             from.zero_to = 8;
         }
         if (dest_size < 4 or size < 8 and (source.zero_from > size or source.zero_to < 8)) from.whole = .unknown;
+        if (from.whole.kind == .unknown and from.size > 0 and from.value.extended == 8 and from.zero_from == from.size and from.zero_to == 8) {
+            // Every copy like this has the same name.
+            from.whole = from.value;
+            from.whole.extended = from.size;
+        }
         if (from.whole.kind == .unknown) {
             // Not the name that `define` uses: the low bytes can still have that one from the last round.
             from.whole = .{ .kind = .def, .inst = inst, .loc = .{ .reg = reg, .off = 1 } };
@@ -278,6 +304,37 @@ const State = struct {
                 if (slot.frame == frame and slot.off == off and slot.size >= reg.size and std.meta.eql(slot.value, reg.value)) break true;
             } else false;
             if (is_held) reg.value = state.find(frame, off, reg.size).?.value;
+        };
+    }
+
+    /// Whether the bytes of `mem` are in `a` where those of `other` are in `b`, and both hold the same value.
+    fn isCopyOf(a: Slot, mem: Mem, b: Slot, other_frame: u32) ?i32 {
+        if (a.frame != mem.frame or b.frame != other_frame or !std.meta.eql(a.value, b.value)) return null;
+        const start = @as(i64, mem.off) - a.off;
+        if (start < 0 or start + mem.size > @min(a.size, b.size)) return null;
+        return @intCast(b.off + start);
+    }
+
+    /// Gives the bytes of a slot the names that they have in the slots which it is a copy of.
+    fn spread(state: *State, gpa: Allocator, mem: Mem) Allocator.Error!void {
+        if (mem.size == 0 or mem.size > 8) return;
+        const count = state.slots.items.len;
+        for (0..count) |i| for (0..count) |j| {
+            const b = state.slots.items[j];
+            const off = isCopyOf(state.slots.items[i], mem, b, b.frame) orelse continue;
+            if (b.frame == mem.frame and off == mem.off) continue;
+            for (0..count) |k| {
+                const named = state.slots.items[k];
+                if (named.frame != b.frame or named.off != off or named.end < mem.size) continue;
+                var slot = named;
+                slot.frame = mem.frame;
+                slot.off = mem.off;
+                slot.size = @intCast(@min(slot.size, mem.size));
+                slot.end = @intCast(mem.size);
+                for (state.slots.items) |old| {
+                    if (std.meta.eql(old, slot)) break;
+                } else try state.slots.append(gpa, slot);
+            }
         };
     }
 
@@ -587,7 +644,8 @@ fn join(check: *SlotCheck, label: Index, preds: []const Index) Error!?State {
                 const size: u32 = @min(other.size, first.size);
                 const is_size: u32 = @intFromBool(other.size == first.size);
                 const score = 1 + is_size + 2 * if (by_name) is_first * 32 + is_kind * 16 + size else size * 4 + is_first * 2 + is_kind;
-                if (score <= best_score) continue;
+                // Slots with the same names have to choose the same one, whatever their order is.
+                if (score < best_score or score == best_score and std.mem.order(u32, &other.value.key(), &best.?.value.key()) != .lt) continue;
                 best = other;
                 best_score = score;
             }
@@ -773,6 +831,12 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction) Error
                 return state.copy(id, source, size, dest_size, index);
             }
             state.define(id, index);
+            const count = state.slots.items.len;
+            for (0..count) |i| for (0..count) |j| {
+                const b = state.slots.items[j];
+                const off = State.isCopyOf(state.slots.items[i], mem, b, b.frame) orelse continue;
+                if (b.frame != mem.frame or off != mem.off) try state.slots.append(check.temp(), .{ .frame = b.frame, .off = off, .size = size, .end = size, .value = state.regs[id].value });
+            };
             try state.slots.append(check.temp(), .{ .frame = mem.frame, .off = mem.off, .size = size, .end = size, .value = state.regs[id].value });
             if (dest_size >= 4) state.regs[id].zero_from = size;
             return;
@@ -803,6 +867,7 @@ fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!
         const old = before[0];
         if (verify) try check.verifyMissing(index, old);
         check.is_kept = false;
+        for (old.ops) |op| if (check.slotOf(op)) |mem| try state.spread(check.temp(), mem);
         try check.step(index, state, old);
         if (!check.is_kept) if (regId(old.ops[0])) |id| {
             state.same[id] = 0;
@@ -811,6 +876,7 @@ fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!
     } else {
         if (before.len != after.len) return check.fail(index, "another number of instructions");
         for (before, after) |old, new| {
+            for (old.ops) |op| if (check.slotOf(op)) |mem| try state.spread(check.temp(), mem);
             if (verify) try check.verifyReads(index, state, old, new);
             for (old.ops) |op| if (check.isThreadLocal(op)) {
                 // Becomes more instructions and maybe a call when it is emitted.
@@ -1017,7 +1083,14 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
                 });
             },
             .mem => |old_mem| switch (new_op) {
-                .mem => |new_mem| try check.verifyMem(index, state, old_mem, new_mem),
+                .mem => |new_mem| {
+                    const old_slot = check.slotOf(old_op);
+                    const new_slot = check.slotOf(new_op);
+                    if (old_slot != null and new_slot != null and !std.meta.eql(old_slot, new_slot)) {
+                        if (is_written or kind == .anything or kind == .call) return check.fail(index, "a write to another slot");
+                        try check.verifySlots(index, state, old_slot.?, new_slot.?);
+                    } else try check.verifyMem(index, state, old_mem, new_mem);
+                },
                 .reg => |new_reg| {
                     const mem = check.slotOf(old_op) orelse return check.fail(index, "a register instead of memory that is not a slot");
                     if (new_reg.class() != .general_purpose or regBytes(new_reg) != mem.size) return check.fail(index, "a register of another size");
@@ -1028,6 +1101,23 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
             },
         }
     }
+}
+
+/// Checks that a read of `new` gets the same bytes as one of `old` did.
+fn verifySlots(check: *SlotCheck, index: Index, state: *const State, old: Mem, new: Mem) Error!void {
+    if (check.addressed.contains(old.frame) or check.addressed.contains(new.frame)) return check.fail(index, "another slot, and one has an address");
+    if (old.size == 0 or old.size > 8 or old.size != new.size) return check.fail(index, "another slot, with an unknown size");
+    for (state.slots.items) |a| {
+        for (state.slots.items) |b| if (State.isCopyOf(a, old, b, new.frame) == new.off) return;
+        if (a.frame != old.frame or a.off != old.off or a.end < old.size) continue;
+        for (state.slots.items) |b| {
+            if (b.frame != new.frame or b.off != new.off or b.end < new.size) continue;
+            if (a.toReg().common(b.toReg()) >= old.size) return;
+        }
+    }
+    for (state.slots.items) |slot| if (slot.frame == old.frame or slot.frame == new.frame) print("{f}\n", .{slot});
+    check.printEdges(index, null, &.{ old, new });
+    return check.fail(index, "another slot with another value");
 }
 
 fn verifyMem(check: *SlotCheck, index: Index, state: *const State, old: Instruction.Memory, new: Instruction.Memory) Error!void {
@@ -1057,7 +1147,7 @@ fn verifyAddressReg(check: *SlotCheck, index: Index, state: *const State, old: R
 
 /// Checks that the low bytes of `new` in the new code are those of `old` in the old code.
 fn verifyReg(check: *SlotCheck, index: Index, state: *const State, old: u4, new: u4, size: u8) Error!void {
-    if (state.sameBytes(old, new) >= size) return;
+    if (state.sameBytes(old, new) >= size or state.sameInSlot(state.regs[old], state.new_regs[new], size)) return;
     print("old register {d}: {f}, new register {d}: {f}, {d} bytes are the same\n", .{ old, state.regs[old], new, state.new_regs[new], state.sameBytes(old, new) });
     return check.fail(index, "a register with another value");
 }
@@ -1070,15 +1160,20 @@ fn verifySame(check: *const SlotCheck, index: Index, state: *const State, id: u4
     }
     print("register {d}: {f}\n", .{ id, reg });
     for (state.slots.items) |slot| if (slot.frame == mem.frame) print("{f}\n", .{slot});
-    // The closest label shows where they became different.
+    check.printEdges(index, id, &.{mem});
+    return check.fail(index, "the register does not hold the value of the slot");
+}
+
+/// The closest label shows where they became different.
+fn printEdges(check: *const SlotCheck, index: Index, id: ?u4, mems: []const Mem) void {
     var label = index;
     while (label > 0 and !check.preds.contains(label)) label -= 1;
     var it = check.edges.iterator();
     while (it.next()) |entry| if (entry.key_ptr.to == label) {
-        print("edge to {d} from {d}: register {f}\n", .{ label, entry.key_ptr.from, entry.value_ptr.new_regs[id] });
-        for (entry.value_ptr.slots.items) |slot| if (slot.frame == mem.frame) print("  {f}\n", .{slot});
+        print("edge to {d} from {d}\n", .{ label, entry.key_ptr.from });
+        if (id) |reg| print("  register {f}\n", .{entry.value_ptr.new_regs[reg]});
+        for (entry.value_ptr.slots.items) |slot| for (mems) |mem| if (slot.frame == mem.frame) print("  {f}\n", .{slot});
     };
-    return check.fail(index, "the register does not hold the value of the slot");
 }
 
 /// Follows all paths in the new code from a store that is gone, up to where the bytes are written again.

@@ -179485,6 +179485,17 @@ const MoveStrategy = union(enum) {
         extract: Mir.Inst.FixedTag,
     };
 
+    /// `ah`, `ch`, `dh` and `bh` do not exist in an instruction with a REX prefix, which the registers
+    /// from `r8` on need. The low byte can hold another value, for example of an assembly with both.
+    fn needsLowByte(reg: Register, mem: Memory) bool {
+        if (reg.class() != .gphi) return false;
+        return switch (mem.mod) {
+            .rm => |rm| (mem.base == .reg and mem.base.reg.isExtended()) or
+                (rm.index != .none and rm.index.isExtended()),
+            .off => true,
+        };
+    }
+
     pub fn read(strat: MoveStrategy, cg: *CodeGen, dst_reg: Register, src_mem: Memory) !void {
         switch (strat) {
             .move_through_gpr => {
@@ -179510,6 +179521,19 @@ const MoveStrategy = union(enum) {
             },
             .load_store => |tag| {
                 if (tag[0] == ._ps and tag[1] == .movl) try cg.asmRegisterRegister(.{ ._ps, .xor }, dst_reg, dst_reg);
+                if (needsLowByte(dst_reg, src_mem)) {
+                    const low_reg = dst_reg.to64().to8();
+                    if ((src_mem.base == .reg and src_mem.base.reg.id() == dst_reg.id()) or
+                        (src_mem.mod == .rm and src_mem.mod.rm.index != .none and src_mem.mod.rm.index.id() == dst_reg.id()))
+                    {
+                        // The low byte is part of the address, so it holds no other value.
+                        try cg.asmRegisterMemory(tag, low_reg, src_mem);
+                        return cg.asmRegisterRegister(.{ ._, .mov }, dst_reg, low_reg);
+                    }
+                    try cg.asmRegisterRegister(.{ ._g, .xch }, low_reg, dst_reg);
+                    try cg.asmRegisterMemory(tag, low_reg, src_mem);
+                    return cg.asmRegisterRegister(.{ ._g, .xch }, low_reg, dst_reg);
+                }
                 try cg.asmRegisterMemory(tag, switch (tag[1]) {
                     else => dst_reg,
                     .lea => if (dst_reg.size().bitSize(cg.target) >= 32) dst_reg else dst_reg.to32(),
@@ -179564,7 +179588,12 @@ const MoveStrategy = union(enum) {
                 });
                 try cg.asmMemoryRegister(.{ ._, .mov }, dst_mem, tmp_reg.toSize(dst_mem.mod.rm.size, cg.target));
             },
-            .load_store => |tag| try cg.asmMemoryRegister(tag, dst_mem, src_reg),
+            .load_store => |tag| if (needsLowByte(src_reg, dst_mem)) {
+                const low_reg = src_reg.to64().to8();
+                try cg.asmRegisterRegister(.{ ._g, .xch }, low_reg, src_reg);
+                try cg.asmMemoryRegister(tag, dst_mem, low_reg);
+                try cg.asmRegisterRegister(.{ ._g, .xch }, low_reg, src_reg);
+            } else try cg.asmMemoryRegister(tag, dst_mem, src_reg),
             .load_store_x87 => if (cg.register_manager.isKnownRegFree(.st7)) {
                 try cg.asmRegister(.{ .f_, .ld }, src_reg);
                 try cg.asmMemory(.{ .f_p, .st }, dst_mem);

@@ -2869,3 +2869,32 @@ fn testCtzWide() !void {
     try expect(testOneCtz(i96, 1 << 70) == 70);
     try expect(testOneCtz(i96, 0) == 96);
 }
+
+test "store the result of a byte division through a pointer in any register" {
+    const S = struct {
+        const Pair = extern struct { a: u32, b: u8 };
+        // With many parameters the pointer and the index are in the registers that come last.
+        noinline fn unsigned(_: usize, _: usize, _: usize, _: usize, p: [*]u8, i: usize) void {
+            p[i] = (p[i] + 1) % 3;
+        }
+        noinline fn field(_: usize, _: usize, _: usize, _: usize, _: usize, p: *Pair) void {
+            p.b = (p.b + 1) % 3;
+        }
+        noinline fn rem(_: usize, _: usize, _: usize, _: usize, p: [*]i8, i: usize) void {
+            p[i] = @rem(p[i], 5);
+        }
+        noinline fn mod(_: usize, _: usize, _: usize, _: usize, p: [*]i8, i: usize) void {
+            p[i] = @mod(p[i], 5);
+        }
+    };
+    var bytes: [3]u8 = .{ 6, 7, 8 };
+    S.unsigned(1, 2, 3, 4, &bytes, 1);
+    try expect(std.mem.eql(u8, &bytes, &.{ 6, 2, 8 }));
+    var signed: [3]i8 = .{ -7, -8, 9 };
+    S.rem(1, 2, 3, 4, &signed, 1);
+    S.mod(1, 2, 3, 4, &signed, 0);
+    try expect(std.mem.eql(i8, &signed, &.{ 3, -3, 9 }));
+    var pair: S.Pair = .{ .a = 5, .b = 7 };
+    S.field(1, 2, 3, 4, 5, &pair);
+    try expect(pair.a == 5 and pair.b == 2);
+}

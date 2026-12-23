@@ -659,3 +659,27 @@ test "class operands next to operands in named registers (x86_64)" {
     try expectEqual(12, S.rdiOutputs());
     try expectEqual(9, S.rdiInputs(14, 5));
 }
+
+test "high byte registers next to memory operands in extended registers (x86_64)" {
+    if (builtin.target.cpu.arch != .x86_64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_c and builtin.os.tag == .windows) return error.SkipZigTest; // MSVC doesn't support inline assembly
+
+    const S = struct {
+        // The last parameter arrives in r9.
+        noinline fn swapBytes(_: u64, _: u64, _: u64, _: u64, _: u64, p: *[2]u8) u16 {
+            var low: u8 = 0;
+            var high: u8 = 0;
+            asm volatile ("xchgb %%al, %%ah"
+                : [low] "={al}" (low),
+                  [high] "={ah}" (high),
+                : [a] "{al}" (p[0]),
+                  [b] "{ah}" (p[1]),
+            );
+            p[1] = high;
+            return low;
+        }
+    };
+    var bytes: [2]u8 = .{ 0x34, 0x12 };
+    try expectEqual(0x12, S.swapBytes(0, 0, 0, 0, 0, &bytes));
+    try expectEqual([2]u8{ 0x34, 0x34 }, bytes);
+}

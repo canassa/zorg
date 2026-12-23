@@ -4354,7 +4354,10 @@ const Symbol = struct {
                     ri = reloc.next;
                 }
             }
+            sym_id.updateGotEntries(elf);
+        }
 
+        fn updateGotEntries(sym_id: Symbol.Id, elf: *Elf) void {
             if (elf.got.getIndex(.{ .symbol = sym_id })) |got_index| {
                 elf.updateGotEntry(got_index);
             }
@@ -7376,7 +7379,8 @@ fn updateNavPlacement(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index, nmi
     const shndx = try elf.navSection(nav_resolved);
     const alignment = navAlignment(zcu, nav_index);
     try shndx.ensureAligned(elf, alignment);
-    if (elf.getNodeShndx(old_ni) == shndx) {
+    const old_shndx = elf.getNodeShndx(old_ni);
+    if (old_shndx == shndx) {
         if (alignment.order(old_ni.alignment(&elf.mf)).compare(.gt)) {
             try old_ni.realign(gpa, &elf.mf, alignment);
         }
@@ -7397,8 +7401,41 @@ fn updateNavPlacement(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index, nmi
             elf.moveSymbolToNode(gsi.ptr(elf).symtab_index, new_ni, shndx, elf.navType(nav_resolved));
         }
     }
+    if (old_shndx.flags(elf).TLS != shndx.flags(elf).TLS) {
+        try elf.updateTargetDsoRelocs(.local(nmi.symbol(elf)));
+        var opt_gsi: Symbol.Global.Index.Optional = if (elf.node_global_symbols.get(new_ni)) |gsi| .wrap(gsi) else .none;
+        while (opt_gsi.unwrap()) |gsi| : (opt_gsi = gsi.ptr(elf).next_in_node) {
+            try elf.updateTargetDsoRelocs(.global(gsi));
+            if (gsi.findAliaser(elf)) |alias_gsi| try elf.updateTargetDsoRelocs(.global(alias_gsi));
+        }
+    }
     var old_node = old_ni.toOptional();
     try elf.deleteNode(&old_node);
+}
+/// Creates or deletes the runtime relocations of everything which targets `sym_id`, because the symbol
+/// became a TLS symbol or stopped being one, so `classifySymbolValue` has another result. Whatever still
+/// uses the symbol will be updated, but code and data which is not referenced any more will not.
+fn updateTargetDsoRelocs(elf: *Elf, sym_id: Symbol.Id) Error!void {
+    if (elf.ehdrType() == .REL or elf.shndx.dynamic == .UNDEF) return;
+    const first_target_reloc = sym_id.index(elf).ptr(elf).first_target_reloc;
+    var len: usize = 4; // the GOT entries `symbol`, `tpoff`, `tlsgd0`, `tlsgd1`
+    var ri = first_target_reloc;
+    while (ri != .none) : (ri = ri.get(elf).next) len += 1;
+    try elf.shndx.rela_dyn.relaEnsureAdditionalCapacity(elf, len);
+
+    ri = first_target_reloc;
+    while (ri != .none) : (ri = ri.get(elf).next) {
+        const reloc = ri.get(elf);
+        reloc.deleteOutputRel(elf);
+        reloc.rela_index = elf.addDsoRelocAssumeCapacity(
+            reloc.node.unwrap().?,
+            reloc.offset,
+            sym_id,
+            reloc.addend,
+            reloc.type,
+        );
+    }
+    sym_id.updateGotEntries(elf);
 }
 fn moveSymbolToNode(
     elf: *Elf,
@@ -10133,8 +10170,8 @@ fn updateGotEntry(elf: *Elf, got_index: usize) void {
             } },
         },
         .tlsgd1 => |sym| switch (elf.classifySymbolValue(sym)) {
-            .static => .{ .unsigned = sym.value(elf) },
-            .static_relative => unreachable, // TLS variables should be in TLS sections, which do not return `.static_relative`
+            // `.static_relative` means that this is not a TLS variable any more, so the entry is unused.
+            .static, .static_relative => .{ .unsigned = sym.value(elf) },
             .dynamic => .{ .reloc = .{
                 .type = .dtpOff(elf),
                 .dynsym_index = sym.unwrap().global.dynsymIndex(elf).?,

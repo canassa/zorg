@@ -16,6 +16,7 @@ pub fn move(
     insts: *std.MultiArrayList(Mir.Inst),
     table: []Mir.Inst.Index,
     paths: []Path,
+    known_calls: []DeadMoves.Call,
     /// Restores the unwind information after the epilogue changed it.
     cold_start: Mir.Inst,
 ) Allocator.Error!void {
@@ -68,6 +69,7 @@ pub fn move(
         data.inst.inst = map[data.inst.inst];
     };
     for (table) |*entry| entry.* = map[entry.*];
+    for (known_calls) |*call| call.inst = map[call.inst];
     insts.deinit(gpa);
     insts.* = new;
 }
@@ -162,6 +164,7 @@ const Slice = std.MultiArrayList(Mir.Inst).Slice;
 
 const Allocator = std.mem.Allocator;
 const bits = @import("bits.zig");
+const DeadMoves = @import("DeadMoves.zig");
 const Jumps = @import("Jumps.zig");
 const Mir = @import("Mir.zig");
 const std = @import("std");

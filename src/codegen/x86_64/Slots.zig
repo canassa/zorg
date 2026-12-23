@@ -9,7 +9,9 @@
 //!
 //! On the way, it lets instructions read registers from where they were copied, see `Copies.zig`.
 //!
-//! `dropStores` then removes the stores of bytes that nothing loads, in any part of the function. Slots that
+//! `DeadMoves.zig` removes the instructions that nothing needs any more.
+//!
+//! `dropStores` removes the stores of bytes that nothing loads, in any part of the function. Slots that
 //! debug info refers to are left alone by both, so a debugger can read and write variables.
 //!
 //! `SlotCheck.zig` proves the result with an implementation of its own.
@@ -32,8 +34,8 @@ excluded: std.bit_set.Dynamic,
 labels: []u32,
 states: std.ArrayList(State),
 
-const no_label = std.math.maxInt(u32);
-const opaque_label = no_label - 1;
+pub const no_label = std.math.maxInt(u32);
+pub const opaque_label = no_label - 1;
 /// A forward label before the first jump to it was seen.
 const new_label = no_label - 2;
 
@@ -68,7 +70,8 @@ const Loaded = struct {
     }
 };
 
-fn dropStores(slots: *Slots, frame_sizes: []const u31) Allocator.Error!void {
+/// Returns whether any went away.
+fn dropStores(slots: *Slots, frame_sizes: []const u31) Allocator.Error!bool {
     const loaded = try slots.gpa.alloc(Loaded, frame_sizes.len);
     defer slots.gpa.free(loaded);
     for (loaded, frame_sizes) |*frame, size| frame.* = .init(size);
@@ -81,13 +84,17 @@ fn dropStores(slots: *Slots, frame_sizes: []const u31) Allocator.Error!void {
             frame.parts |= frame.mask(access);
         }
     }
-    if (!any) return;
+    if (!any) return false;
+    any = false;
     for (slots.tags, slots.ops, slots.datas, 0..) |tag, op, data, index| {
         const access = slots.accessOf(tag, op, data) orelse continue;
         if (!slots.isDroppable(tag, op, access)) continue;
         const frame = &loaded[access.frame];
-        if (frame.parts & frame.mask(access) == 0) slots.kill(@intCast(index));
+        if (frame.parts & frame.mask(access) != 0) continue;
+        slots.kill(@intCast(index));
+        any = true;
     }
+    return any;
 }
 
 /// Whether the instruction does nothing but to write bytes that only direct accesses can load.
@@ -112,15 +119,15 @@ pub fn runVerified(
     extra: []u32,
     table: []const Mir.Inst.Index,
     frame_sizes: []const u31,
+    interface: DeadMoves.Interface,
     target: *const std.Target,
-    cc: std.lang.CallingConvention,
 ) SlotCheck.Error!void {
     var before_list = insts.toMultiArrayList();
     before_list = try before_list.clone(gpa);
     defer before_list.deinit(gpa);
     const before_extra = try gpa.dupe(u32, extra);
     defer gpa.free(before_extra);
-    try run(gpa, ip, insts, extra, table, frame_sizes);
+    try run(gpa, ip, insts, extra, table, frame_sizes, interface);
     const before: Mir = .{
         .instructions = before_list.slice(),
         .extra = before_extra,
@@ -132,10 +139,10 @@ pub fn runVerified(
     var after = before;
     after.instructions = insts;
     after.extra = extra;
-    try SlotCheck.run(gpa, ip, target, cc, before, after);
+    try SlotCheck.run(gpa, ip, target, interface, before, after);
 }
 
-pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []u32, table: []const Mir.Inst.Index, frame_sizes: []const u31) Allocator.Error!void {
+pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []u32, table: []const Mir.Inst.Index, frame_sizes: []const u31, interface: DeadMoves.Interface) Allocator.Error!void {
     var slots: Slots = .{
         .gpa = gpa,
         .ip = ip,
@@ -155,8 +162,12 @@ pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []u32, ta
     if (!slots.excludeAddressed()) return;
     slots.labels = try gpa.alloc(u32, insts.len + 1);
     slots.findLabels(table);
-    try slots.reuse();
-    try slots.dropStores(frame_sizes);
+    const infos = try gpa.alloc(DeadMoves.Info, insts.len + 1);
+    defer gpa.free(infos);
+    var dead: DeadMoves = .init(&slots, table, interface, infos);
+    try slots.reuse(&dead);
+    dead.run(interface.calls);
+    if (try slots.dropStores(frame_sizes)) dead.remove();
 }
 
 /// Returns whether any access of a slot or any copy is left.
@@ -281,7 +292,7 @@ const Holders = struct {
 /// The bytes of a slot that an instruction accesses, or all of them if `size` is 0.
 const Access = struct { frame: u32, off: i32, size: u32 };
 
-fn reuse(slots: *Slots) Allocator.Error!void {
+fn reuse(slots: *Slots, dead: *DeadMoves) Allocator.Error!void {
     var state: State = .{};
     var reachable = true;
     for (0..slots.tags.len) |index| {
@@ -349,6 +360,7 @@ fn reuse(slots: *Slots) Allocator.Error!void {
             .unknown => state = .{},
         }
         if (effect == .call) state.copies.call();
+        dead.add(@intCast(index), effect);
     }
 }
 
@@ -379,6 +391,9 @@ fn useRegister(slots: *Slots, index: Mir.Inst.Index, state: *State) void {
     // Everything but the extensions reads as much as the register is wide.
     if (has_reg and tag != .movzx and tag != .movsx and byteSize(reg.size()) != bytes.size) return;
     const source = (state.find(bytes, reg) orelse return).toBitSize(8 * @as(u64, bytes.size));
+
+    // `DeadMoves` takes these for ones that do not read the register.
+    if ((tag == .xor or tag == .sub) and op.* == .rm and reg == source) return;
 
     if (tag == .mov and reg.id() == source.id() and (bytes.size != 4 or state.is_dword & bit(reg) != 0)) {
         slots.kill(index);
@@ -458,7 +473,7 @@ fn writeFirst(slots: *const Slots, state: *State, tag: Mir.Inst.Tag, op: Mir.Ins
     }
 }
 
-const Effect = enum {
+pub const Effect = enum {
     /// Writes neither general purpose registers nor slots.
     none,
     /// Writes at most the first operand.
@@ -599,7 +614,7 @@ fn kill(slots: *Slots, index: Mir.Inst.Index) void {
     slots.datas[index] = .{ .none = .{} };
 }
 
-fn isMemoryFirst(op: Mir.Inst.Ops) bool {
+pub fn isMemoryFirst(op: Mir.Inst.Ops) bool {
     return switch (op) {
         .m, .mi_s, .mi_u, .mr, .mrr, .mri => true,
         else => false,
@@ -660,11 +675,22 @@ pub fn byteSize(size: bits.Memory.Size) u8 {
     };
 }
 
-pub fn isGp(reg: Register) bool {
-    return reg != .none and switch (reg.class()) {
-        .general_purpose, .gphi => true,
-        else => false,
+/// For each register, the bit of the general purpose register that it is or is a part of, or 0.
+pub const gp_bits: [256]u16 = table: {
+    var table: [256]u16 = @splat(0);
+    @setEvalBranchQuota(10_000);
+    for (std.enums.values(Register)) |reg| switch (reg) {
+        .none => {},
+        else => switch (reg.class()) {
+            .general_purpose, .gphi => table[@backingInt(reg)] = @as(u16, 1) << @intCast(reg.to64().id()),
+            else => {},
+        },
     };
+    break :table table;
+};
+
+pub fn isGp(reg: Register) bool {
+    return gp_bits[@backingInt(reg)] != 0;
 }
 
 /// ah to bh are parts of rax to rbx.
@@ -684,6 +710,7 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const bits = @import("bits.zig");
 const Copies = @import("Copies.zig");
+const DeadMoves = @import("DeadMoves.zig");
 const InternPool = @import("../../InternPool.zig");
 const isJump = @import("Jumps.zig").isJump;
 const Mir = @import("Mir.zig");

@@ -1,4 +1,4 @@
-//! Proves that `Slots.zig` and `Copies.zig` did not change what a function does.
+//! Proves that `Slots.zig`, `Copies.zig` and `DeadMoves.zig` did not change what a function does.
 //!
 //! This shares no analysis with the passes. It looks at the machine instructions that MIR is lowered to and
 //! numbers the values of registers and slots, across branches and loops, for the code before and after the
@@ -6,7 +6,8 @@
 //! proves liveness: without an instruction, the register that it wrote has another value in the new code, and
 //! any path from there to a read of the register is an error. The same goes for the flags.
 //!
-//! A store may go away if no path from it leads to a load of the bytes. Calls and returns read all registers.
+//! A store may go away if no path from it leads to a load of the bytes. Calls read the registers with
+//! arguments, and all registers where codegen did not say which these are.
 
 const SlotCheck = @This();
 
@@ -31,6 +32,10 @@ uses: std.ArrayList(Use) = .empty,
 first_uses: []u32 = &.{},
 /// All loads of each slot.
 reads: std.array_hash_map.Auto(u32, std.ArrayList(Mem)) = .empty,
+/// What codegen knows about the registers of calls.
+calls: std.array_hash_map.Auto(Index, DeadMoves.Call) = .empty,
+/// A return reads these.
+returned: u16,
 /// Whether the last instruction wrote what the register held.
 is_kept: bool = false,
 /// Debug info says that variables are in these registers.
@@ -42,6 +47,7 @@ const Use = struct { kind: enum { read, write }, mem: Mem };
 
 const Edge = struct { from: Index, to: Index };
 const fallthrough = std.math.maxInt(Index);
+const all_regs = std.math.maxInt(u16);
 
 /// Identifies a value by where it comes from.
 const Value = struct {
@@ -307,7 +313,7 @@ pub fn run(
     gpa: Allocator,
     ip: *const InternPool,
     target: *const std.Target,
-    cc: std.lang.CallingConvention,
+    interface: DeadMoves.Interface,
     before: Mir,
     after: Mir,
 ) Error!void {
@@ -318,8 +324,8 @@ pub fn run(
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    var lower_before: Lower = .{ .target = target, .allocator = gpa, .mir = before, .cc = cc, .src_loc = .unneeded };
-    var lower_after: Lower = .{ .target = target, .allocator = gpa, .mir = after, .cc = cc, .src_loc = .unneeded };
+    var lower_before: Lower = .{ .target = target, .allocator = gpa, .mir = before, .cc = interface.cc, .src_loc = .unneeded };
+    var lower_after: Lower = .{ .target = target, .allocator = gpa, .mir = after, .cc = interface.cc, .src_loc = .unneeded };
     var check: SlotCheck = .{
         .arena = arena_state.allocator(),
         .scratch = .{ .init(gpa), .init(gpa) },
@@ -328,8 +334,11 @@ pub fn run(
         .after = after,
         .lower_before = &lower_before,
         .lower_after = &lower_after,
+        .returned = interface.ret | DeadMoves.bitOf(.rsp) | DeadMoves.bitOf(.rbp),
     };
     defer for (&check.scratch) |*scratch| scratch.deinit();
+    for (interface.calls) |call| try check.calls.put(check.arena, call.inst, call);
+    for (abi.getCalleePreservedRegs(interface.cc)) |reg| check.returned |= DeadMoves.bitOf(reg);
     try check.findAddressed();
     try check.findPreds();
     try check.findUses();
@@ -576,7 +585,8 @@ fn join(check: *SlotCheck, label: Index, preds: []const Index) Error!?State {
                 const is_first: u32 = @intFromBool(std.meta.eql(other.value, first.value));
                 const is_kind: u32 = @intFromBool(other.is_whole == first.is_whole);
                 const size: u32 = @min(other.size, first.size);
-                const score = 1 + if (by_name) is_first * 32 + is_kind * 16 + size else size * 4 + is_first * 2 + is_kind;
+                const is_size: u32 = @intFromBool(other.size == first.size);
+                const score = 1 + is_size + 2 * if (by_name) is_first * 32 + is_kind * 16 + size else size * 4 + is_first * 2 + is_kind;
                 if (score <= best_score) continue;
                 best = other;
                 best_score = score;
@@ -635,7 +645,7 @@ fn kindOf(inst: Instruction) Kind {
         .mov,   .movzx, .movsx, .movsxd, .lea,   .add,   .adc,    .sub,  .sbb,   .@"and", .@"or", .xor,    .not,  .neg,  .inc,  .dec,
         .shl,   .shr,   .sal,   .sar,    .rol,   .ror,   .rcl,    .rcr,  .shld,  .shrd,   .shlx,  .shrx,   .sarx, .rorx, .bsf,  .bsr,
         .bswap, .btc,   .btr,   .bts,    .lzcnt, .tzcnt, .popcnt, .andn, .bextr, .blsi,   .blsr,  .blsmsk, .bzhi, .pdep, .pext, .movd,
-        .movq,  .vmovd, .vmovq,
+        .movq,  .vmovd, .vmovq, .movbe,
     };
     if (std.mem.findScalar(Instruction.Mnemonic, &exact, inst.encoding.mnemonic) != null) return .writes_first;
     if (std.mem.startsWith(u8, name, "cmov") or std.mem.startsWith(u8, name, "set")) return .writes_first;
@@ -676,7 +686,7 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction) Error
     switch (kind) {
         .nothing, .reads => return,
         .call => {
-            for (0..12) |id| if (id != Register.rsp.id() and id != Register.rbp.id()) state.define(@intCast(id), index);
+            for (0..16) |id| if (check.writtenByCall(index) & @as(u16, 1) << @intCast(id) != 0) state.define(@intCast(id), index);
             return;
         },
         .anything => {
@@ -714,6 +724,13 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction) Error
             .size = @min(reg.size, size),
             .end = @min(size, if (reg.zero_from <= reg.size) @max(reg.size, reg.zero_to) else reg.size),
             .value = reg.value,
+        }) else if (reg.zero_from < size) try state.slots.append(check.temp(), .{
+            // The same name, to remember the zeros.
+            .frame = mem.frame,
+            .off = mem.off,
+            .size = reg.zero_from,
+            .end = @min(size, reg.zero_to),
+            .value = whole,
         });
         state.unify(mem.frame, mem.off);
         return;
@@ -747,6 +764,12 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction) Error
                 };
                 var source = slot.toReg();
                 if (slot.size == 8) source.whole = slot.value;
+                // Another name of the slot can know that its upper bytes are zero.
+                for (state.slots.items) |other| {
+                    if (other.frame != mem.frame or other.off != mem.off or other.size >= source.zero_from or other.end < size) continue;
+                    source.zero_from = other.size;
+                    source.zero_to = other.end;
+                }
                 return state.copy(id, source, size, dest_size, index);
             }
             state.define(id, index);
@@ -761,6 +784,12 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction) Error
         .mov, .lea, .add, .sub, .@"and", .@"or", .xor, .movd, .vmovd => state.regs[id].zero_from = dest_size,
         else => {},
     };
+}
+
+/// Without r12 to r15, which every callee preserves, and the registers of the frame.
+fn writtenByCall(check: *const SlotCheck, index: Index) u16 {
+    const call = check.calls.get(index) orelse return 0xfff & ~(DeadMoves.bitOf(.rsp) | DeadMoves.bitOf(.rbp));
+    return call.writes;
 }
 
 /// Goes over an instruction in the old and in the new code, with the state in front of it.
@@ -792,7 +821,7 @@ fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!
                 }
             };
             try check.step(index, state, old);
-            stepNew(state, new);
+            stepNew(state, new, check.writtenByCall(index));
         }
     }
     if (verify) for (0..16) |id| {
@@ -802,14 +831,14 @@ fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!
 }
 
 /// Follows an instruction in the new code, after `step` did so in the old code. It had the same inputs in both.
-fn stepNew(state: *State, inst: Instruction) void {
+fn stepNew(state: *State, inst: Instruction, written_by_call: u16) void {
     const flags = flagsOf(inst);
     if (flags.writes == .all) state.same_flags = true;
     const rax: u4 = @intCast(Register.rax.id());
     const rdx: u4 = @intCast(Register.rdx.id());
     switch (kindOf(inst)) {
         .nothing, .reads => {},
-        .call => for (0..12) |id| if (id != Register.rsp.id() and id != Register.rbp.id()) state.wrote(@intCast(id), 8),
+        .call => for (0..16) |id| if (written_by_call & @as(u16, 1) << @intCast(id) != 0) state.wrote(@intCast(id), 8),
         // What is not the same can stay so.
         .anything => for (0..16) |id| state.wrote(@intCast(id), 0),
         .writes_ax_dx => switch (inst.encoding.mnemonic) {
@@ -883,7 +912,7 @@ fn overwritesFirst(inst: Instruction) bool {
     const name = @tagName(inst.encoding.mnemonic);
     return switch (inst.encoding.mnemonic) {
         // zig fmt: off
-        .mov, .movzx, .movsx, .movsxd, .lea, .pop, .lzcnt, .tzcnt, .popcnt, .andn, .bextr, .blsi, .blsr, .blsmsk, .bzhi,
+        .mov, .movbe, .movzx, .movsx, .movsxd, .lea, .pop, .lzcnt, .tzcnt, .popcnt, .andn, .bextr, .blsi, .blsr, .blsmsk, .bzhi,
         .pdep, .pext, .shlx, .shrx, .sarx, .rorx, .movd, .movq, .vmovd, .vmovq => true,
         // zig fmt: on
         .imul => inst.ops[2] != .none,
@@ -936,7 +965,12 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
     if (old.prefix == .directive) return;
 
     const mnemonic = old.encoding.mnemonic;
-    if (kind == .anything or kind == .call or mnemonic == .ret) for (0..16) |id| {
+    const reads: u16 = switch (kind) {
+        .anything => if (mnemonic == .ret) check.returned else all_regs,
+        .call => if (check.calls.get(index)) |call| call.reads else all_regs,
+        else => if (mnemonic == .ret) check.returned else 0,
+    };
+    for (0..16) |id| if (reads & @as(u16, 1) << @intCast(id) != 0) {
         try check.verifyReg(index, state, @intCast(id), @intCast(id), 8);
     };
     const rax: u4 = @intCast(Register.rax.id());
@@ -1143,7 +1177,9 @@ const Operand = Instruction.Operand;
 const Register = bits.Register;
 
 const Allocator = std.mem.Allocator;
+const abi = @import("abi.zig");
 const bits = @import("bits.zig");
+const DeadMoves = @import("DeadMoves.zig");
 const encoder = @import("encoder.zig");
 const InternPool = @import("../../InternPool.zig");
 const Lower = @import("Lower.zig");

@@ -15,6 +15,8 @@ prev_di_pc: usize,
 code_offset_mapping: std.ArrayList(u32),
 relocs: std.ArrayList(Reloc),
 table_relocs: std.ArrayList(TableReloc),
+/// The loops of `Mir.loop_heads` that are still to come.
+loop_heads: []const Mir.Inst.Index,
 
 pub const Error = Lower.Error || codegen.Error || std.Io.Writer.Error || error{
     EmitFail,
@@ -30,6 +32,10 @@ pub fn emitMir(emit: *Emit) Error!void {
     var local_index: usize = 0;
     for (0..inst_count) |mir_i| {
         const mir_index: Mir.Inst.Index = @intCast(mir_i);
+        if (emit.loop_heads.len > 0 and emit.loop_heads[0] == mir_index) {
+            emit.loop_heads = emit.loop_heads[1..];
+            try emit.alignLoop();
+        }
         emit.code_offset_mapping.items[mir_index] = @intCast(emit.w.end);
         const lowered = try emit.lower.lowerMir(mir_index);
         var lowered_relocs = lowered.relocs;
@@ -962,6 +968,27 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
     };
 }
 
+fn alignLoop(emit: *Emit) std.Io.Writer.Error!void {
+    // One long instruction takes less time than many short ones.
+    const nops: [9][]const u8 = .{
+        "\x90",
+        "\x66\x90",
+        "\x0f\x1f\x00",
+        "\x0f\x1f\x40\x00",
+        "\x0f\x1f\x44\x00\x00",
+        "\x66\x0f\x1f\x44\x00\x00",
+        "\x0f\x1f\x80\x00\x00\x00\x00",
+        "\x0f\x1f\x84\x00\x00\x00\x00\x00",
+        "\x66\x0f\x1f\x84\x00\x00\x00\x00\x00",
+    };
+    var padding: usize = @intCast(LoopHeads.alignment.forward(emit.w.end) - emit.w.end);
+    while (padding > 0) {
+        const nop = nops[@min(padding, nops.len) - 1];
+        try emit.w.writeAll(nop);
+        padding -= nop.len;
+    }
+}
+
 /// Encodes the jump that was just emitted for `mir_index` with a one byte offset if that is sure to
 /// reach its target.
 fn shortenJump(emit: *Emit, mir_index: Mir.Inst.Index) void {
@@ -974,7 +1001,12 @@ fn shortenJump(emit: *Emit, mir_index: Mir.Inst.Index) void {
     };
     const short_length = 2;
     if (reloc.target > mir_index) {
-        if (JumpDistance.max(&emit.lower.mir, mir_index, reloc.target) > std.math.maxInt(i8)) return;
+        var distance = JumpDistance.max(&emit.lower.mir, mir_index, reloc.target);
+        for (emit.loop_heads) |head| {
+            if (head > reloc.target or distance > std.math.maxInt(i8)) break;
+            distance += LoopHeads.max_padding;
+        }
+        if (distance > std.math.maxInt(i8)) return;
     } else if (reloc.inst_offset + short_length - emit.code_offset_mapping.items[reloc.target] >
         -std.math.minInt(i8)) return;
     assert(reloc.target_offset == 0);
@@ -1047,6 +1079,7 @@ const InternPool = @import("../../InternPool.zig");
 const link = @import("../../link.zig");
 const JumpDistance = @import("JumpDistance.zig");
 const log = std.log.scoped(.emit);
+const LoopHeads = @import("LoopHeads.zig");
 const Lower = @import("Lower.zig");
 const Mir = @import("Mir.zig");
 const std = @import("std");

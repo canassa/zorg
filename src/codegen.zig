@@ -262,6 +262,78 @@ pub fn generateLazyFunction(
     }
 }
 
+/// The tag values of an enum whose tag type has at most 64 bits.
+pub const TagRange = struct {
+    min: i128,
+    /// How many values there are from the smallest to the largest, also those without a name.
+    len: u128,
+
+    /// Returns null if there are no tags or the tag type is too wide.
+    pub fn init(enum_ty: Type, zcu: *const Zcu) ?TagRange {
+        const ip = &zcu.intern_pool;
+        const enum_type = ip.loadEnumType(enum_ty.toIntern());
+        if (enum_type.field_names.len == 0 or enum_ty.intInfo(zcu).bits > 64) return null;
+        if (enum_type.field_values.len == 0) return .{ .min = 0, .len = enum_type.field_names.len };
+        var min: i128 = math.maxInt(i128);
+        var max: i128 = math.minInt(i128);
+        for (enum_type.field_values.get(ip)) |field_value| {
+            const value = tagValue(field_value, ip);
+            min = @min(min, value);
+            max = @max(max, value);
+        }
+        return .{ .min = min, .len = @intCast(max - min + 1) };
+    }
+
+    fn index(range: TagRange, enum_ty: Type, field_index: usize, zcu: *const Zcu) u128 {
+        const ip = &zcu.intern_pool;
+        const enum_type = ip.loadEnumType(enum_ty.toIntern());
+        if (enum_type.field_values.len == 0) return field_index;
+        return @intCast(tagValue(enum_type.field_values.get(ip)[field_index], ip) - range.min);
+    }
+
+    fn tagValue(field_value: InternPool.Index, ip: *const InternPool) i128 {
+        return switch (ip.indexToKey(field_value).int.storage) {
+            inline .u64, .i64 => |x| x,
+            .big_int => |x| x.toInt(i128) catch unreachable,
+        };
+    }
+};
+
+/// A table behind the names of the tags of an enum, which has an `Entry` for each value of `range`.
+/// Only the x86_64 backend uses it.
+pub const TagNameTable = struct {
+    range: TagRange,
+    names_size: u32,
+    /// From the start of the names.
+    offset: u32,
+
+    pub const Entry = extern struct {
+        /// From the start of the names.
+        name_offset: u32,
+        /// `no_name` if no tag has this value.
+        name_len: u32,
+
+        pub const no_name = math.maxInt(u32);
+    };
+
+    /// Returns null if comparing with each tag is better.
+    pub fn init(enum_ty: Type, zcu: *const Zcu) ?TagNameTable {
+        if (target_util.zigBackend(zcu.getTarget(), zcu.comp.config.use_llvm) != .stage2_x86_64) return null;
+        const ip = &zcu.intern_pool;
+        const names = enum_ty.enumFields(zcu).get(ip);
+        if (names.len < 4) return null;
+        const range = TagRange.init(enum_ty, zcu) orelse return null;
+        if (names.len < range.len >> 2) return null; // no more than 75% waste
+        var names_size: u32 = 0;
+        for (names) |name| names_size += @intCast(name.length(ip) + 1);
+        return .{ .range = range, .names_size = names_size, .offset = mem.alignForward(u32, names_size, @alignOf(Entry)) };
+    }
+
+    pub fn hasUnnamed(table: TagNameTable, enum_ty: Type, zcu: *const Zcu) bool {
+        return table.range.len != enum_ty.enumFieldCount(zcu);
+    }
+};
+
 pub fn generateLazySymbol(
     bin_file: *link.File,
     pt: Zcu.PerThread,
@@ -312,14 +384,31 @@ pub fn generateLazySymbol(
             w.writeByte(0) catch unreachable;
         }
     } else if (Type.fromInterned(lazy_sym.ty).zigTypeTag(zcu) == .@"enum") {
-        alignment.* = .@"1";
         const enum_ty = Type.fromInterned(lazy_sym.ty);
+        const table: ?TagNameTable = .init(enum_ty, zcu);
+        alignment.* = if (table == null) .@"1" else .fromByteUnits(@alignOf(TagNameTable.Entry));
         const tag_names = enum_ty.enumFields(zcu);
         for (0..tag_names.len) |tag_index| {
             const tag_name = tag_names.get(ip)[tag_index].toSlice(ip);
             try w.rebase(w.end, tag_name.len + 1);
             w.writeAll(tag_name) catch unreachable;
             w.writeByte(0) catch unreachable;
+        }
+        if (table) |t| {
+            try w.splatByteAll(0, t.offset - t.names_size);
+            const entries_len = t.range.len * @sizeOf(TagNameTable.Entry);
+            try w.rebase(w.end, @intCast(entries_len));
+            @memset(w.unusedCapacitySlice()[0..@intCast(entries_len)], 0xff);
+            var name_offset: u32 = 0;
+            for (0..tag_names.len) |tag_index| {
+                const name_len: u32 = @intCast(tag_names.get(ip)[tag_index].length(ip));
+                const entry_offset = t.range.index(enum_ty, tag_index, zcu) * @sizeOf(TagNameTable.Entry);
+                const entry = w.unusedCapacitySlice()[@intCast(entry_offset)..][0..@sizeOf(TagNameTable.Entry)];
+                mem.writeInt(u32, entry[@offsetOf(TagNameTable.Entry, "name_offset")..][0..4], name_offset, endian);
+                mem.writeInt(u32, entry[@offsetOf(TagNameTable.Entry, "name_len")..][0..4], name_len, endian);
+                name_offset += name_len + 1;
+            }
+            w.advance(@intCast(entries_len));
         }
     } else {
         return zcu.codegenFailType(lazy_sym.ty, "TODO implement generateLazySymbol for {s} {f}", .{

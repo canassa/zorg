@@ -171460,7 +171460,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const un_op = air_datas[@backingInt(inst)].un_op;
                 var ops = try cg.tempsFromOperands(inst, .{un_op});
                 var res: [1]Temp = undefined;
-                cg.select(&res, &.{.bool}, &ops, comptime &.{ .{
+                if (try cg.isInTagRange(&ops[0])) |in_range| {
+                    res[0] = in_range;
+                } else cg.select(&res, &.{.bool}, &ops, comptime &.{ .{
                     .required_features = .{ .avx, null, null, null },
                     .src_constraints = .{ .{ .int = .gpr }, .any, .any },
                     .patterns = &.{
@@ -174380,6 +174382,44 @@ fn genLazy(cg: *CodeGen, lazy_sym: link.File.LazySymbol) InnerError!void {
             try cg.asmRegisterMemory(.{ ._, .lea }, data_reg.to64(), .{
                 .base = .{ .lazy_sym = .{ .kind = .const_data, .ty = lazy_sym.ty } },
             });
+
+            if (codegen.TagNameTable.init(enum_ty, zcu)) |table| {
+                const int_ty = try pt.intType(.unsigned, enum_ty.intInfo(zcu).bits);
+                if (table.range.min != 0) try cg.genBinOpMir(
+                    .{ ._, .sub },
+                    int_ty,
+                    .{ .register = param_reg },
+                    .{ .air_ref = .fromValue(try pt.intValue(.fromInterned(ip.loadEnumType(lazy_sym.ty).int_tag_type), table.range.min)) },
+                );
+                try cg.truncateRegister(int_ty, param_reg);
+                try cg.asmRegisterImmediate(.{ ._, .cmp }, param_reg.to64(), .u(@intCast(table.range.len)));
+                const too_big_reloc = try cg.asmJccReloc(.ae, undefined);
+
+                const Entry = codegen.TagNameTable.Entry;
+                const len_reg = ret_regs[1].to32();
+                assert(len_reg.id() != param_reg.id());
+                var entry: Memory = .{ .base = .{ .reg = data_reg.to64() }, .mod = .{ .rm = .{
+                    .size = .dword,
+                    .index = param_reg.to64(),
+                    .scale = .fromFactor(@sizeOf(Entry)),
+                    .disp = @intCast(table.offset + @offsetOf(Entry, "name_len")),
+                } } };
+                try cg.asmRegisterMemory(.{ ._, .mov }, len_reg, entry);
+                const no_name_reloc = if (table.hasUnnamed(enum_ty, zcu)) no_name_reloc: {
+                    try cg.asmRegisterImmediate(.{ ._, .cmp }, len_reg, .s(-1));
+                    break :no_name_reloc try cg.asmJccReloc(.e, undefined);
+                } else null;
+                entry.mod.rm.disp = @intCast(table.offset + @offsetOf(Entry, "name_offset"));
+                try cg.asmRegisterMemory(.{ ._, .mov }, ret_regs[0].to32(), entry);
+                try cg.asmRegisterRegister(.{ ._, .add }, ret_regs[0].to64(), data_reg.to64());
+                try cg.asmOpOnly(.{ ._, .ret });
+
+                cg.performReloc(too_big_reloc);
+                if (no_name_reloc) |reloc| cg.performReloc(reloc);
+                try cg.genSetReg(ret_mcv.register_pair[0], .usize, .{ .immediate = 0 }, .{});
+                try cg.asmOpOnly(.{ ._, .ret });
+                return;
+            }
 
             var data_off: i32 = 0;
             const reset_index = cg.next_temp_index;
@@ -178089,6 +178129,44 @@ fn removeTrailingJumps(self: *CodeGen, relocs: *std.ArrayList(Mir.Inst.Index)) v
     }
 }
 
+/// If the tags of the enum type of `value` have no gaps, checks that `value` is one of them.
+fn isInTagRange(cg: *CodeGen, value: *Temp) !?Temp {
+    const pt = cg.pt;
+    const zcu = pt.zcu;
+    const enum_ty = value.typeOf(cg);
+    const range = codegen.TagRange.init(enum_ty, zcu) orelse return null;
+    if (range.len != enum_ty.enumFieldCount(zcu)) return null;
+    const int_info = enum_ty.intInfo(zcu);
+    const int_ty = try pt.intType(.unsigned, int_info.bits);
+    try cg.spillEflagsIfOccupied();
+
+    var max = try cg.tempFromValue(try pt.intValue(int_ty, range.len - 1));
+    if (range.min == 0 and int_info.signedness == .unsigned) {
+        const in_range = value.cmpInts(.lte, &max, cg) catch |err| switch (err) {
+            error.SelectFailed => unreachable,
+            else => |e| return e,
+        };
+        try max.die(cg);
+        return in_range;
+    }
+    const index_reg = try cg.copyToTmpRegister(int_ty, value.tracking(cg).short);
+    var index = try cg.tempInit(int_ty, .{ .register = index_reg });
+    if (range.min != 0) try cg.genBinOpMir(
+        .{ ._, .sub },
+        int_ty,
+        .{ .register = index_reg },
+        .{ .air_ref = .fromValue(try pt.intValue(.fromInterned(zcu.intern_pool.loadEnumType(enum_ty.toIntern()).int_tag_type), range.min)) },
+    );
+    // A value below the first one is now far above the last one.
+    const in_range = index.cmpInts(.lte, &max, cg) catch |err| switch (err) {
+        error.SelectFailed => unreachable,
+        else => |e| return e,
+    };
+    try max.die(cg);
+    try index.die(cg);
+    return in_range;
+}
+
 fn lowerSwitchBr(
     cg: *CodeGen,
     inst: Air.Inst.Index,
@@ -178153,8 +178231,25 @@ fn lowerSwitchBr(
             assert(table_len_bigint.positive); // min <= max
             break :table_len @as(u11, table_len_bigint.toConst().toInt(u10) catch break :table) + 1; // no more than a 1024 entry table
         };
-        assert(prong_items <= table_len); // each prong item introduces at least one unique integer to the range
-        if (prong_items < table_len >> 2) break :table; // no more than 75% waste
+        const toIndex = struct {
+            fn toIndex(item: Air.Inst.Ref, min_int: std.math.big.int.Const, index_limbs: []std.math.big.Limb, z: *const Zcu) u10 {
+                var space: Value.BigIntSpace = undefined;
+                var index: std.math.big.int.Mutable = .{ .limbs = index_limbs, .positive = undefined, .len = undefined };
+                index.sub(Value.fromInterned(item.toInterned().?).toBigInt(&space, z), min_int);
+                return index.toConst().toInt(u10) catch unreachable;
+            }
+        }.toIndex;
+        var prong_values: u11 = 0;
+        {
+            var cases_it = switch_br.iterateCases();
+            while (cases_it.next()) |case| {
+                prong_values += @intCast(case.items.len);
+                for (case.ranges) |range| prong_values += @as(u11, 1) +
+                    toIndex(range[1], min_bigint, limbs, zcu) - toIndex(range[0], min_bigint, limbs, zcu);
+            }
+        }
+        assert(prong_values <= table_len); // each value of a prong is unique
+        if (prong_values < table_len >> 2) break :table; // no more than 75% waste
 
         const condition_index = if (condition_dies and condition.isModifiable(cg)) condition else condition_index: {
             const condition_index = try cg.allocTempRegOrMem(condition_ty, true);
@@ -178230,24 +178325,10 @@ fn lowerSwitchBr(
         while (cases_it.next()) |case| {
             {
                 const table = cg.mir_table.items[table_start..][0..table_len];
-                for (case.items) |item| {
-                    const val = Value.fromInterned(item.toInterned().?);
-                    var val_space: Value.BigIntSpace = undefined;
-                    const val_bigint = val.toBigInt(&val_space, zcu);
-                    var index_bigint: std.math.big.int.Mutable = .{ .limbs = limbs, .positive = undefined, .len = undefined };
-                    index_bigint.sub(val_bigint, min_bigint);
-                    table[index_bigint.toConst().toInt(u10) catch unreachable] = @intCast(cg.mir_instructions.len);
-                }
+                for (case.items) |item| table[toIndex(item, min_bigint, limbs, zcu)] = @intCast(cg.mir_instructions.len);
                 for (case.ranges) |range| {
-                    var low_space: Value.BigIntSpace = undefined;
-                    const low_bigint = Value.fromInterned(range[0].toInterned().?).toBigInt(&low_space, zcu);
-                    var high_space: Value.BigIntSpace = undefined;
-                    const high_bigint = Value.fromInterned(range[1].toInterned().?).toBigInt(&high_space, zcu);
-                    var index_bigint: std.math.big.int.Mutable = .{ .limbs = limbs, .positive = undefined, .len = undefined };
-                    index_bigint.sub(low_bigint, min_bigint);
-                    const start = index_bigint.toConst().toInt(u10) catch unreachable;
-                    index_bigint.sub(high_bigint, min_bigint);
-                    const end = @as(u11, index_bigint.toConst().toInt(u10) catch unreachable) + 1;
+                    const start = toIndex(range[0], min_bigint, limbs, zcu);
+                    const end = @as(u11, 1) + toIndex(range[1], min_bigint, limbs, zcu);
                     @memset(table[start..end], @intCast(cg.mir_instructions.len));
                 }
             }

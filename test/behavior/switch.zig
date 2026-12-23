@@ -825,7 +825,6 @@ test "switch capture peer type resolution" {
 }
 
 test "switch capture peer type resolution for in-memory coercible payloads" {
-
     const T1 = c_int;
     const t1_info = @typeInfo(T1).int;
     const T2 = @Int(t1_info.signedness, t1_info.bits);
@@ -2038,5 +2037,132 @@ test "dense switch on 8-bit mod result with else" {
 
     for (0..256) |x| {
         try expectEqual(@as(u32, @intCast((x % 6 + 1) * 10)), S.f(@intCast(x)));
+    }
+}
+
+fn expectRangeSwitch(comptime T: type) !void {
+    const S = struct {
+        const min = minInt(T);
+        const max = maxInt(T);
+        /// Ranges at both limits of the type, and single items between them.
+        noinline fn limits(value: T) u8 {
+            return switch (value) {
+                min...min + 1 => 1,
+                min + 2 => 2,
+                max - 2 => 3,
+                max - 1...max => 4,
+                else => 5,
+            };
+        }
+        noinline fn onlyRange(value: T) u8 {
+            return switch (value) {
+                min + 1...max - 1 => 1,
+                else => 2,
+            };
+        }
+        noinline fn wholeRange(value: T) u8 {
+            return switch (value) {
+                min...max => 1,
+            };
+        }
+        /// Each value goes on with the next one, up to the last.
+        noinline fn steps(first: T) u32 {
+            var count: u32 = 0;
+            return state: switch (first) {
+                min => {
+                    count += 1000;
+                    continue :state min + 1;
+                },
+                min + 1...min + 2 => |value| {
+                    count += 100;
+                    continue :state value + 1;
+                },
+                max - 3...max - 1 => |value| {
+                    count += 10;
+                    continue :state value + 1;
+                },
+                max => count,
+                else => |value| {
+                    count += 1;
+                    continue :state value + 1;
+                },
+            };
+        }
+    };
+    const bits = @typeInfo(T).int.bits;
+    const count = if (bits <= 10) 1 << bits else 1024;
+    var i: i128 = 0;
+    while (i < count) : (i += 1) {
+        // All values, or those next to the limits.
+        const wide: i128 = if (i < count / 2) @as(i128, S.min) + i else @as(i128, S.max) - (count - 1 - i);
+        var value: T = @intCast(wide);
+        _ = &value;
+        const from_min = wide - S.min;
+        const to_max = S.max - wide;
+        try expect(S.limits(value) == @as(u8, if (from_min < 2) 1 else if (from_min == 2) 2 else if (to_max == 2) 3 else if (to_max < 2) 4 else 5));
+        try expect(S.onlyRange(value) == @as(u8, if (from_min >= 1 and to_max >= 1) 1 else 2));
+        try expect(S.wholeRange(value) == 1);
+        if (bits > 10 and to_max > 1000) continue;
+        var expected: u32 = 0;
+        var step = wide;
+        while (step != S.max) : (step += 1) {
+            expected += if (step == S.min) 1000 else if (step - S.min <= 2) 100 else if (S.max - step <= 3) 10 else 1;
+        }
+        try expect(S.steps(value) == expected);
+    }
+}
+
+test "switch with ranges at the limits of the type" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    try expectRangeSwitch(u3);
+    try expectRangeSwitch(i3);
+    try expectRangeSwitch(u4);
+    try expectRangeSwitch(i5);
+    try expectRangeSwitch(u6);
+    try expectRangeSwitch(u7);
+    try expectRangeSwitch(i7);
+    try expectRangeSwitch(u8);
+    try expectRangeSwitch(i8);
+    try expectRangeSwitch(u9);
+    try expectRangeSwitch(i10);
+    try expectRangeSwitch(u11);
+    try expectRangeSwitch(i16);
+    try expectRangeSwitch(u33);
+    try expectRangeSwitch(i64);
+    try expectRangeSwitch(u64);
+    try expectRangeSwitch(i65);
+}
+
+test "switch with a range on one and two bits" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn one(value: u1) u8 {
+            return switch (value) {
+                0...1 => |v| 3 + @as(u8, v),
+            };
+        }
+        noinline fn two(value: i2) u8 {
+            return switch (value) {
+                -2 => 1,
+                -1...0 => 2,
+                1 => 3,
+            };
+        }
+    };
+    for (0..2) |index| {
+        var value: u1 = @intCast(index);
+        _ = &value;
+        try expect(S.one(value) == 3 + index);
+    }
+    for ([_]i2{ -2, -1, 0, 1 }, [_]u8{ 1, 2, 2, 3 }) |item, expected| {
+        var value = item;
+        _ = &value;
+        try expect(S.two(value) == expected);
     }
 }

@@ -1,0 +1,270 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const linux = std.os.linux;
+const Kind = @import("kind.zig").Kind;
+
+pub const panic = std.debug.FullPanic(struct {
+    fn panic(_: []const u8, _: ?usize) noreturn {
+        print("panic\n");
+        linux.exit_group(0);
+    }
+}.panic);
+
+fn print(bytes: []const u8) void {
+    _ = linux.write(1, bytes.ptr, bytes.len);
+}
+
+noinline fn name(kind: *const Kind) []const u8 {
+    return @tagName(kind.*);
+}
+
+noinline fn cast(int: u8) Kind {
+    return @fromBackingInt(int);
+}
+
+noinline fn isLast(kind: *const Kind) bool {
+    return switch (kind.*) {
+        .last => true,
+        else => false,
+    };
+}
+
+/// The names of the values from 0 on, up to the first one without a name.
+pub fn main() void {
+    var int: u8 = 0;
+    while (true) : (int += 1) {
+        const kind = cast(int);
+        print(name(&kind));
+        print(if (isLast(&kind)) "!\n" else "\n");
+    }
+}
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { last, b, c, d, e };
+#}
+#update
+#check stdout {
+last!
+b
+c
+d
+e
+panic
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { last, b, c, d, e, f, g };
+#}
+#update {
+add tags#}
+#check stdout {
+last!
+b
+c
+d
+e
+f
+g
+panic
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { last, b, c, d, e, f, g };
+#}
+#update {
+no change#}
+#check stdout {
+last!
+b
+c
+d
+e
+f
+g
+panic
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { g, f, last, b, e, d, c };
+#}
+#update {
+reorder tags#}
+#check stdout {
+g
+f
+last!
+b
+e
+d
+c
+panic
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { g, a_longer_name, last, b, e2, d, c };
+#}
+#update {
+rename tags#}
+#check stdout {
+g
+a_longer_name
+last!
+b
+e2
+d
+c
+panic
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { g, last, b, e2, c };
+#}
+#update {
+remove tags#}
+#check stdout {
+g
+last!
+b
+e2
+c
+panic
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { g, last, b };
+#}
+#update {
+so few that there is no table#}
+#check stdout {
+g
+last!
+b
+panic
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { g, last, b, c, d, e };
+#}
+#update {
+a table again#}
+#check stdout {
+g
+last!
+b
+c
+d
+e
+panic
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { g, last, b, c = 4, d, e };
+#}
+#update {
+a gap#}
+#check stdout {
+g
+last!
+b
+panic
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { g, last = 2, b, c, d, e };
+#}
+#update {
+the gap moves#}
+#check stdout {
+g
+panic
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { g, last, b, c, d, e };
+#}
+#update {
+gap closed#}
+#check stdout {
+g
+last!
+b
+c
+d
+e
+panic
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { g, last, b, c = 100, d = 200 };
+#}
+#update {
+too sparse for a table#}
+#check stdout {
+g
+last!
+b
+panic
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { last = 4, b = 3, c = 2, d = 1, e = 0 };
+#}
+#update {
+explicit values in another order#}
+#check stdout {
+e
+d
+c
+b
+last!
+panic
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { last, z = 255 };
+#}
+#update {
+both ends of the type#}
+#check stdout {
+last!
+panic
+#}
+#write kind.zig {
+pub const Kind = enum(u8) { last, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, t17, t18, t19, t20, t21, t22, t23, t24, t25, t26, t27, t28, t29, t30, t31, t32, t33, t34, t35, t36, t37, t38, t39 };
+#}
+#update {
+many tags#}
+#check stdout {
+last!
+t1
+t2
+t3
+t4
+t5
+t6
+t7
+t8
+t9
+t10
+t11
+t12
+t13
+t14
+t15
+t16
+t17
+t18
+t19
+t20
+t21
+t22
+t23
+t24
+t25
+t26
+t27
+t28
+t29
+t30
+t31
+t32
+t33
+t34
+t35
+t36
+t37
+t38
+t39
+panic
+#}

@@ -1550,6 +1550,30 @@ test "runtime enum validity checks accept every named value" {
     try expectNamedEnumValues(enum(i16) { a = -300, b = 1, c = 9000, _ });
 }
 
+test "@tagName with and without gaps between the values" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    try expectNamedEnumValues(enum(u2) { a, b, c, d });
+    try expectNamedEnumValues(enum(i3) { a = -4, b, c, d, e = 3 });
+    try expectNamedEnumValues(enum(u5) { a = 31, b = 30, c = 29, d = 28, e = 0 });
+    try expectNamedEnumValues(enum(u7) { z = 100, b = 127, long_name_of_a_tag = 113, d = 120, e = 101, f = 126 });
+    // Exactly at the density at which a table is no longer worth it, and just above.
+    try expectNamedEnumValues(enum(u8) { a = 3, b, c, d = 21 });
+    try expectNamedEnumValues(enum(u8) { a = 3, b, c, d = 22 });
+    try expectNamedEnumValues(enum(u8) { a = 3, b, c, d = 23 });
+    try expectNamedEnumValues(enum(i16) { a = 2, b = 1, c = 0, d = -1, e = -2 });
+    try expectNamedEnumValues(enum(i33) { a = -0x1_0000_0000, b, c, d, e });
+    try expectNamedEnumValues(enum(u64) { a = 0xffff_ffff_ffff_fff0, b = 0xffff_ffff_ffff_fff2, c, d, e = 0xffff_ffff_ffff_ffff });
+    try expectNamedEnumValues(enum(i64) { a = std.math.minInt(i64), b, c, d, e = std.math.minInt(i64) + 9 });
+    try expectNamedEnumValues(enum(i64) { a = std.math.maxInt(i64) - 5, b, c, d, e, f });
+    try expectNamedEnumValues(enum(u65) { a = 1 << 64, b, c, d, e });
+    try expectNamedEnumValues(enum(i100) { a = -2, b, c, d, e });
+    try expectNamedEnumValues(enum(u8) { a = 10, b, c, d = 15, e, _ });
+}
+
 test "switch prongs on runtime values of non-exhaustive enums" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO

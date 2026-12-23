@@ -388,6 +388,8 @@ fn workerUpdateFile(
         .zon => return, // ZON can't import anything so we're done
     }
 
+    if (file.imports_discovered) return; // the file did not change
+
     // Discover all imports in the file. Imports of modules we ignore for now since we don't
     // know which module we're in, but imports of file paths might need us to queue up other
     // AstGen jobs.
@@ -397,6 +399,8 @@ fn workerUpdateFile(
         const extra = zir.extraData(Zir.Inst.Imports, imports_index);
         var import_i: u32 = 0;
         var extra_index = extra.end;
+        var failed = false;
+        defer file.imports_discovered = !failed;
 
         while (import_i < extra.data.imports_len) : (import_i += 1) {
             const item = zir.extraData(Zir.Inst.Imports.Item, extra_index);
@@ -413,6 +417,7 @@ fn workerUpdateFile(
                 },
             } else |err| switch (err) {
                 error.OutOfMemory => {
+                    failed = true;
                     comp.mutex.lockUncancelable(io);
                     defer comp.mutex.unlock(io);
                     comp.setAllocFailure();
@@ -2774,6 +2779,7 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
         const file_index = zcu.module_roots.get(mod).?.unwrap() orelse continue;
         const file = zcu.fileByIndex(file_index);
 
+        if (file.mod != mod) file.unloadImports(gpa);
         file.mod = mod;
         file.sub_file_path = mod.root_src_path;
 
@@ -2807,34 +2813,19 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
         const extra = zir.extraData(Zir.Inst.Imports, imports_index);
         var extra_index = extra.end;
         try zcu.alive_files.ensureUnusedCapacity(gpa, extra.data.imports_len);
-        for (0..extra.data.imports_len) |_| {
+        if (file.imports == null) file.imports = try pt.resolveImports(file);
+        for (file.imports.?) |import| {
             const item = zir.extraData(Zir.Inst.Imports.Item, extra_index);
             extra_index = item.end;
-            const import_path = zir.nullTerminatedString(item.data.name);
-
-            if (std.mem.eql(u8, import_path, "builtin")) {
-                // We've not necessarily generated builtin modules yet, so `doImport` could fail. Instead,
-                // create the module here. Then, since we know that `builtin.zig` doesn't have an error and
-                // has no imports other than 'std', we can just continue onto the next import.
-                const res = try pt.updateBuiltinModule(file.mod.?.getBuiltinOptions(comp.config));
-                const gop = zcu.alive_files.getOrPutAssumeCapacity(res.file);
-                if (!gop.found_existing) gop.value_ptr.* = .{ .import = .{
-                    .importer = file_idx,
-                    .tok = item.data.token,
-                    .module = res.module_root,
-                } };
-                continue;
-            }
-
-            const res = pt.doImport(file, import_path) catch |err| switch (err) {
-                error.OutOfMemory => |e| return e,
-                error.ModuleNotFound => {
+            const res = switch (import) {
+                .file => |res| res,
+                .module_not_found => {
                     // It'd be nice if this were a file-level error, but allowing this turns out to
                     // be quite important in practice, e.g. for optional dependencies whose import
                     // is behind a comptime condition. So, the error here happens in `Sema` instead.
                     continue;
                 },
-                error.IllegalZigImport => {
+                .illegal_zig_import => {
                     try zcu.failed_imports.append(gpa, .{
                         .file_index = file_idx,
                         .import_string = item.data.name,
@@ -2846,16 +2837,16 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
             };
 
             // If the import was not of a module, we propagate our own module.
-            const imported_mod = res.module_root orelse file.mod.?;
-            const imported_file = zcu.fileByIndex(res.file);
+            const imported_mod = res.module orelse file.mod.?;
+            const imported_file = zcu.fileByIndex(res.index);
 
             const imported_ref: Zcu.File.Reference = .{ .import = .{
                 .importer = file_idx,
                 .tok = item.data.token,
-                .module = res.module_root,
+                .module = res.module,
             } };
 
-            const gop = zcu.alive_files.getOrPutAssumeCapacity(res.file);
+            const gop = zcu.alive_files.getOrPutAssumeCapacity(res.index);
             if (gop.found_existing) {
                 // This means `imported_file.mod` is already populated. If it doesn't match
                 // `imported_mod`, then this file exists in multiple modules.
@@ -2868,7 +2859,7 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
                     // have a huge number of them by transitive imports, so just reporting this one
                     // hopefully keeps the error focused.
                     zcu.multi_module_err = .{
-                        .file = res.file,
+                        .file = res.index,
                         .modules = .{ imported_file.mod.?, imported_mod },
                         .refs = .{ gop.value_ptr.*, imported_ref },
                     };
@@ -2879,7 +2870,7 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
                 }
                 continue;
             }
-            // We're the first thing we've found referencing `res.file`.
+            // We're the first thing we've found referencing `res.index`.
             gop.value_ptr.* = imported_ref;
             if (imported_file.mod) |m| {
                 if (m == imported_mod) {
@@ -2897,6 +2888,7 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
                         // invalidate everything.
                         imported_file.module_changed = true;
                     }
+                    imported_file.unloadImports(gpa);
                     imported_file.mod = imported_mod;
                     imported_file.sub_file_path = sub_path;
                 },
@@ -2914,6 +2906,41 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
     }
 
     return any_fatal_files;
+}
+
+/// The result is for `Zcu.File.imports`.
+/// Asserts that `file` has imports, and that its `mod` is up-to-date.
+fn resolveImports(pt: Zcu.PerThread, file: *Zcu.File) Allocator.Error![]const Zcu.File.Import {
+    const comp = pt.zcu.comp;
+    const gpa = comp.gpa;
+
+    const zir = &file.zir.?;
+    const extra = zir.extraData(Zir.Inst.Imports, zir.extra[@backingInt(Zir.ExtraIndex.imports)]);
+    const imports = try gpa.alloc(Zcu.File.Import, extra.data.imports_len);
+    errdefer gpa.free(imports);
+
+    var extra_index = extra.end;
+    for (imports) |*import| {
+        const item = zir.extraData(Zir.Inst.Imports.Item, extra_index);
+        extra_index = item.end;
+        const import_path = zir.nullTerminatedString(item.data.name);
+
+        if (std.mem.eql(u8, import_path, "builtin")) {
+            // We've not necessarily generated builtin modules yet, so `doImport` could fail. Instead,
+            // create the module here.
+            const res = try pt.updateBuiltinModule(file.mod.?.getBuiltinOptions(comp.config));
+            import.* = .{ .file = .{ .index = res.file, .module = res.module_root } };
+            continue;
+        }
+        import.* = if (pt.doImport(file, import_path)) |res|
+            .{ .file = .{ .index = res.file, .module = res.module_root } }
+        else |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.ModuleNotFound => .module_not_found,
+            error.IllegalZigImport => .illegal_zig_import,
+        };
+    }
+    return imports;
 }
 
 /// Ensures that the `@import("builtin")` module corresponding to `opts` is available in

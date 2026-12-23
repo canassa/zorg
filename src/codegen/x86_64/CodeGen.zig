@@ -177071,7 +177071,8 @@ fn airDivPowerOfTwo(cg: *CodeGen, inst: Air.Inst.Index) !bool {
     const divisor_val: Value = .fromInterned(bin_op.rhs.toInterned() orelse return false);
     if (divisor_val.isUndef(zcu)) return false;
     const divisor = divisor_val.toUnsignedInt(zcu);
-    if (!std.math.isPowerOfTwo(divisor) or divisor > 1 << 31) return false;
+    // Dead code of an inlined function may divide by zero.
+    if (divisor == 0 or !std.math.isPowerOfTwo(divisor) or divisor > 1 << 31) return false;
 
     try cg.spillEflagsIfOccupied();
     var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });

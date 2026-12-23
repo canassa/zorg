@@ -31,3 +31,18 @@ fn divide(comptime T: type) !void {
 test "unsigned division by powers of two" {
     inline for (.{ u1, u7, u8, u13, u16, u31, u32, u33, u63, u64, usize, u128 }) |T| try divide(T);
 }
+
+fn divideChecked(comptime T: type, numerator: T, denominator: T) !T {
+    @setRuntimeSafety(false);
+    if (denominator == 0) return error.DivisionByZero;
+    return @divTrunc(numerator, denominator) + @rem(numerator, denominator);
+}
+
+test "division by a constant zero in dead code" {
+    inline for (.{ u8, u16, u32, u64, i32, i64 }) |T| {
+        var x: T = 5;
+        _ = &x;
+        try std.testing.expectError(error.DivisionByZero, divideChecked(T, x, 0));
+        try expectEqual(3, try divideChecked(T, x, 2));
+    }
+}

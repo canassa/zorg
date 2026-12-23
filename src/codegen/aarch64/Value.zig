@@ -425,7 +425,10 @@ pub const Index = enum(u32) {
                     part_size = next_size;
                     continue;
                 }
-                const register_size: u64 = if (dst_part.isVector(isel) and src_part.isVector(isel)) 16 else 8;
+                // A larger part can still hold a vector register's worth of
+                // floats, which must not be split into general registers.
+                const register_size: u64 = if (part_size > 16 or
+                    (dst_part.isVector(isel) and src_part.isVector(isel))) 16 else 8;
                 if (part_size > register_size) {
                     part_size = register_size;
                     continue;

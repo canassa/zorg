@@ -657,11 +657,11 @@ pub const File = struct {
                     &macho.mf
                 else
                     unreachable;
-                mf.memory_map.file = try base.emit.root_dir.handle.openFile(io, base.emit.sub_path, .{
+                const file = try base.emit.root_dir.handle.openFile(io, base.emit.sub_path, .{
                     .mode = .read_write,
                 });
-                base.file = mf.memory_map.file;
-                try mf.ensureTotalCapacity(@intCast(mf.nodes.items[0].location().resolve(mf)[1]));
+                base.file = file;
+                try mf.remap(file);
             },
             .c, .spirv => if (base.file == null) {
                 dev.checkAny(&.{ .c_linker, .spirv_linker });

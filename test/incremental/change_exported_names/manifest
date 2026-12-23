@@ -1,0 +1,218 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig 0/main.zig
+#update
+#check stdout {
+1 2
+#}
+
+#write main.zig 1/main.zig
+#update {
+names move to the other function#}
+#check stdout {
+2 1
+#}
+
+#write main.zig 2/main.zig
+#update {
+one function with two names#}
+#check stdout {
+2 2
+#}
+
+#write main.zig 3/main.zig
+#update {
+one name is removed#}
+#check errors {
+error: undefined global symbol 'foo'
+#}
+
+#write main.zig 4/main.zig
+#update {
+removed name returns with another function#}
+#check stdout {
+1 2
+#}
+
+#write main.zig 5/main.zig
+#update {
+name replaced by another one#}
+#check errors {
+error: undefined global symbol 'foo'
+#}
+
+#write main.zig 6/main.zig
+#update {
+undo#}
+#check stdout {
+1 2
+#}
+
+#write main.zig 7/main.zig
+#update {
+no exports#}
+#check errors {
+error: undefined global symbol 'foo'
+error: undefined global symbol 'bar'
+#}
+
+#write main.zig 8/main.zig
+#update {
+no exports and no uses#}
+#check stdout {
+0
+#}
+
+#write main.zig 9/main.zig
+#update {
+uses return with a weak and a strong export#}
+#check stdout {
+2 1
+#}
+
+#write main.zig 10/main.zig
+#update {
+the strong export becomes the weak one#}
+#check stdout {
+1 1
+#}
+
+#write main.zig 11/main.zig
+#update {
+only the weak export remains#}
+#check stdout {
+2 1
+#}
+
+#write main.zig 12/main.zig
+#update {
+hidden#}
+#check stdout {
+1 2
+#}
+
+#write main.zig 13/main.zig
+#update {
+not hidden any more#}
+#check stdout {
+2 1
+#}
+
+#write main.zig 14/main.zig
+#update {
+export of a declaration#}
+#check stdout {
+1 3
+#}
+
+#write main.zig 15/main.zig
+#update {
+declaration becomes extern#}
+#check errors {
+error: undefined global symbol 'bar'
+#}
+
+#write main.zig 16/main.zig
+#update {
+extern declaration is defined elsewhere#}
+#check stdout {
+1 2
+#}
+
+#write main.zig 17/main.zig
+#update {
+declaration is exported again#}
+#check stdout {
+1 4
+#}
+
+#write main.zig 18/main.zig
+#update {
+function becomes a variable#}
+#check stdout {
+1 5
+#}
+
+#write main.zig 19/main.zig
+#update {
+variable becomes a constant#}
+#check stdout {
+1 6
+#}
+
+#write main.zig 20/main.zig
+#update {
+variable becomes a function#}
+#check stdout {
+1 7
+#}
+
+#write main.zig 21/main.zig
+#update {
+names get hidden#}
+#check stdout {
+1 2 0
+#}
+
+#write main.zig 22/main.zig
+#update {
+new functions while the names stay hidden#}
+#check stdout {
+1 2 36
+#}
+
+#write main.zig 23/main.zig
+#update {
+more new functions while the names stay hidden#}
+#check stdout {
+1 2 780
+#}
+
+#write main.zig 24/main.zig
+#update {
+the names are visible again#}
+#check stdout {
+2 1 1225
+#}
+
+#write main.zig 25/main.zig
+#update {
+new functions while the names are visible#}
+#check stdout {
+2 1 3160
+#}
+
+#write main.zig 26/main.zig
+#update {
+the use becomes weak#}
+#check stdout {
+1 2
+#}
+
+#write main.zig 27/main.zig
+#update {
+only a weak use of a removed name#}
+#check stdout {
+9 2
+#}
+
+#write main.zig 28/main.zig
+#update {
+the use is not weak any more#}
+#check errors {
+error: undefined global symbol 'foo'
+#}
+
+#write main.zig 29/main.zig
+#update {
+the use is weak again#}
+#check stdout {
+9 2
+#}

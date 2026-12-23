@@ -102,6 +102,8 @@ multi_exports: std.array_hash_map.Auto(AnalUnit, extern struct {
     index: u32,
     len: u32,
 }) = .{},
+/// Whether the linker was given any exports, which it must forget once there are none.
+linker_has_exports: bool = false,
 
 /// Key is the digest returned by `Builtin.hash`; value is the corresponding module.
 builtin_modules: std.array_hash_map.Auto(Cache.BinDigest, *Module) = .empty,

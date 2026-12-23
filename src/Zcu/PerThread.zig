@@ -3815,7 +3815,7 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
     for (zcu.failed_exports.values()) |msg| msg.destroy(gpa);
     zcu.failed_exports.clearRetainingCapacity();
 
-    if (zcu.single_exports.count() == 0 and zcu.multi_exports.count() == 0) {
+    if (zcu.single_exports.count() == 0 and zcu.multi_exports.count() == 0 and !zcu.linker_has_exports) {
         // We can avoid a call to `resolveReferences` in this case.
         return;
     }
@@ -3878,6 +3878,7 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
     // implementations would have to handle that case. This early return avoids that.
     if (zcu.comp.anyErrors()) return;
 
+    zcu.linker_has_exports = alive_exports.items.len > 0;
     if (zcu.llvm_object) |llvm_object| {
         llvm_object.updateExports(alive_exports.items) catch |err| switch (err) {
             else => |e| return e,

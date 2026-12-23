@@ -10,6 +10,7 @@ const Value = @import("Value.zig");
 const assert = std.debug.assert;
 const Target = std.Target;
 const Zcu = @import("Zcu.zig");
+const layout_facts = Zcu.layout_facts;
 const log = std.log.scoped(.Type);
 const target_util = @import("target.zig");
 const InternPool = @import("InternPool.zig");
@@ -220,11 +221,12 @@ pub fn classify(start_ty: Type, zcu: *const Zcu) Class {
             break classifyTuple(tuple.types.get(ip), tuple.values.get(ip), zcu);
         },
         .struct_type => {
-            const struct_obj = ip.loadStructType(cur_ty.toIntern());
+            const struct_obj = layout_facts.loadStruct(ip, cur_ty.toIntern());
             switch (struct_obj.layout) {
                 .auto, .@"extern" => {
                     assert(struct_obj.want_layout);
                     zcu.assertUpToDate(.wrap(.{ .type_layout = cur_ty.toIntern() }));
+                    layout_facts.note(cur_ty.toIntern(), .class, @backingInt(struct_obj.class));
                     break struct_obj.class;
                 },
                 .@"packed" => {
@@ -599,7 +601,7 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
             .generic_poison => unreachable,
         },
         .struct_type => {
-            const fqn = ip.loadStructType(ty.toIntern()).fqn;
+            const fqn = ip.loadStructTypeUnrecorded(ty.toIntern()).fqn;
             try writer.print("{f}", .{fqn.fmt(ip)});
         },
         .tuple_type => |tuple| {
@@ -617,7 +619,7 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
         },
 
         .union_type => {
-            const fqn = ip.loadUnionType(ty.toIntern()).fqn;
+            const fqn = ip.loadUnionTypeUnrecorded(ty.toIntern()).fqn;
             try writer.print("{f}", .{fqn.fmt(ip)});
         },
         .opaque_type => {
@@ -625,7 +627,7 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
             try writer.print("{f}", .{fqn.fmt(ip)});
         },
         .enum_type => {
-            const fqn = ip.loadEnumType(ty.toIntern()).fqn;
+            const fqn = ip.loadEnumTypeUnrecorded(ty.toIntern()).fqn;
             try writer.print("{f}", .{fqn.fmt(ip)});
         },
         .spirv_type => {
@@ -830,7 +832,7 @@ pub fn hasWellDefinedLayout(ty: Type, zcu: *const Zcu) bool {
             .generic_poison,
             => false,
         },
-        .struct_type => switch (ip.loadStructType(ty.toIntern()).layout) {
+        .struct_type => switch (layout_facts.structLayout(ip, ty.toIntern())) {
             .auto => false,
             .@"extern", .@"packed" => true,
         },
@@ -1081,11 +1083,12 @@ pub fn abiAlignment(ty: Type, zcu: *const Zcu) Alignment {
             return big_align;
         },
         .struct_type => {
-            const struct_obj = ip.loadStructType(ty.toIntern());
+            const struct_obj = layout_facts.loadStruct(ip, ty.toIntern());
             switch (struct_obj.layout) {
                 .@"packed" => return Type.fromInterned(struct_obj.packed_backing_int_type).abiAlignment(zcu),
                 .auto, .@"extern" => {
                     assert(struct_obj.alignment != .none);
+                    layout_facts.note(ty.toIntern(), .alignment, @backingInt(struct_obj.alignment));
                     return struct_obj.alignment;
                 },
             }
@@ -1261,10 +1264,13 @@ pub fn abiSize(ty: Type, zcu: *const Zcu) u64 {
             else => ty.structFieldOffset(tuple.types.len, zcu),
         },
         .struct_type => {
-            const struct_obj = ip.loadStructType(ty.toIntern());
+            const struct_obj = layout_facts.loadStruct(ip, ty.toIntern());
             switch (struct_obj.layout) {
                 .@"packed" => return Type.fromInterned(struct_obj.packed_backing_int_type).abiSize(zcu),
-                .auto, .@"extern" => return struct_obj.size,
+                .auto, .@"extern" => {
+                    layout_facts.note(ty.toIntern(), .size, struct_obj.size);
+                    return struct_obj.size;
+                },
             }
         },
         .union_type => {
@@ -1635,7 +1641,7 @@ pub fn containerLayout(ty: Type, zcu: *const Zcu) std.lang.Type.ContainerLayout 
     const ip = &zcu.intern_pool;
     return switch (ip.indexToKey(ty.toIntern())) {
         .tuple_type => .auto,
-        .struct_type => ip.loadStructType(ty.toIntern()).layout,
+        .struct_type => layout_facts.structLayout(ip, ty.toIntern()),
         .union_type => ip.loadUnionType(ty.toIntern()).layout,
         else => unreachable,
     };
@@ -2116,9 +2122,9 @@ pub fn onePossibleValue(ty: Type, pt: Zcu.PerThread) !?Value {
             return try pt.aggregateValue(ty, field_vals);
         },
         .struct_type => {
-            const struct_obj = ip.loadStructType(ty.toIntern());
+            const struct_obj = layout_facts.loadStruct(ip, ty.toIntern());
             switch (struct_obj.layout) {
-                .auto, .@"extern" => {},
+                .auto, .@"extern" => layout_facts.note(ty.toIntern(), .class, @backingInt(struct_obj.class)),
                 .@"packed" => {
                     const backing_ty: Type = .fromInterned(struct_obj.packed_backing_int_type);
                     const backing_val = try backing_ty.onePossibleValue(pt) orelse return null;
@@ -2128,6 +2134,7 @@ pub fn onePossibleValue(ty: Type, pt: Zcu.PerThread) !?Value {
             // Type resolution already figured out whether there is an OPV, but if there is, it's
             // our job to compute it.
             if (struct_obj.class != .one_possible_value) return null;
+            layout_facts.noteAll(ty.toIntern());
             const field_vals = try gpa.alloc(InternPool.Index, struct_obj.field_types.len);
             defer gpa.free(field_vals);
             for (field_vals, 0..) |*field_val, i_usize| {
@@ -2257,9 +2264,9 @@ pub fn getNamespace(ty: Type, zcu: *Zcu) InternPool.OptionalNamespaceIndex {
     const ip = &zcu.intern_pool;
     return switch (ip.indexToKey(ty.toIntern())) {
         .opaque_type => ip.loadOpaqueType(ty.toIntern()).namespace.toOptional(),
-        .struct_type => ip.loadStructType(ty.toIntern()).namespace.toOptional(),
-        .union_type => ip.loadUnionType(ty.toIntern()).namespace.toOptional(),
-        .enum_type => ip.loadEnumType(ty.toIntern()).namespace.toOptional(),
+        .struct_type => ip.loadStructTypeUnrecorded(ty.toIntern()).namespace.toOptional(),
+        .union_type => ip.loadUnionTypeUnrecorded(ty.toIntern()).namespace.toOptional(),
+        .enum_type => ip.loadEnumTypeUnrecorded(ty.toIntern()).namespace.toOptional(),
         else => .none,
     };
 }
@@ -2426,9 +2433,10 @@ pub fn structFieldCount(ty: Type, zcu: *const Zcu) u32 {
 pub fn fieldType(ty: Type, index: usize, zcu: *const Zcu) Type {
     const ip = &zcu.intern_pool;
     const types = switch (ip.indexToKey(ty.toIntern())) {
-        .struct_type => types: {
+        .struct_type => {
             assertHasLayout(ty, zcu);
-            break :types ip.loadStructType(ty.toIntern()).field_types;
+            const struct_obj = layout_facts.loadStruct(ip, ty.toIntern());
+            return .fromInterned(layout_facts.fieldType(ip, ty.toIntern(), &struct_obj, index));
         },
         .union_type => types: {
             assertHasLayout(ty, zcu);
@@ -2451,10 +2459,9 @@ pub fn explicitFieldAlignment(ty: Type, index: usize, zcu: *const Zcu) Alignment
         .tuple_type => .none,
         .struct_type => {
             assertHasLayout(ty, zcu);
-            const struct_obj = ip.loadStructType(ty.toIntern());
+            const struct_obj = layout_facts.loadStruct(ip, ty.toIntern());
             assert(struct_obj.layout != .@"packed");
-            if (struct_obj.field_aligns.len == 0) return .none;
-            return struct_obj.field_aligns.get(ip)[index];
+            return layout_facts.fieldExplicitAlignment(ip, ty.toIntern(), &struct_obj, index);
         },
         .union_type => {
             assertHasLayout(ty, zcu);
@@ -2490,11 +2497,12 @@ pub fn structFieldValueComptime(ty: Type, pt: Zcu.PerThread, index: usize) !?Val
     const ip = &zcu.intern_pool;
     switch (ip.indexToKey(ty.toIntern())) {
         .struct_type => {
-            const struct_type = ip.loadStructType(ty.toIntern());
-            if (struct_type.field_is_comptime_bits.get(ip, index)) {
+            const struct_type = layout_facts.loadStruct(ip, ty.toIntern());
+            if (layout_facts.fieldIsComptime(ip, ty.toIntern(), &struct_type, index)) {
+                layout_facts.noteAll(ty.toIntern());
                 return .fromInterned(struct_type.field_defaults.get(ip)[index]);
             } else {
-                return Type.fromInterned(struct_type.field_types.get(ip)[index]).onePossibleValue(pt);
+                return Type.fromInterned(layout_facts.fieldType(ip, ty.toIntern(), &struct_type, index)).onePossibleValue(pt);
             }
         },
         .tuple_type => |tuple| {
@@ -2514,7 +2522,8 @@ pub fn structFieldIsComptime(ty: Type, index: usize, zcu: *const Zcu) bool {
     switch (ip.indexToKey(ty.toIntern())) {
         .struct_type => {
             assertHasLayout(ty, zcu);
-            return ip.loadStructType(ty.toIntern()).field_is_comptime_bits.get(ip, index);
+            const struct_obj = layout_facts.loadStruct(ip, ty.toIntern());
+            return layout_facts.fieldIsComptime(ip, ty.toIntern(), &struct_obj, index);
         },
         .tuple_type => |tuple| return tuple.values.get(ip)[index] != .none,
         else => unreachable,
@@ -2532,9 +2541,9 @@ pub fn structFieldOffset(ty: Type, index: usize, zcu: *const Zcu) u64 {
     const ip = &zcu.intern_pool;
     switch (ip.indexToKey(ty.toIntern())) {
         .struct_type => {
-            const struct_type = ip.loadStructType(ty.toIntern());
+            const struct_type = layout_facts.loadStruct(ip, ty.toIntern());
             assert(struct_type.layout != .@"packed");
-            return struct_type.field_offsets.get(ip)[index];
+            return layout_facts.fieldOffset(ip, ty.toIntern(), &struct_type, index);
         },
 
         .tuple_type => |tuple| {
@@ -2583,7 +2592,7 @@ pub fn srcLocOrNull(ty: Type, zcu: *Zcu) ?Zcu.LazySrcLoc {
                 .struct_type, .union_type, .opaque_type, .enum_type => |info| switch (info) {
                     .declared => |d| d.zir_index,
                     .reified => |r| r.zir_index,
-                    .generated_union_tag => |union_ty| ip.loadUnionType(union_ty).zir_index,
+                    .generated_union_tag => |union_ty| ip.loadUnionTypeUnrecorded(union_ty).zir_index,
                 },
                 else => return null,
             },
@@ -2644,9 +2653,9 @@ pub fn toUnsigned(ty: Type, pt: Zcu.PerThread) !Type {
 pub fn typeDeclInst(ty: Type, zcu: *const Zcu) ?InternPool.TrackedInst.Index {
     const ip = &zcu.intern_pool;
     return switch (ip.indexToKey(ty.toIntern())) {
-        .struct_type => ip.loadStructType(ty.toIntern()).zir_index,
-        .union_type => ip.loadUnionType(ty.toIntern()).zir_index,
-        .enum_type => ip.loadEnumType(ty.toIntern()).zir_index.unwrap(),
+        .struct_type => ip.loadStructTypeUnrecorded(ty.toIntern()).zir_index,
+        .union_type => ip.loadUnionTypeUnrecorded(ty.toIntern()).zir_index,
+        .enum_type => ip.loadEnumTypeUnrecorded(ty.toIntern()).zir_index.unwrap(),
         .opaque_type => ip.loadOpaqueType(ty.toIntern()).zir_index,
         else => null,
     };
@@ -2655,11 +2664,11 @@ pub fn typeDeclInst(ty: Type, zcu: *const Zcu) ?InternPool.TrackedInst.Index {
 pub fn typeDeclInstAllowGeneratedTag(ty: Type, zcu: *const Zcu) ?InternPool.TrackedInst.Index {
     const ip = &zcu.intern_pool;
     return switch (ip.indexToKey(ty.toIntern())) {
-        .struct_type => ip.loadStructType(ty.toIntern()).zir_index,
-        .union_type => ip.loadUnionType(ty.toIntern()).zir_index,
+        .struct_type => ip.loadStructTypeUnrecorded(ty.toIntern()).zir_index,
+        .union_type => ip.loadUnionTypeUnrecorded(ty.toIntern()).zir_index,
         .enum_type => |e| switch (e) {
-            .declared, .reified => ip.loadEnumType(ty.toIntern()).zir_index.unwrap().?,
-            .generated_union_tag => |union_ty| ip.loadUnionType(union_ty).zir_index,
+            .declared, .reified => ip.loadEnumTypeUnrecorded(ty.toIntern()).zir_index.unwrap().?,
+            .generated_union_tag => |union_ty| ip.loadUnionTypeUnrecorded(union_ty).zir_index,
         },
         .opaque_type => ip.loadOpaqueType(ty.toIntern()).zir_index,
         else => null,
@@ -2676,7 +2685,7 @@ pub fn typeDeclSrcLine(ty: Type, zcu: *Zcu) ?u32 {
         .struct_type, .union_type, .opaque_type, .enum_type => |info| switch (info) {
             .declared => |d| d.zir_index,
             .reified => |r| r.zir_index,
-            .generated_union_tag => |union_ty| ip.loadUnionType(union_ty).zir_index,
+            .generated_union_tag => |union_ty| ip.loadUnionTypeUnrecorded(union_ty).zir_index,
         },
         else => return null,
     };
@@ -2708,9 +2717,9 @@ pub fn typeDeclSrcLine(ty: Type, zcu: *Zcu) ?u32 {
 pub fn getCaptures(ty: Type, zcu: *const Zcu) InternPool.CaptureValue.Slice {
     const ip = &zcu.intern_pool;
     return switch (ip.indexToKey(ty.toIntern())) {
-        .struct_type => ip.loadStructType(ty.toIntern()).captures,
-        .union_type => ip.loadUnionType(ty.toIntern()).captures,
-        .enum_type => ip.loadEnumType(ty.toIntern()).captures,
+        .struct_type => ip.loadStructTypeUnrecorded(ty.toIntern()).captures,
+        .union_type => ip.loadUnionTypeUnrecorded(ty.toIntern()).captures,
+        .enum_type => ip.loadEnumTypeUnrecorded(ty.toIntern()).captures,
         .opaque_type => ip.loadOpaqueType(ty.toIntern()).captures,
         else => unreachable,
     };
@@ -2925,10 +2934,10 @@ pub fn fieldPtrAlign(
                 if (aggregate_ty.isTuple(zcu)) {
                     break :field .{ aggregate_ty.fieldType(field_index, zcu), .none };
                 }
-                const struct_obj = ip.loadStructType(aggregate_ty.toIntern());
+                const struct_obj = layout_facts.loadStruct(ip, aggregate_ty.toIntern());
                 break :field .{
-                    .fromInterned(struct_obj.field_types.get(ip)[field_index]),
-                    struct_obj.field_aligns.getOrNone(ip, field_index),
+                    .fromInterned(layout_facts.fieldType(ip, aggregate_ty.toIntern(), &struct_obj, field_index)),
+                    layout_facts.fieldExplicitAlignment(ip, aggregate_ty.toIntern(), &struct_obj, field_index),
                 };
             },
             .@"extern" => {
@@ -3013,15 +3022,15 @@ pub fn containerTypeName(ty: Type, ip: *const InternPool) struct {
 } {
     switch (ip.indexToKey(ty.toIntern())) {
         .struct_type => {
-            const loaded_struct = ip.loadStructType(ty.toIntern());
+            const loaded_struct = ip.loadStructTypeUnrecorded(ty.toIntern());
             return .{ .name = loaded_struct.name, .fqn = loaded_struct.fqn };
         },
         .union_type => {
-            const loaded_union = ip.loadUnionType(ty.toIntern());
+            const loaded_union = ip.loadUnionTypeUnrecorded(ty.toIntern());
             return .{ .name = loaded_union.name, .fqn = loaded_union.fqn };
         },
         .enum_type => {
-            const loaded_enum = ip.loadEnumType(ty.toIntern());
+            const loaded_enum = ip.loadEnumTypeUnrecorded(ty.toIntern());
             return .{ .name = loaded_enum.name, .fqn = loaded_enum.fqn };
         },
         .opaque_type => {
@@ -3307,15 +3316,15 @@ pub fn assertHasLayout(ty: Type, zcu: *const Zcu) void {
             assertHasLayout(.fromInterned(field_ty), zcu);
         },
         .struct_type => {
-            assert(zcu.intern_pool.loadStructType(ty.toIntern()).want_layout);
+            assert(zcu.intern_pool.loadStructTypeUnrecorded(ty.toIntern()).want_layout);
             zcu.assertUpToDate(.wrap(.{ .type_layout = ty.toIntern() }));
         },
         .union_type => {
-            assert(zcu.intern_pool.loadUnionType(ty.toIntern()).want_layout);
+            assert(zcu.intern_pool.loadUnionTypeUnrecorded(ty.toIntern()).want_layout);
             zcu.assertUpToDate(.wrap(.{ .type_layout = ty.toIntern() }));
         },
         .enum_type => {
-            assert(zcu.intern_pool.loadEnumType(ty.toIntern()).want_layout);
+            assert(zcu.intern_pool.loadEnumTypeUnrecorded(ty.toIntern()).want_layout);
             zcu.assertUpToDate(.wrap(.{ .type_layout = ty.toIntern() }));
         },
 

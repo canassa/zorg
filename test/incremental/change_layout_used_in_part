@@ -1,0 +1,396 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const State = @import("state.zig").State;
+const Bits = @import("state.zig").Bits;
+
+var state: State = .{ .a = 1, .b = 2 };
+var array: [4]State = @splat(.{ .a = 3, .b = 4 });
+var optional: ?State = .{ .a = 5, .b = 6 };
+var failable: error{Failed}!State = .{ .a = 7, .b = 8 };
+var bits: Bits = .{ .a = 11, .b = 12 };
+var zero: usize = 0;
+const b_ptr = &array[2].b;
+
+noinline fn load(s: *State) u64 {
+    return @intCast(s.b);
+}
+noinline fn store(s: *State) void {
+    s.b = 20;
+}
+noinline fn fieldAddress(s: *State) usize {
+    return @intFromPtr(&s.b) - @intFromPtr(s);
+}
+noinline fn offsetOf(s: *State) usize {
+    return @offsetOf(@TypeOf(s.*), "b");
+}
+noinline fn sizeOf(s: *State) usize {
+    return @sizeOf(@TypeOf(s.*));
+}
+noinline fn alignOf(s: *State) usize {
+    return @alignOf(@TypeOf(s.*));
+}
+noinline fn fieldPosition(s: *State) usize {
+    return inline for (@typeInfo(@TypeOf(s.*)).@"struct".field_names, 0..) |name, i| {
+        if (comptime std.mem.eql(u8, name, "b")) break i;
+    } else unreachable;
+}
+noinline fn hasExtra(s: *State) bool {
+    return @hasField(@TypeOf(s.*), "extra");
+}
+noinline fn isSigned(s: *State) bool {
+    return @typeInfo(@TypeOf(s.b)).int.signedness == .signed;
+}
+noinline fn comptimePtr() usize {
+    return @intFromPtr(b_ptr) - @intFromPtr(&array);
+}
+noinline fn parent(b: *align(1) @FieldType(State, "b")) usize {
+    const s: *align(1) State = @fieldParentPtr("b", b);
+    return @intFromPtr(b) - @intFromPtr(s);
+}
+inline fn inlined(s: *State) u64 {
+    return @as(u64, @intCast(s.b)) + 1;
+}
+noinline fn callsInline(s: *State) u64 {
+    return inlined(s) * 2;
+}
+fn small() u8 {
+    return array[3].last;
+}
+/// Does not mention the type itself.
+noinline fn callsSmall() u8 {
+    return small();
+}
+noinline fn generic(comptime T: type, x: *T) usize {
+    return @sizeOf(T) + @as(usize, @intCast(x.b));
+}
+noinline fn unwrapOptional(s: *?State) u64 {
+    return if (s.*) |*payload| @intCast(payload.b) else 0;
+}
+noinline fn unwrapError(s: *(error{Failed}!State)) u64 {
+    return if (s.*) |*payload| @intCast(payload.b) else |_| 0;
+}
+noinline fn optionalPtr(s: ?*State) u64 {
+    return if (s) |payload| @intCast(payload.b) else 0;
+}
+noinline fn sliceStride(s: []State, i: usize) usize {
+    return @intFromPtr(&s[i]) - @intFromPtr(s.ptr);
+}
+noinline fn manyPtrStride(s: [*]State, i: usize) usize {
+    return @intFromPtr(s + i) - @intFromPtr(s);
+}
+fn mayFail(s: *State) !u64 {
+    if (@sizeOf(@TypeOf(s.*)) > 16 and zero == 0) return error.TooLarge;
+    return @intCast(s.b);
+}
+noinline fn inferredErrorSet(s: *State) []const u8 {
+    _ = mayFail(s) catch |err| return @errorName(err);
+    return "ok";
+}
+noinline fn loadBits(s: *Bits) u16 {
+    return s.b;
+}
+noinline fn bitOffset(s: *Bits) usize {
+    return @bitOffsetOf(@TypeOf(s.*), "b") + @sizeOf(@TypeOf(s.*)) * 100;
+}
+noinline fn constant() *const State {
+    return &comptime State{ .a = 9, .b = 10 };
+}
+
+pub fn main() !void {
+    var writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &writer.interface;
+    try w.print("{d} {d} {d} {d} {d}\n", .{
+        load(&state), callsInline(&state), callsSmall(), optionalPtr(&state), constant().b,
+    });
+    store(&array[1]);
+    try w.print("{d} {d} {d} {d}\n", .{ array[0].b, array[1].b, unwrapOptional(&optional), unwrapError(&failable) });
+    try w.print("offset {d} {d} {d} {d}\n", .{
+        fieldAddress(&state), offsetOf(&state), parent(&state.b), comptimePtr() - 2 * sizeOf(&state),
+    });
+    try w.print("size {d} {d} {d} {d} align {d}\n", .{
+        sizeOf(&state),                  sliceStride(&array, 1 + zero),
+        manyPtrStride(&array, 1 + zero), generic(State, &state) - 2,
+        alignOf(&state),
+    });
+    try w.print("{d} {} {} {s}\n", .{ fieldPosition(&state), hasExtra(&state), isSigned(&state), inferredErrorSet(&state) });
+    try w.print("bits {d} {d}\n", .{ loadBits(&bits), bitOffset(&bits) });
+}
+#}
+
+#write state.zig {
+pub const State = struct {
+    a: u32 align(4),
+    b: u32 align(4),
+    last: u8 align(1) = 6,
+    inner: Inner align(1) = .{},
+};
+pub const Inner = struct { x: u8 = 0 };
+pub const Bits = packed struct(u32) { a: u8, b: u16, c: u8 = 0 };
+#}
+#update {
+initial version#}
+#check stdout {
+2 6 6 2 10
+4 20 6 8
+offset 4 4 4 4
+size 12 12 12 12 align 4
+1 false false ok
+bits 12 408
+#}
+
+#write state.zig {
+pub const State = struct {
+    a: u32 align(4),
+    b: u32 align(4),
+    last: u8 align(1) = 6,
+    inner: Inner align(1) = .{},
+};
+pub const Inner = struct { x: [32]u8 align(8) = @splat(0) };
+pub const Bits = packed struct(u32) { a: u8, b: u16, c: u8 = 0 };
+#}
+#update {
+only the type of a field changes its size#}
+#check stdout {
+2 6 6 2 10
+4 20 6 8
+offset 4 4 4 4
+size 44 44 44 44 align 4
+1 false false TooLarge
+bits 12 408
+#}
+
+#write state.zig {
+pub const State = struct {
+    last: u8 align(1) = 6,
+    b: u32 align(4),
+    inner: Inner align(1) = .{},
+    a: u32 align(4),
+};
+pub const Inner = struct { x: u8 = 0 };
+pub const Bits = packed struct(u32) { a: u8, b: u16, c: u8 = 0 };
+#}
+#update {
+reorder the fields#}
+#check stdout {
+2 6 6 2 10
+4 20 6 8
+offset 0 0 0 0
+size 12 12 12 12 align 4
+1 false false ok
+bits 12 408
+#}
+
+#write state.zig {
+pub const State = struct {
+    extra: u64 align(8) = 0,
+    a: u32 align(4),
+    b: u32 align(4),
+    last: u8 align(1) = 6,
+};
+pub const Inner = struct { x: u8 = 0 };
+pub const Bits = packed struct(u32) { a: u8, b: u16, c: u8 = 0 };
+#}
+#update {
+replace a field by a larger one#}
+#check stdout {
+2 6 6 2 10
+4 20 6 8
+offset 12 12 12 12
+size 24 24 24 24 align 8
+2 true false TooLarge
+bits 12 408
+#}
+
+#write state.zig {
+pub const State = struct {
+    a: u32 align(32),
+    b: u32 align(4),
+    last: u8 align(1) = 6,
+    inner: Inner align(1) = .{},
+};
+pub const Inner = struct { x: u8 = 0 };
+pub const Bits = packed struct(u32) { a: u8, b: u16, c: u8 = 0 };
+#}
+#update {
+larger alignment of another field#}
+#check stdout {
+2 6 6 2 10
+4 20 6 8
+offset 4 4 4 4
+size 32 32 32 32 align 32
+1 false false TooLarge
+bits 12 408
+#}
+
+#write state.zig {
+pub const State = struct {
+    a: u32 align(4),
+    b: u32 align(1),
+    last: u8 align(1) = 6,
+    inner: Inner align(1) = .{},
+};
+pub const Inner = struct { x: u8 = 0 };
+pub const Bits = packed struct(u32) { a: u8, b: u16, c: u8 = 0 };
+#}
+#update {
+smaller alignment#}
+#check stdout {
+2 6 6 2 10
+4 20 6 8
+offset 4 4 4 4
+size 12 12 12 12 align 4
+1 false false ok
+bits 12 408
+#}
+
+#write state.zig {
+pub const State = struct {
+    a: u32 align(4),
+    b: i32 align(1),
+    last: u8 align(1) = 6,
+    inner: Inner align(1) = .{},
+};
+pub const Inner = struct { x: u8 = 0 };
+pub const Bits = packed struct(u32) { a: u8, b: u16, c: u8 = 0 };
+#}
+#update {
+only the signedness changes#}
+#check stdout {
+2 6 6 2 10
+4 20 6 8
+offset 4 4 4 4
+size 12 12 12 12 align 4
+1 false true ok
+bits 12 408
+#}
+
+#write state.zig {
+pub const State = extern struct {
+    last: u8 align(1) = 6,
+    a: u32 align(4),
+    b: u32 align(4),
+    extra: u8 align(1) = 0,
+};
+pub const Inner = struct { x: u8 = 0 };
+pub const Bits = packed struct(u32) { a: u8, b: u16, c: u8 = 0 };
+#}
+#update {
+extern struct#}
+#check stdout {
+2 6 6 2 10
+4 20 6 8
+offset 8 8 8 8
+size 16 16 16 16 align 4
+2 true false ok
+bits 12 408
+#}
+
+#write state.zig {
+pub const State = extern struct {
+    extra: u8 align(1) = 0,
+    b: u32 align(4),
+    a: u32 align(4),
+    last: u8 align(1) = 6,
+};
+pub const Inner = struct { x: u8 = 0 };
+pub const Bits = packed struct(u32) { a: u8, b: u16, c: u8 = 0 };
+#}
+#update {
+reorder the fields of the extern struct#}
+#check stdout {
+2 6 6 2 10
+4 20 6 8
+offset 4 4 4 4
+size 16 16 16 16 align 4
+1 true false ok
+bits 12 408
+#}
+
+#write state.zig {
+pub const State = extern struct {
+    extra: u64 align(8) = 0,
+    b: u32 align(4),
+    a: u32 align(4),
+    last: u8 align(1) = 6,
+};
+pub const Inner = struct { x: u8 = 0 };
+pub const Bits = packed struct(u32) { a: u8, b: u16, c: u8 = 0 };
+#}
+#update {
+replace a field of the extern struct#}
+#check stdout {
+2 6 6 2 10
+4 20 6 8
+offset 8 8 8 8
+size 24 24 24 24 align 8
+1 true false TooLarge
+bits 12 408
+#}
+
+#write state.zig {
+pub const State = extern struct {
+    extra: u64 align(8) = 0,
+    b: u32 align(4),
+    a: u32 align(4),
+    last: u8 align(1) = 6,
+};
+pub const Inner = struct { x: u8 = 0 };
+pub const Bits = packed struct(u32) { b: u16, c: u8 = 0, a: u8 };
+#}
+#update {
+reorder the fields of the packed struct#}
+#check stdout {
+2 6 6 2 10
+4 20 6 8
+offset 8 8 8 8
+size 24 24 24 24 align 8
+1 true false TooLarge
+bits 12 400
+#}
+
+#write state.zig {
+pub const State = extern struct {
+    extra: u64 align(8) = 0,
+    b: u32 align(4),
+    a: u32 align(4),
+    last: u8 align(1) = 6,
+};
+pub const Inner = struct { x: u8 = 0 };
+pub const Bits = packed struct(u64) { c: u32 = 0, b: u16, a: u16 };
+#}
+#update {
+larger packed struct#}
+#check stdout {
+2 6 6 2 10
+4 20 6 8
+offset 8 8 8 8
+size 24 24 24 24 align 8
+1 true false TooLarge
+bits 12 832
+#}
+
+#write state.zig {
+pub const State = struct {
+    a: u32 align(4),
+    b: u32 align(4),
+    last: u8 align(1) = 6,
+    inner: Inner align(1) = .{},
+};
+pub const Inner = struct { x: u8 = 0 };
+pub const Bits = packed struct(u32) { a: u8, b: u16, c: u8 = 0 };
+#}
+#update {
+back to the initial version#}
+#check stdout {
+2 6 6 2 10
+4 20 6 8
+offset 4 4 4 4
+size 12 12 12 12 align 4
+1 false false ok
+bits 12 408
+#}

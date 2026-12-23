@@ -12875,7 +12875,7 @@ fn zirHasField(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
                 break :hf field_index < tuple.types.len;
             },
             .struct_type => {
-                break :hf ip.loadStructType(ty.toIntern()).nameIndex(ip, field_name) != null;
+                break :hf Zcu.layout_facts.fieldIndex(ip, ty.toIntern(), field_name) != null;
             },
             .union_type => {
                 const union_type = ip.loadUnionType(ty.toIntern());
@@ -26870,8 +26870,9 @@ fn fieldCallBind(
     find_field: {
         switch (concrete_ty.zigTypeTag(zcu)) {
             .@"struct" => {
-                if (zcu.typeToStruct(concrete_ty)) |struct_type| {
-                    const field_index = struct_type.nameIndex(ip, field_name) orelse break :find_field;
+                if (ip.indexToKey(concrete_ty.toIntern()) == .struct_type) {
+                    const field_index = Zcu.layout_facts.fieldIndex(ip, concrete_ty.toIntern(), field_name) orelse
+                        break :find_field;
                     return sema.finishFieldCallBind(block, src, ptr_ty, field_index, object_ptr);
                 } else if (concrete_ty.isTuple(zcu)) {
                     if (field_name.eqlSlice("len", ip)) {
@@ -27100,8 +27101,8 @@ fn structFieldPtr(
         }
         break :field_index try sema.tupleFieldIndex(block, struct_ty, field_name, field_name_src);
     } else field_index: {
-        const struct_type = zcu.typeToStruct(struct_ty).?;
-        break :field_index struct_type.nameIndex(ip, field_name) orelse {
+        break :field_index Zcu.layout_facts.fieldIndex(ip, struct_ty.toIntern(), field_name) orelse {
+            const struct_type = zcu.typeToStruct(struct_ty).?;
             return sema.failWithBadStructFieldAccess(block, struct_ty, struct_type, field_name_src, field_name);
         };
     };
@@ -27158,15 +27159,13 @@ fn structFieldVal(
 
     switch (ip.indexToKey(struct_ty.toIntern())) {
         .struct_type => {
-            const struct_type = ip.loadStructType(struct_ty.toIntern());
-
-            const field_index = struct_type.nameIndex(ip, field_name) orelse
-                return sema.failWithBadStructFieldAccess(block, struct_ty, struct_type, field_name_src, field_name);
-            if (struct_type.field_is_comptime_bits.get(ip, field_index)) {
-                return .fromIntern(struct_type.field_defaults.get(ip)[field_index]);
+            const field_index = Zcu.layout_facts.fieldIndex(ip, struct_ty.toIntern(), field_name) orelse
+                return sema.failWithBadStructFieldAccess(block, struct_ty, ip.loadStructType(struct_ty.toIntern()), field_name_src, field_name);
+            if (struct_ty.structFieldIsComptime(field_index, zcu)) {
+                return .fromValue(struct_ty.structFieldDefaultValue(field_index, zcu).?);
             }
 
-            const field_ty: Type = .fromInterned(struct_type.field_types.get(ip)[field_index]);
+            const field_ty = struct_ty.fieldType(field_index, zcu);
             if (try field_ty.onePossibleValue(pt)) |field_val|
                 return .fromValue(field_val);
 
@@ -34478,9 +34477,8 @@ fn structFieldIndex(
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const struct_type = zcu.typeToStruct(struct_ty).?;
-    return struct_type.nameIndex(ip, field_name) orelse
-        return sema.failWithBadStructFieldAccess(block, struct_ty, struct_type, field_src, field_name);
+    return Zcu.layout_facts.fieldIndex(ip, struct_ty.toIntern(), field_name) orelse
+        return sema.failWithBadStructFieldAccess(block, struct_ty, zcu.typeToStruct(struct_ty).?, field_src, field_name);
 }
 
 const IntFromFloatMode = enum { exact, truncate, round, floor, ceil };

@@ -111,6 +111,10 @@ fn ensureLayoutResolvedInner(sema: *Sema, ty: Type, orig_ty: Type, reason: *cons
             try ensureLayoutResolvedInner(sema, .fromInterned(field_ty), orig_ty, reason);
         },
         .struct_type, .union_type, .enum_type => {
+            switch (reason.type_layout_reason) {
+                .ptr_access, .ptr_offset => {}, // what is used of it is recorded
+                else => Zcu.layout_facts.noteAll(ty.toIntern()),
+            }
             try sema.declareDependency(.{ .type_layout = ty.toIntern() });
             try sema.addReferenceEntry(null, reason.src, .wrap(.{ .type_layout = ty.toIntern() }));
             if (zcu.analysis_in_progress.contains(.wrap(.{ .type_layout = ty.toIntern() }))) {

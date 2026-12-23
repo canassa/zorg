@@ -13,6 +13,7 @@
 /// Types nested in a container are not visited, because its layout already depends on theirs.
 /// `val` may be a type, in which case only the values in it matter: comptime-known fields of tuple
 /// types and sentinels.
+/// If the visitor declares `only_lowered`, comptime-known fields of tuple values are skipped.
 pub fn visit(ip: *const InternPool, val: InternPool.Index, visitor: anytype) @TypeOf(visitor).Error!void {
     if (val == .none) return;
     switch (ip.indexToKey(val)) {
@@ -64,7 +65,11 @@ pub fn visit(ip: *const InternPool, val: InternPool.Index, visitor: anytype) @Ty
                     .array_type => |array| try visit(ip, array.sentinel, visitor),
                     else => {},
                 }
-                for (aggregate.storage.values()) |elem| {
+                for (aggregate.storage.values(), 0..) |elem, i| {
+                    if (@hasDecl(@TypeOf(visitor), "only_lowered")) switch (ip.indexToKey(aggregate.ty)) {
+                        .tuple_type => |tuple| if (aggregate.storage == .elems and tuple.values.get(ip)[i] != .none) continue,
+                        else => {},
+                    };
                     // Usually, all elements of an array are integers or floats.
                     switch (ip.indexToKey(elem)) {
                         .int, .float => switch (ip.indexToKey(aggregate.ty)) {

@@ -4544,6 +4544,7 @@ pub fn lazySymbol(elf: *Elf, lazy: link.File.LazySymbol) link.Error!link.File.Sy
 }
 fn lazySymbolInner(elf: *Elf, lazy: link.File.LazySymbol) Error!link.File.SymbolId {
     const gpa = elf.base.comp.gpa;
+    Zcu.layout_facts.noteAll(lazy.ty); // it is only generated again if a function which uses it is
 
     try elf.nodes.ensureUnusedCapacity(gpa, 1);
     try elf.lazy.getPtr(lazy.kind).map.ensureUnusedCapacity(gpa, 1);
@@ -7499,6 +7500,7 @@ fn uavMapIndex(
     try elf.uavs.ensureUnusedCapacity(gpa, 1);
     try elf.pending_uavs.ensureUnusedCapacity(gpa, 1);
 
+    Zcu.layout_facts.noteValue(&zcu.intern_pool, uav_val);
     const abi_align = Value.fromInterned(uav_val).typeOf(zcu).abiAlignment(zcu);
     const resolved_align: Alignment = switch (uav_align) {
         .none => .fromIp(abi_align),
@@ -10544,7 +10546,12 @@ fn updateFuncInner(
     // called to apply the NAV's new relocations.
     try ni.moved(gpa, &elf.mf);
 
+    var recorder: Zcu.layout_facts.Recorder = .{ .gpa = gpa, .generation = zcu.generation };
+    defer recorder.deinit();
     {
+        const outer_recorder = recorder.begin(&zcu.layout_facts_store);
+        defer recorder.end(outer_recorder);
+
         var nw: MappedFile.Node.Writer = undefined;
         ni.writer(gpa, &elf.mf, &nw);
         defer nw.deinit();
@@ -10677,6 +10684,7 @@ fn updateFuncInner(
             .none => {},
         }
         elf.resetNodeRelocs(ni);
+        const first_symbol_reloc = elf.symbol_relocs.items.len;
         codegen.emitFunction(
             &elf.base,
             pt,
@@ -10690,6 +10698,19 @@ fn updateFuncInner(
             error.WriteFailed => if (nw.err) |e| return e,
         };
         const func_length = nw.interface.end;
+        if (zcu.comp.check_incremental) {
+            var hasher: std.hash.Wyhash = .init(0);
+            hasher.update(nw.interface.buffered());
+            for (elf.symbol_relocs.items[first_symbol_reloc..]) |*reloc| if (reloc.node == ni.toOptional()) {
+                hasher.update(std.mem.asBytes(&reloc.offset));
+                hasher.update(std.mem.asBytes(&reloc.target));
+                hasher.update(std.mem.asBytes(&reloc.addend));
+            };
+            if (try zcu.layout_facts_store.codeDiffers(gpa, zcu.comp.io, func_index, hasher.final())) std.debug.panic(
+                "'{f}' would not have been analyzed again, but its code is different",
+                .{nav.fqn.fmt(ip)},
+            );
+        }
         switch (elf.symPtr(nmi.symbol(elf).index())) {
             inline else => |sym| elf.targetStore(&sym.size, @intCast(func_length)),
         }
@@ -10733,6 +10754,8 @@ fn updateFuncInner(
             .none => {},
         }
     }
+
+    zcu.layout_facts_store.commit(&recorder, zcu.comp.io, func_index, .emit);
 
     // The NAV's node is done---now generate any UAVs or lazy code/data which the NAV needs.
     try elf.genPending(pt);

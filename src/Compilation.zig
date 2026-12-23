@@ -4429,6 +4429,12 @@ fn performAllTheWork(
         zcu.generation += 1;
     };
 
+    if (comp.zcu) |zcu| if (comp.config.incremental and zcu.generation == 0) {
+        // Other linkers and backends do not record what they use.
+        zcu.layout_facts_store.enabled = if (comp.bin_file) |lf| lf.cast(.elf2) != null and
+            zcu.getTarget().cpu.arch == .x86_64 else false;
+    };
+
     try comp.link_queue.start(comp, update_arena);
     defer comp.link_queue.cancel(io);
 
@@ -4465,6 +4471,8 @@ fn performAllTheWork(
     try misc_group.await(io);
 
     try comp.link_queue.wait(io);
+
+    if (comp.check_incremental) if (comp.zcu) |zcu| try Zcu.layout_facts.checkDependencies(zcu);
 }
 
 fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node) void {

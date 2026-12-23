@@ -3540,7 +3540,15 @@ pub const LoadedOpaqueType = struct {
     namespace: NamespaceIndex,
 };
 
+/// If a function is being analyzed or generated, this records that it uses everything about the layout.
+/// Code which only needs a part of it says so with `Zcu.layout_facts` and calls `loadStructTypeUnrecorded`.
 pub fn loadStructType(ip: *const InternPool, index: Index) LoadedStructType {
+    Zcu.layout_facts.noteAll(index);
+    return ip.loadStructTypeUnrecorded(index);
+}
+/// Does not record a use of the layout, see `Zcu.layout_facts`. For what never changes while the type
+/// exists, like its name and namespace, and for what the caller records itself.
+pub fn loadStructTypeUnrecorded(ip: *const InternPool, index: Index) LoadedStructType {
     const unwrapped_index = index.unwrap(ip);
     const extra_list = unwrapped_index.getExtra(ip);
     const extra_items = extra_list.view().items(.@"0");
@@ -3706,7 +3714,15 @@ pub fn loadStructType(ip: *const InternPool, index: Index) LoadedStructType {
     };
 }
 
+/// If a function is being analyzed or generated, this records that it uses everything about the layout.
+/// Code which only needs a part of it says so with `Zcu.layout_facts` and calls `loadUnionTypeUnrecorded`.
 pub fn loadUnionType(ip: *const InternPool, index: Index) LoadedUnionType {
+    Zcu.layout_facts.noteAll(index);
+    return ip.loadUnionTypeUnrecorded(index);
+}
+/// Does not record a use of the layout, see `Zcu.layout_facts`. For what never changes while the type
+/// exists, like its name and namespace, and for what the caller records itself.
+pub fn loadUnionTypeUnrecorded(ip: *const InternPool, index: Index) LoadedUnionType {
     const unwrapped_index = index.unwrap(ip);
     const extra_list = unwrapped_index.getExtra(ip);
     const extra_items = extra_list.view().items(.@"0");
@@ -3836,7 +3852,15 @@ pub fn loadUnionType(ip: *const InternPool, index: Index) LoadedUnionType {
     };
 }
 
+/// If a function is being analyzed or generated, this records that it uses everything about the layout.
+/// Code which only needs a part of it says so with `Zcu.layout_facts` and calls `loadEnumTypeUnrecorded`.
 pub fn loadEnumType(ip: *const InternPool, index: Index) LoadedEnumType {
+    Zcu.layout_facts.noteAll(index);
+    return ip.loadEnumTypeUnrecorded(index);
+}
+/// Does not record a use of the layout, see `Zcu.layout_facts`. For what never changes while the type
+/// exists, like its name and namespace, and for what the caller records itself.
+pub fn loadEnumTypeUnrecorded(ip: *const InternPool, index: Index) LoadedEnumType {
     const unwrapped_index = index.unwrap(ip);
     const extra_list = unwrapped_index.getExtra(ip);
     const extra_items = extra_list.view().items(.@"0");
@@ -3859,7 +3883,7 @@ pub fn loadEnumType(ip: *const InternPool, index: Index) LoadedEnumType {
         .generated_union_tag => info: {
             const owner_union: Index = @fromBackingInt(@intCast(extra_items[extra_index]));
             extra_index += 1;
-            break :info .{ .none, ip.loadUnionType(owner_union).captures, owner_union };
+            break :info .{ .none, ip.loadUnionTypeUnrecorded(owner_union).captures, owner_union };
         },
         _ => |n| info: {
             const zir_index: TrackedInst.Index = @fromBackingInt(@intCast(extra_items[extra_index]));
@@ -7164,6 +7188,14 @@ fn getOrPutKey(
 ) Allocator.Error!GetOrPutKey {
     return ip.getOrPutKeyEnsuringAdditionalCapacity(gpa, io, tid, key, 0);
 }
+/// Decodes an item with the same hash as the wanted one. It can still be an unrelated one, so this must
+/// not count as a use of its type, see `Zcu.layout_facts`.
+fn indexToKeyForLookup(ip: *const InternPool, index: Index) Key {
+    const recorder = Zcu.layout_facts.pause();
+    defer Zcu.layout_facts.unpause(recorder);
+    return ip.indexToKey(index);
+}
+
 fn getOrPutKeyEnsuringAdditionalCapacity(
     ip: *InternPool,
     gpa: Allocator,
@@ -7186,7 +7218,7 @@ fn getOrPutKeyEnsuringAdditionalCapacity(
         if (index == .none) break;
         if (entry.hash != hash) continue;
         if (index.unwrap(ip).getTag(ip) == .removed) continue;
-        if (ip.indexToKey(index).eql(key, ip)) return .{ .existing = index };
+        if (ip.indexToKeyForLookup(index).eql(key, ip)) return .{ .existing = index };
     }
     shard.mutate.map.mutex.lock(io, tid);
     errdefer shard.mutate.map.mutex.unlock(io);
@@ -7201,7 +7233,7 @@ fn getOrPutKeyEnsuringAdditionalCapacity(
         const index = entry.value;
         if (index == .none) break;
         if (entry.hash != hash) continue;
-        if (ip.indexToKey(index).eql(key, ip)) {
+        if (ip.indexToKeyForLookup(index).eql(key, ip)) {
             defer shard.mutate.map.mutex.unlock(io);
             return .{ .existing = index };
         }
@@ -9845,7 +9877,7 @@ pub fn getIfExists(ip: *const InternPool, key: Key) ?Index {
         const index = entry.acquire();
         if (index == .none) return null;
         if (entry.hash != hash) continue;
-        if (ip.indexToKey(index).eql(key, ip)) return index;
+        if (ip.indexToKeyForLookup(index).eql(key, ip)) return index;
     }
 }
 

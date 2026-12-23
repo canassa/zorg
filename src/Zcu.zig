@@ -370,6 +370,8 @@ generation: u32 = 0,
 value_layout_deps_cache: value_layout_deps.Cache = .empty,
 /// Only used for incremental compilation.
 layout_changes: value_layout_deps.Changes = .empty,
+/// What the functions used of the layouts of types.
+layout_facts_store: layout_facts.Store = .{},
 
 /// Only access from the Sema thread.
 anon_name_counter: u32,
@@ -450,6 +452,7 @@ pub const IncrementalDebugState = struct {
 
 pub const PerThread = @import("Zcu/PerThread.zig");
 pub const value_layout_deps = @import("Zcu/value_layout_deps.zig");
+pub const layout_facts = @import("Zcu/layout_facts.zig");
 pub const References = @import("Zcu/References.zig");
 
 pub const ImportTableAdapter = struct {
@@ -2993,6 +2996,7 @@ pub fn deinit(zcu: *Zcu) void {
         zcu.inline_cache.deinit(gpa);
         zcu.value_layout_deps_cache.deinit(gpa);
         zcu.layout_changes.deinit(gpa);
+        zcu.layout_facts_store.deinit(gpa);
         for (zcu.inline_deferred.items) |*deferred| deferred.air.deinit(gpa);
         zcu.inline_deferred.deinit(gpa);
         if (build_options.enable_debug_extensions) zcu.inline_stats.deinit(gpa);
@@ -3283,10 +3287,9 @@ pub fn markDependeeOutdated(
     /// When we are diffing ZIR and marking things as outdated, we won't yet have marked the dependencies as PO.
     /// However, when we discover during analysis that something was outdated, the `Dependee` was already
     /// marked as PO, so we need to decrement the PO dep count for each depender.
-    marked_po: enum { not_marked_po, marked_po },
+    marked_po: MarkedPo,
     dependee: InternPool.Dependee,
 ) !void {
-    const gpa = zcu.comp.gpa;
     deps_log.debug("outdated dependee: {f}", .{zcu.fmtDependee(dependee)});
     switch (dependee) {
         .type_layout, .nav_ty => zcu.inline_context_generation = zcu.generation,
@@ -3295,55 +3298,104 @@ pub fn markDependeeOutdated(
     var it = zcu.intern_pool.dependencyIterator(dependee);
     if (std.debug.runtime_safety) zcu.outdated_lock.lockUncancelable(zcu.comp.io);
     defer if (std.debug.runtime_safety) zcu.outdated_lock.unlock(zcu.comp.io);
+    while (it.next()) |depender| try zcu.markDependerOutdated(marked_po, dependee, depender);
+
+    zcu.updateTracyOutdatedPlots();
+}
+/// Like `markDependeeOutdated`, after the layout of `ty` was resolved again, but functions for which it
+/// makes no difference are up to date, see `layout_facts`.
+pub fn markTypeLayoutOutdated(zcu: *Zcu, ty: InternPool.Index, success: bool) !void {
+    const store = &zcu.layout_facts_store;
+    const dependee: InternPool.Dependee = .{ .type_layout = ty };
+    if (!store.enabled) return zcu.markDependeeOutdated(.marked_po, dependee);
+    const comp = zcu.comp;
+    const ip = &zcu.intern_pool;
+
+    store.updateType(comp.io, ip, ty, success);
+
+    var it = ip.dependencyIterator(dependee);
+    if (std.debug.runtime_safety) zcu.outdated_lock.lockUncancelable(comp.io);
+    defer if (std.debug.runtime_safety) zcu.outdated_lock.unlock(comp.io);
     while (it.next()) |depender| {
-        if (zcu.outdated.getPtr(depender)) |po_dep_count| {
-            switch (marked_po) {
-                .not_marked_po => {},
-                .marked_po => {
-                    po_dep_count.* -= 1;
-                    deps_log.debug("outdated {f} => already outdated {f} po_deps={}", .{ zcu.fmtDependee(dependee), zcu.fmtAnalUnit(depender), po_dep_count.* });
-                    if (po_dep_count.* == 0) {
-                        deps_log.debug("outdated ready: {f}", .{zcu.fmtAnalUnit(depender)});
-                        switch (depender.unwrap()) {
-                            .func => |func| try zcu.outdated_ready.funcs.put(gpa, func, {}),
-                            else => try zcu.outdated_ready.other.put(gpa, depender, {}),
-                        }
-                    }
-                },
-            }
-            continue;
-        }
-        const opt_po_entry = zcu.potentially_outdated.fetchSwapRemove(depender);
-        const new_po_dep_count = switch (marked_po) {
-            .not_marked_po => if (opt_po_entry) |e| e.value else 0,
-            .marked_po => if (opt_po_entry) |e| e.value - 1 else {
-                // This `AnalUnit` has already been re-analyzed this update, and registered a dependency
-                // on this thing, but already has sufficiently up-to-date information. Nothing to do.
+        const func = switch (depender.unwrap()) {
+            .func => |func| func,
+            else => {
+                try zcu.markDependerOutdated(.marked_po, dependee, depender);
                 continue;
             },
         };
-        try zcu.outdated.putNoClobber(
-            gpa,
-            depender,
-            new_po_dep_count,
-        );
-        deps_log.debug("outdated {f} => new outdated {f} po_deps={}", .{ zcu.fmtDependee(dependee), zcu.fmtAnalUnit(depender), new_po_dep_count });
-        if (new_po_dep_count == 0) {
-            deps_log.debug("outdated ready: {f}", .{zcu.fmtAnalUnit(depender)});
-            switch (depender.unwrap()) {
-                .func => |func| try zcu.outdated_ready.funcs.put(gpa, func, {}),
-                else => try zcu.outdated_ready.other.put(gpa, depender, {}),
-            }
-        }
-        // If this is a Decl and was not previously PO, we must recursively
-        // mark dependencies on its tyval as PO.
-        if (opt_po_entry == null) {
-            assert(marked_po == .not_marked_po);
-            try zcu.markTransitiveDependersPotentiallyOutdated(depender);
+        if (!success or store.isOutdated(comp.io, func, zcu.inline_cache.contains(func))) {
+            try zcu.markDependerOutdated(.marked_po, dependee, depender);
+        } else if (!comp.check_incremental) {
+            try zcu.markPoDependerUpToDate(dependee, depender);
+        } else {
+            // Analyze it anyway, and compare the code. If it is outdated for another reason, then the
+            // code can be different.
+            const only_check = !zcu.outdated.contains(depender) or store.skipped.contains(func);
+            try zcu.markDependerOutdated(.marked_po, dependee, depender);
+            if (only_check and zcu.outdated.contains(depender)) try store.skipped.put(comp.gpa, func, {});
         }
     }
 
     zcu.updateTracyOutdatedPlots();
+}
+const MarkedPo = enum { not_marked_po, marked_po };
+fn markDependerOutdated(
+    zcu: *Zcu,
+    marked_po: MarkedPo,
+    dependee: InternPool.Dependee,
+    depender: AnalUnit,
+) !void {
+    const gpa = zcu.comp.gpa;
+    if (zcu.comp.check_incremental) switch (depender.unwrap()) {
+        .func => |func| _ = zcu.layout_facts_store.skipped.swapRemove(func),
+        else => {},
+    };
+    if (zcu.outdated.getPtr(depender)) |po_dep_count| {
+        switch (marked_po) {
+            .not_marked_po => {},
+            .marked_po => {
+                po_dep_count.* -= 1;
+                deps_log.debug("outdated {f} => already outdated {f} po_deps={}", .{ zcu.fmtDependee(dependee), zcu.fmtAnalUnit(depender), po_dep_count.* });
+                if (po_dep_count.* == 0) {
+                    deps_log.debug("outdated ready: {f}", .{zcu.fmtAnalUnit(depender)});
+                    switch (depender.unwrap()) {
+                        .func => |func| try zcu.outdated_ready.funcs.put(gpa, func, {}),
+                        else => try zcu.outdated_ready.other.put(gpa, depender, {}),
+                    }
+                }
+            },
+        }
+        return;
+    }
+    const opt_po_entry = zcu.potentially_outdated.fetchSwapRemove(depender);
+    const new_po_dep_count = switch (marked_po) {
+        .not_marked_po => if (opt_po_entry) |e| e.value else 0,
+        .marked_po => if (opt_po_entry) |e| e.value - 1 else {
+            // This `AnalUnit` has already been re-analyzed this update, and registered a dependency
+            // on this thing, but already has sufficiently up-to-date information. Nothing to do.
+            return;
+        },
+    };
+    try zcu.outdated.putNoClobber(
+        gpa,
+        depender,
+        new_po_dep_count,
+    );
+    deps_log.debug("outdated {f} => new outdated {f} po_deps={}", .{ zcu.fmtDependee(dependee), zcu.fmtAnalUnit(depender), new_po_dep_count });
+    if (new_po_dep_count == 0) {
+        deps_log.debug("outdated ready: {f}", .{zcu.fmtAnalUnit(depender)});
+        switch (depender.unwrap()) {
+            .func => |func| try zcu.outdated_ready.funcs.put(gpa, func, {}),
+            else => try zcu.outdated_ready.other.put(gpa, depender, {}),
+        }
+    }
+    // If this is a Decl and was not previously PO, we must recursively
+    // mark dependencies on its tyval as PO.
+    if (opt_po_entry == null) {
+        assert(marked_po == .not_marked_po);
+        try zcu.markTransitiveDependersPotentiallyOutdated(depender);
+    }
 }
 
 pub fn markPoDependeeUpToDate(zcu: *Zcu, dependee: InternPool.Dependee) !void {
@@ -3353,56 +3405,57 @@ pub fn markPoDependeeUpToDate(zcu: *Zcu, dependee: InternPool.Dependee) !void {
     zcu.updateTracyOutdatedPlots();
 }
 /// Assumes that `zcu.outdated_lock` is already held exclusively.
-fn markPoDependeeUpToDateInner(zcu: *Zcu, dependee: InternPool.Dependee) !void {
-    const gpa = zcu.comp.gpa;
+fn markPoDependeeUpToDateInner(zcu: *Zcu, dependee: InternPool.Dependee) Allocator.Error!void {
     deps_log.debug("up-to-date dependee: {f}", .{zcu.fmtDependee(dependee)});
     var it = zcu.intern_pool.dependencyIterator(dependee);
-    while (it.next()) |depender| {
-        if (zcu.outdated.getPtr(depender)) |po_dep_count| {
-            // This depender is already outdated, but it now has one
-            // less PO dependency!
-            po_dep_count.* -= 1;
-            deps_log.debug("up-to-date {f} => {f} po_deps={}", .{ zcu.fmtDependee(dependee), zcu.fmtAnalUnit(depender), po_dep_count.* });
-            if (po_dep_count.* == 0) {
-                deps_log.debug("outdated ready: {f}", .{zcu.fmtAnalUnit(depender)});
-                switch (depender.unwrap()) {
-                    .func => |func| try zcu.outdated_ready.funcs.put(gpa, func, {}),
-                    else => try zcu.outdated_ready.other.put(gpa, depender, {}),
-                }
+    while (it.next()) |depender| try zcu.markPoDependerUpToDate(dependee, depender);
+}
+fn markPoDependerUpToDate(zcu: *Zcu, dependee: InternPool.Dependee, depender: AnalUnit) Allocator.Error!void {
+    const gpa = zcu.comp.gpa;
+    if (zcu.outdated.getPtr(depender)) |po_dep_count| {
+        // This depender is already outdated, but it now has one
+        // less PO dependency!
+        po_dep_count.* -= 1;
+        deps_log.debug("up-to-date {f} => {f} po_deps={}", .{ zcu.fmtDependee(dependee), zcu.fmtAnalUnit(depender), po_dep_count.* });
+        if (po_dep_count.* == 0) {
+            deps_log.debug("outdated ready: {f}", .{zcu.fmtAnalUnit(depender)});
+            switch (depender.unwrap()) {
+                .func => |func| try zcu.outdated_ready.funcs.put(gpa, func, {}),
+                else => try zcu.outdated_ready.other.put(gpa, depender, {}),
             }
-            continue;
         }
-        // This depender is definitely at least PO, because this Decl was just analyzed
-        // due to being outdated.
-        const ptr = zcu.potentially_outdated.getPtr(depender) orelse {
-            // This dependency has been registered during in-progress analysis, but the unit is
-            // not in `potentially_outdated` because analysis is in-progress. Nothing to do.
-            continue;
-        };
-        if (ptr.* > 1) {
-            ptr.* -= 1;
-            deps_log.debug("up-to-date {f} => {f} po_deps={}", .{ zcu.fmtDependee(dependee), zcu.fmtAnalUnit(depender), ptr.* });
-            continue;
-        }
+        return;
+    }
+    // This depender is definitely at least PO, because this Decl was just analyzed
+    // due to being outdated.
+    const ptr = zcu.potentially_outdated.getPtr(depender) orelse {
+        // This dependency has been registered during in-progress analysis, but the unit is
+        // not in `potentially_outdated` because analysis is in-progress. Nothing to do.
+        return;
+    };
+    if (ptr.* > 1) {
+        ptr.* -= 1;
+        deps_log.debug("up-to-date {f} => {f} po_deps={}", .{ zcu.fmtDependee(dependee), zcu.fmtAnalUnit(depender), ptr.* });
+        return;
+    }
 
-        deps_log.debug("up-to-date {f} => {f} po_deps=0 (up-to-date)", .{ zcu.fmtDependee(dependee), zcu.fmtAnalUnit(depender) });
+    deps_log.debug("up-to-date {f} => {f} po_deps=0 (up-to-date)", .{ zcu.fmtDependee(dependee), zcu.fmtAnalUnit(depender) });
 
-        // This dependency is no longer PO, i.e. is known to be up-to-date.
-        assert(zcu.potentially_outdated.swapRemove(depender));
-        // If this is a Decl, we must recursively mark dependencies on its tyval
-        // as no longer PO.
-        switch (depender.unwrap()) {
-            .@"comptime" => {},
-            .nav_val => |nav| try zcu.markPoDependeeUpToDateInner(.{ .nav_val = nav }),
-            .nav_ty => |nav| try zcu.markPoDependeeUpToDateInner(.{ .nav_ty = nav }),
-            .type_layout => |ty| try zcu.markPoDependeeUpToDateInner(.{ .type_layout = ty }),
-            .struct_defaults => |ty| try zcu.markPoDependeeUpToDateInner(.{ .struct_defaults = ty }),
-            .func => |func| {
-                try zcu.markPoDependeeUpToDateInner(.{ .func_ies = func });
-                try zcu.markPoDependeeUpToDateInner(.{ .func_air = func });
-            },
-            .memoized_state => |stage| try zcu.markPoDependeeUpToDateInner(.{ .memoized_state = stage }),
-        }
+    // This dependency is no longer PO, i.e. is known to be up-to-date.
+    assert(zcu.potentially_outdated.swapRemove(depender));
+    // If this is a Decl, we must recursively mark dependencies on its tyval
+    // as no longer PO.
+    switch (depender.unwrap()) {
+        .@"comptime" => {},
+        .nav_val => |nav| try zcu.markPoDependeeUpToDateInner(.{ .nav_val = nav }),
+        .nav_ty => |nav| try zcu.markPoDependeeUpToDateInner(.{ .nav_ty = nav }),
+        .type_layout => |ty| try zcu.markPoDependeeUpToDateInner(.{ .type_layout = ty }),
+        .struct_defaults => |ty| try zcu.markPoDependeeUpToDateInner(.{ .struct_defaults = ty }),
+        .func => |func| {
+            try zcu.markPoDependeeUpToDateInner(.{ .func_ies = func });
+            try zcu.markPoDependeeUpToDateInner(.{ .func_air = func });
+        },
+        .memoized_state => |stage| try zcu.markPoDependeeUpToDateInner(.{ .memoized_state = stage }),
     }
 }
 
@@ -4279,9 +4332,11 @@ pub fn typeToStruct(zcu: *const Zcu, ty: Type) ?InternPool.LoadedStructType {
 }
 
 pub fn typeToPackedStruct(zcu: *const Zcu, ty: Type) ?InternPool.LoadedStructType {
-    const s = zcu.typeToStruct(ty) orelse return null;
-    if (s.layout != .@"packed") return null;
-    return s;
+    if (ty.ip_index == .none) return null;
+    const ip = &zcu.intern_pool;
+    if (ip.indexToKey(ty.ip_index) != .struct_type) return null;
+    if (layout_facts.structLayout(ip, ty.ip_index) != .@"packed") return null;
+    return ip.loadStructType(ty.ip_index);
 }
 
 /// https://github.com/ziglang/zig/issues/17178 explored storing these bit offsets

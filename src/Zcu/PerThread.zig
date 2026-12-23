@@ -32,6 +32,7 @@ const traceNamed = tracy.traceNamed;
 const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
+const layout_facts = Zcu.layout_facts;
 const Compilation = @import("../Compilation.zig");
 const codegen = @import("../codegen.zig");
 const crash_report = @import("../crash_report.zig");
@@ -1034,6 +1035,9 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
 /// library, `lib/std/std.zig`. The resulting namespace scan discovers a `comptime` declaration in
 /// that file, which is queued for analysis, and everything goes from there.
 pub fn ensureFilePopulated(pt: Zcu.PerThread, file_index: Zcu.File.Index) (Allocator.Error || Io.Cancelable)!void {
+    const paused_facts = layout_facts.pause();
+    defer layout_facts.unpause(paused_facts);
+
     dev.check(.sema);
 
     const zcu = pt.zcu;
@@ -1103,6 +1107,9 @@ pub fn ensureMemoizedStateUpToDate(
     /// `null` is valid only for the "root" analysis, i.e. called from `Compilation.processOneJob`.
     reason: ?*const Zcu.DependencyReason,
 ) UpdateUnitError!void {
+    const paused_facts = layout_facts.pause();
+    defer layout_facts.unpause(paused_facts);
+
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
 
@@ -1205,6 +1212,9 @@ fn analyzeMemoizedState(
 /// if necessary. Returns `error.AnalysisFail` if an analysis error is encountered; the caller is
 /// free to ignore this, since the error is already registered.
 pub fn ensureComptimeUnitUpToDate(pt: Zcu.PerThread, cu_id: InternPool.ComptimeUnit.Id) UpdateUnitError!void {
+    const paused_facts = layout_facts.pause();
+    defer layout_facts.unpause(paused_facts);
+
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
 
@@ -1370,6 +1380,9 @@ pub fn ensureTypeLayoutUpToDate(
     /// `null` is valid only for the "root" analysis, i.e. called from `Compilation.processOneJob`.
     reason: ?*const Zcu.DependencyReason,
 ) UpdateUnitError!void {
+    const paused_facts = layout_facts.pause();
+    defer layout_facts.unpause(paused_facts);
+
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const comp = zcu.comp;
@@ -1402,9 +1415,7 @@ pub fn ensureTypeLayoutUpToDate(
 
     if (was_outdated) {
         zcu.resetUnit(anal_unit);
-        // For types, we already know that we have to invalidate all dependees.
-        // TODO: we actually *could* detect whether everything was the same. should we bother?
-        try zcu.markDependeeOutdated(.marked_po, .{ .type_layout = ty.toIntern() });
+        zcu.inline_context_generation = zcu.generation;
     } else {
         // We can trust the current information about this unit.
         if (zcu.failed_analysis.contains(anal_unit)) return error.AnalysisFail;
@@ -1469,9 +1480,9 @@ pub fn ensureTypeLayoutUpToDate(
         error.OutOfMemory => |e| return e,
     };
 
-    // We don't need to `markDependeeOutdated`/`markPoDependeeUpToDate` here, because we already
-    // marked the layout as outdated at the top of this function. However, we do need to tell the
-    // debug info logic in the backend about this type.
+    try zcu.markTypeLayoutOutdated(ty.toIntern(), !new_failed);
+
+    // We need to tell the debug info logic in the backend about this type.
     comp.link_prog_node.increaseEstimatedTotalItems(1);
     try comp.link_queue.enqueueZcu(comp, pt.tid, .{ .debug_update_container_type = .{
         .ty = ty.toIntern(),
@@ -1493,6 +1504,9 @@ pub fn ensureStructDefaultsUpToDate(
     /// `null` is valid only for the "root" analysis, i.e. called from `Compilation.processOneJob`.
     reason: ?*const Zcu.DependencyReason,
 ) UpdateUnitError!void {
+    const paused_facts = layout_facts.pause();
+    defer layout_facts.unpause(paused_facts);
+
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const comp = zcu.comp;
@@ -1590,6 +1604,9 @@ pub fn ensureNavValUpToDate(
     /// `null` is valid only for the "root" analysis, i.e. called from `Compilation.processOneJob`.
     reason: ?*const Zcu.DependencyReason,
 ) UpdateUnitError!void {
+    const paused_facts = layout_facts.pause();
+    defer layout_facts.unpause(paused_facts);
+
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
@@ -1723,6 +1740,12 @@ fn analyzeNavVal(
         .comptime_err_ret_trace = &comptime_err_ret_trace,
     };
     defer sema.deinit();
+
+    var recorder: layout_facts.Recorder = .{ .gpa = gpa, .generation = zcu.generation };
+    defer recorder.deinit();
+    // Only needed for `layout_facts.checkDependencies`.
+    const outer_recorder = if (zcu.comp.check_incremental) recorder.begin(&zcu.layout_facts_store) else null;
+    defer if (zcu.comp.check_incremental) recorder.end(outer_recorder);
 
     // Every `Nav` declares a dependency on the source of the corresponding declaration.
     try sema.declareDependency(.{ .src_hash = old_nav.analysis.?.zir_index });
@@ -1956,6 +1979,11 @@ fn analyzeNavVal(
         try zcu.ensureFuncBodyAnalysisQueued(nav_val.toIntern());
     }
 
+    if (comp.check_incremental) {
+        layout_facts.noteValue(ip, nav_val.toIntern()); // the linker only generates it after this analysis
+        try layout_facts.setNavTypes(&zcu.layout_facts_store, &recorder, nav_id);
+    }
+
     // How the value may be used also depends on the other fields, for example on `const`.
     return if (old_nav.resolved) |old_resolved| .{
         .val_changed = !std.meta.eql(old_resolved, new_resolved),
@@ -1970,6 +1998,9 @@ pub fn ensureNavTypeUpToDate(
     /// `null` is valid only for the "root" analysis, i.e. called from `Compilation.processOneJob`.
     reason: ?*const Zcu.DependencyReason,
 ) UpdateUnitError!void {
+    const paused_facts = layout_facts.pause();
+    defer layout_facts.unpause(paused_facts);
+
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
@@ -2216,6 +2247,9 @@ pub fn ensureFuncBodyUpToDate(
     /// `null` is valid only for the "root" analysis, i.e. called from `Compilation.processOneJob`.
     reason: ?*const Zcu.DependencyReason,
 ) UpdateUnitError!void {
+    const paused_facts = layout_facts.pause();
+    defer layout_facts.unpause(paused_facts);
+
     dev.check(.sema);
 
     const zcu = pt.zcu;
@@ -2230,6 +2264,11 @@ pub fn ensureFuncBodyUpToDate(
 
     assert(func.ty == func.uncoerced_ty); // analyze the body of the original function, not a coerced one
 
+    const facts_store = &zcu.layout_facts_store;
+    // If something else that it depends on is not known to be up to date yet, the code can be different.
+    const only_check = zcu.comp.check_incremental and facts_store.skipped.swapRemove(func_index) and
+        zcu.outdated.get(anal_unit) == 0;
+
     const was_outdated = zcu.clearOutdatedState(anal_unit) or
         ip.setWantRuntimeFnAnalysis(zcu.comp.io, func_index);
 
@@ -2237,6 +2276,8 @@ pub fn ensureFuncBodyUpToDate(
 
     if (was_outdated) {
         zcu.resetUnit(anal_unit);
+        facts_store.forget(zcu.comp.io, func_index);
+        if (zcu.comp.check_incremental) try facts_store.startCheck(gpa, zcu.comp.io, func_index, only_check);
     } else {
         // We can trust the current information about this function.
         if (prev_failed) return error.AnalysisFail;
@@ -2281,6 +2322,11 @@ pub fn ensureFuncBodyUpToDate(
         error.Canceled => |e| return e,
     };
 
+    if (only_check and (new_failed or (ies_outdated and func.analysisUnordered(ip).inferred_error_set))) std.debug.panic(
+        "'{f}' would not have been analyzed again, but its {s}",
+        .{ owner_nav.fqn.fmt(ip), if (new_failed) "analysis fails" else "error set is different" },
+    );
+
     if (was_outdated) {
         if (ies_outdated) {
             try zcu.markDependeeOutdated(.marked_po, .{ .func_ies = func_index });
@@ -2322,8 +2368,15 @@ fn analyzeFuncBody(
     tracy_trace.addText(ip.getNav(func.owner_nav).fqn.toSlice(ip));
     tracy_trace.addTextFmt("func_ip_index={d}", .{func_index});
 
-    var air = try pt.analyzeFuncBodyInner(func_index, reason);
+    var recorder: layout_facts.Recorder = .{ .gpa = gpa, .generation = zcu.generation };
+    defer recorder.deinit();
+    var air = air: {
+        const outer = recorder.begin(&zcu.layout_facts_store);
+        defer recorder.end(outer);
+        break :air try pt.analyzeFuncBodyInner(func_index, reason);
+    };
     errdefer air.deinit(gpa);
+    zcu.layout_facts_store.commit(&recorder, zcu.comp.io, func_index, .sema);
 
     const ies_outdated = !func.analysisUnordered(ip).inferred_error_set or
         func.resolvedErrorSetUnordered(ip) != old_resolved_ies;
@@ -2369,6 +2422,14 @@ fn finishDeferredFuncBody(pt: Zcu.PerThread, func_index: InternPool.Index) (Allo
 fn signalFuncAir(pt: Zcu.PerThread, func_index: InternPool.Index, old_air_hash: ?u64) Allocator.Error!void {
     const zcu = pt.zcu;
     const new_air_hash: ?u64 = if (zcu.inline_cache.get(func_index)) |cached| cached.hash else null;
+    if (zcu.comp.check_incremental and zcu.layout_facts_store.isChecking(zcu.comp.io, func_index)) {
+        // Without the check, it would not have been analyzed again.
+        if (old_air_hash != new_air_hash) std.debug.panic(
+            "'{f}' would not have been analyzed again, but its inlinable AIR is different",
+            .{zcu.intern_pool.getNav(zcu.funcInfo(func_index).owner_nav).fqn.fmt(&zcu.intern_pool)},
+        );
+        return zcu.markPoDependeeUpToDate(.{ .func_air = func_index });
+    }
     if (old_air_hash != new_air_hash or zcu.inline_context_generation == zcu.generation) {
         try zcu.markDependeeOutdated(.marked_po, .{ .func_air = func_index });
     } else {
@@ -2392,10 +2453,18 @@ fn finishFuncBody(pt: Zcu.PerThread, func_index: InternPool.Index, air_arg: Air,
     const dump_llvm_ir = build_options.enable_debug_extensions and (comp.verbose_llvm_ir != null or comp.verbose_llvm_bc != null);
 
     if (comp.bin_file != null or zcu.llvm_object != null or dump_air or dump_llvm_ir) {
-        var uninlined_air = if (pt.inlineMode(func.owner_nav)) |mode|
-            try pt.inlineCalls(func_index, &air, mode)
-        else
-            null;
+        var uninlined_air = uninlined_air: {
+            var recorder: layout_facts.Recorder = .{ .gpa = gpa, .generation = zcu.generation };
+            defer recorder.deinit();
+            const original = original: {
+                const outer = recorder.begin(&zcu.layout_facts_store);
+                defer recorder.end(outer);
+                const mode = pt.inlineMode(func.owner_nav) orelse break :original null;
+                break :original try pt.inlineCalls(func_index, &air, mode);
+            };
+            zcu.layout_facts_store.commit(&recorder, comp.io, func_index, .inlining);
+            break :uninlined_air original;
+        };
         defer if (uninlined_air) |*original| original.deinit(gpa);
         try pt.signalFuncAir(func_index, old_air_hash);
 
@@ -2472,6 +2541,18 @@ fn inlineCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, mode:
     if (comp.config.incremental) {
         const unit: AnalUnit = .wrap(.{ .func = func_index });
         for (inlined.items) |callee| try pt.addDependency(unit, .{ .func_air = callee });
+        if (zcu.layout_facts_store.enabled and inlined.items.len > 0) {
+            // Now this function uses their types directly. If a callee is not analyzed again because
+            // it does not matter for its own code, nothing else would look at this function.
+            const store = &zcu.layout_facts_store;
+            var layouts: std.array_hash_map.Auto(InternPool.Dependee, void) = .empty;
+            defer layouts.deinit(gpa);
+            try store.getLayouts(gpa, comp.io, func_index, &layouts);
+            const own_len = layouts.count();
+            for (inlined.items) |callee| try store.getLayouts(gpa, comp.io, callee, &layouts);
+            for (layouts.keys()[own_len..]) |dependee| try pt.addDependency(unit, dependee);
+            try store.addLayouts(gpa, comp.io, func_index, layouts.keys()[own_len..]);
+        }
     }
     if (try Air.Inline.cache(pt, func_index, air, mode, stats)) |cached| {
         errdefer cached.destroy(gpa);
@@ -3715,6 +3796,16 @@ fn analyzeFuncBodyInner(
 
     try sema.flushExports();
 
+    if (zcu.layout_facts_store.enabled) {
+        var layouts: std.ArrayList(InternPool.Dependee) = .empty;
+        defer layouts.deinit(gpa);
+        for (sema.dependencies.keys()) |dependee| switch (dependee) {
+            .type_layout, .struct_defaults, .memoized_state => try layouts.append(gpa, dependee),
+            else => {},
+        };
+        try zcu.layout_facts_store.addLayouts(gpa, io, func_index, layouts.items);
+    }
+
     defer {
         sema.air_instructions = .empty;
         sema.air_extra = .empty;
@@ -4549,6 +4640,9 @@ const UpdateNamespaceError = Allocator.Error || Io.Cancelable || error{
 /// This will effectively short-circuit the caller, which will be semantic analysis of a
 /// guaranteed-unreferenced `AnalUnit`, to trigger a transitive analysis error.
 pub fn ensureNamespaceUpToDate(pt: Zcu.PerThread, namespace_index: Zcu.Namespace.Index) UpdateNamespaceError!void {
+    const paused_facts = layout_facts.pause();
+    defer layout_facts.unpause(paused_facts);
+
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const namespace = zcu.namespacePtr(namespace_index);
@@ -4639,6 +4733,9 @@ pub fn runCodegen(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, un
 
     var timer = comp.startTimer();
 
+    var recorder: layout_facts.Recorder = .{ .gpa = comp.gpa, .generation = zcu.generation };
+    defer recorder.deinit();
+    const outer_recorder = recorder.begin(&zcu.layout_facts_store);
     var codegen_result = runCodegenInner(pt, func_index, air);
     if (comptime dev.env.supports(.x86_64_backend)) {
         if (uninlined_air) |original| if (codegen_result) |*mir| {
@@ -4651,6 +4748,9 @@ pub fn runCodegen(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, un
             }
         } else |_| {};
     }
+
+    recorder.end(outer_recorder);
+    if (codegen_result) |_| zcu.layout_facts_store.commit(&recorder, io, func_index, .codegen) else |_| {}
 
     if (timer.finish(io)) |ns_codegen| report_time: {
         const ip = &zcu.intern_pool;

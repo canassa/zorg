@@ -184534,8 +184534,8 @@ fn intInfo(cg: *CodeGen, ty: Type) ?std.lang.Type.Int {
             => unreachable,
         },
         .struct_type => {
-            const loaded_struct = ip.loadStructType(ty_index);
-            switch (loaded_struct.layout) {
+            const loaded_struct = ip.loadStructTypeUnrecorded(ty_index);
+            switch (Zcu.layout_facts.structLayout(ip, ty_index)) {
                 .auto, .@"extern" => return null,
                 .@"packed" => ty_index = loaded_struct.packed_backing_int_type,
             }

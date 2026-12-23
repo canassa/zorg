@@ -241,3 +241,127 @@ test "discarded checked results" {
     };
     try expect(S.run("abc", 2, 255) == 3);
 }
+
+/// Every check in here is one that a condition before it proves, or almost does.
+const Conditions = struct {
+    noinline fn find(table: *const [50]u16, start: i32, id: u16) ?i32 {
+        var i = start;
+        while (i < 50) {
+            if (table[@intCast(i)] == id) return i;
+            i += 1;
+        }
+        i = start - 1;
+        while (i >= 0) {
+            if (table[@intCast(i)] == id) return i;
+            i -= 1;
+        }
+        return null;
+    }
+
+    noinline fn sums(a: []const u32) [4]u32 {
+        var result: [4]u32 = @splat(0);
+        var i: usize = 0;
+        while (i < a.len) : (i += 1) result[0] += a[i];
+        i = a.len;
+        while (i > 0) {
+            i -= 1;
+            result[1] = result[1] * 2 + a[i];
+        }
+        i = 0;
+        while (true) {
+            if (i >= a.len) break;
+            defer i += 2;
+            if (i + 1 >= a.len) continue;
+            result[2] += a[i] * a[i + 1];
+        }
+        i = 0;
+        while (i < a.len and a[i] < 100) : (i += 1) result[3] += a[i];
+        return result;
+    }
+
+    noinline fn narrow(comptime To: type, x: anytype) ?To {
+        if (x < std.math.minInt(To) or x > std.math.maxInt(To)) return null;
+        return @intCast(x);
+    }
+
+    noinline fn halfNarrow(x: i64) u32 {
+        if (x < 0) return 1;
+        if (x <= std.math.maxInt(u32)) return @intCast(x);
+        const high = x >> 32;
+        return if (high < 1 << 20) @intCast(high) else 2;
+    }
+
+    noinline fn pick(a: []const u32, i: usize, flag: bool) u32 {
+        if (i >= a.len or flag) return 7;
+        const x = a[i];
+        return if (a.len > 2) x + a[2] + a[1] else x;
+    }
+
+    noinline fn optional(value: ?u32) u32 {
+        var x = value;
+        var sum: u32 = 0;
+        while (x != null) {
+            sum += x.?;
+            x = if (x.? > 3) x.? - 3 else null;
+        }
+        return sum;
+    }
+
+    noinline fn states(a: []const u32) u32 {
+        var i: usize = 0;
+        var sum: u32 = 0;
+        return state: switch (@as(u32, 0)) {
+            0 => if (i < a.len) continue :state a[i] % 3 + 1 else sum,
+            1 => {
+                sum += a[i];
+                i += 1;
+                continue :state 0;
+            },
+            2 => {
+                sum += a[i] * 10;
+                i += 2;
+                continue :state 0;
+            },
+            else => {
+                i += 1;
+                continue :state 0;
+            },
+        };
+    }
+};
+
+test "checks after conditions" {
+    var table: [50]u16 = undefined;
+    for (&table, 0..) |*id, i| id.* = @intCast(i * 3);
+    try expectEqual(49, Conditions.find(&table, 20, 147));
+    try expectEqual(20, Conditions.find(&table, 20, 60));
+    try expectEqual(0, Conditions.find(&table, 20, 0));
+    try expectEqual(null, Conditions.find(&table, 20, 1));
+    try expectEqual(null, Conditions.find(&table, 0, 1));
+    try expectEqual(3, Conditions.find(&table, 50, 9));
+
+    try expectEqual([4]u32{ 215, 1 + 2 * 2 + 4 * 200 + 8 * 5 + 16 * 7, 2 + 1000, 3 }, Conditions.sums(&.{ 1, 2, 200, 5, 7 }));
+    try expectEqual([4]u32{ 0, 0, 0, 0 }, Conditions.sums(&.{}));
+
+    try expectEqual(255, Conditions.narrow(u8, @as(u32, 255)));
+    try expectEqual(null, Conditions.narrow(u8, @as(u32, 256)));
+    try expectEqual(-128, Conditions.narrow(i8, @as(i32, -128)));
+    try expectEqual(null, Conditions.narrow(i8, @as(i32, -129)));
+    try expectEqual(null, Conditions.narrow(u32, @as(i64, -1)));
+    try expectEqual(std.math.maxInt(i64), Conditions.narrow(i64, @as(u64, std.math.maxInt(i64))));
+    try expectEqual(null, Conditions.narrow(i64, @as(u64, 1 << 63)));
+
+    try expectEqual(1, Conditions.halfNarrow(-1));
+    try expectEqual(std.math.maxInt(u32), Conditions.halfNarrow(std.math.maxInt(u32)));
+    try expectEqual(1, Conditions.halfNarrow(1 << 32));
+    try expectEqual(2, Conditions.halfNarrow(1 << 60));
+
+    try expectEqual(7, Conditions.pick(&.{ 1, 2, 3 }, 3, false));
+    try expectEqual(7, Conditions.pick(&.{ 1, 2, 3 }, 0, true));
+    try expectEqual(3 + 3 + 2, Conditions.pick(&.{ 1, 2, 3 }, 2, false));
+    try expectEqual(2, Conditions.pick(&.{ 1, 2 }, 1, false));
+
+    try expectEqual(0, Conditions.optional(null));
+    try expectEqual(8 + 5 + 2, Conditions.optional(8));
+    try expectEqual(3 + 40 + 6, Conditions.states(&.{ 3, 4, 100, 5, 6 }));
+}

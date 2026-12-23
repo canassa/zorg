@@ -71,15 +71,20 @@ pub fn param(it: *CallAbiIterator, isel: *Select, ty: ZigType) !?Value.Index {
         },
         .vector_type => {
             const info = isel.vectorAbi(ty) orelse {
-                // Vectors wider than 128 bits are passed in memory, as for the C ABI.
-                if (ty.bitSize(zcu) > 128) {
-                    it.indirect(isel, wip_vi);
-                    break :type_key;
-                }
                 // LLVM passes single-lane vectors of bool, f80 and f128 as
                 // the scalar they hold; so are the other single lanes.
-                if (ty.vectorLen(zcu) == 1) continue :type_key ip.indexToKey(ty.childType(zcu).toIntern());
-                return isel.fail("unsupported vector argument/return ABI {f}", .{isel.fmtType(ty)});
+                if (ty.bitSize(zcu) <= 128 and ty.vectorLen(zcu) == 1)
+                    continue :type_key ip.indexToKey(ty.childType(zcu).toIntern());
+                // Vectors wider than 128 bits are passed in memory, as for the C ABI.
+                // Narrower ones get here when their lanes do not fit one register
+                // once promoted. LLVM splits those, so `checkVectorCallConv`
+                // rejects them for C. Here they keep their memory layout, in a
+                // register when they have the size of one, as elsewhere.
+                switch (wip_vi.size(isel)) {
+                    8, 16 => it.vector(isel, wip_vi),
+                    else => it.indirect(isel, wip_vi),
+                }
+                break :type_key;
             };
             if (isel.target.cpu.arch.endian() != .little)
                 return isel.fail("vector argument/return ABI on a big-endian target", .{});

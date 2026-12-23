@@ -178617,6 +178617,8 @@ fn airLoopSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
 
     // Ensure a register is available for dispatch.
     if (!mat_cond.isRegister()) _ = try self.register_manager.allocReg(null, abi.RegisterClass.gp);
+    // That can move the condition to the stack.
+    const loop_cond = self.inst_tracking.getPtr(inst).?.short;
 
     const state = try self.saveState();
 
@@ -178627,9 +178629,9 @@ fn airLoopSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     defer assert(self.loops.remove(inst));
 
     // Stop tracking block result without forgetting tracking info
-    try self.freeValue(mat_cond, .{});
+    try self.freeValue(loop_cond, .{});
 
-    try self.lowerSwitchBr(inst, switch_br, mat_cond, true, true);
+    try self.lowerSwitchBr(inst, switch_br, loop_cond, true, true);
 
     try self.processDeath(inst, .{});
 }

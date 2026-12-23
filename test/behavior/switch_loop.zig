@@ -923,3 +923,41 @@ test "switch loop with a jump table and calls in the prongs" {
     try S.check(i100, -(1 << 80));
     try S.check(u200, 1 << 150);
 }
+
+test "switch loop on a wide integer with all registers in use" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        noinline fn run(comptime T: type, x: T, mask: T, n: u64) u64 {
+            const a = n +% 1;
+            const b = a *% 3;
+            const c = b +% 5;
+            const d = c *% 7;
+            const e = d +% 9;
+            const f = e *% 11;
+            const g = f +% 13;
+            const h = g *% 15;
+            const i = h +% 17;
+            const j = i *% 19;
+            const k = j +% 21;
+            const l = k *% 23;
+            const m = l +% 25;
+            const o = m *% 27;
+            const steps: u64 = sw: switch (x & mask) {
+                0 => continue :sw 1,
+                1 => continue :sw 2,
+                2 => 20,
+                else => 30,
+            };
+            return steps +% (a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ i ^ j ^ k ^ l ^ m ^ o) *% 100;
+        }
+    };
+    inline for (.{ u64, u65, i100, u128, i128, u256 }) |T| {
+        const end = S.run(T, 2, 7, 1);
+        try expect(S.run(T, 0, 7, 1) == end);
+        try expect(S.run(T, 1, 7, 1) == end);
+        try expect(S.run(T, 5, 7, 1) == end +% 10);
+    }
+}

@@ -5211,11 +5211,14 @@ fn selectTry(isel: *Select, inst: Air.Inst.Index) !void {
         ZigType.fromInterned(error_union_info.error_set_type).abiSize(zcu),
     );
     const error_set_part_vi = (try error_set_part_it.only(isel)).?;
-    const error_set_part_mat = try error_set_part_vi.matReg(isel);
+    // The success path may use the error set too and expect it in a register.
+    // The merge below keeps it there, and the test reads that register.
+    const is_live = if (error_set_part_vi.register(isel)) |ra| !ra.isVector() else false;
+    const error_set_part_mat = if (is_live) undefined else try error_set_part_vi.matReg(isel);
     // The test is the only use of the register, before the branch at
     // runtime, so the error path may use it too; a value it evicts there is
     // restored on both paths.
-    isel.freeReg(error_set_part_mat.ra);
+    if (!is_live) isel.freeReg(error_set_part_mat.ra);
 
     const cont_label = isel.instructions.items.len;
     const cont_live_registers = isel.live_registers;
@@ -5228,9 +5231,10 @@ fn selectTry(isel: *Select, inst: Air.Inst.Index) !void {
     // and the materialization above is not used.
     if (error_set_part_vi.register(isel)) |error_set_ra| if (!error_set_ra.isVector()) {
         assert(isel.live_registers.get(error_set_ra) == error_set_part_vi);
-        assert(isel.live_registers.get(error_set_part_mat.ra) != .allocating);
+        assert(is_live or isel.live_registers.get(error_set_part_mat.ra) != .allocating);
         return isel.emitBranch(.{ .zero = error_set_ra.w() }, cont_label);
     };
+    assert(!is_live);
     // Error-path values left in the register are moved by the error path,
     // the only one that uses them.
     try isel.vacateBranchReg(error_set_part_mat.ra);

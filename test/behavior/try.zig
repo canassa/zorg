@@ -471,3 +471,53 @@ test "try on the address of a local while memory changes" {
     var bytes: [4]u8 = .{ 1, 2, 3, 4 };
     try expect(try sliceSourceChanges(&bytes) == 78);
 }
+
+test "look at the error of an error union again after try" {
+    const S = struct {
+        var calls: u32 = 0;
+
+        noinline fn get(comptime T: type, fail: bool, x: T) error{ Fail, Other }!T {
+            if (fail) return error.Fail;
+            return x;
+        }
+        noinline fn touch() void {
+            calls += 1;
+        }
+        noinline fn catchAfterCall(comptime T: type, fail: bool, x: T) !T {
+            const e = get(T, fail, x);
+            const y = try e;
+            touch();
+            return (e catch return error.Again) +% y;
+        }
+        noinline fn inBranch(comptime T: type, fail: bool, x: T, c: bool) !T {
+            const e = get(T, fail, x);
+            errdefer touch();
+            const y = try e;
+            touch();
+            if (c) {
+                touch();
+                return if (e) |z| z +% 1 else |err| return err;
+            }
+            return y;
+        }
+        noinline fn inLoop(comptime T: type, fail: bool, x: T, n: u32) !T {
+            const e = get(T, fail, x);
+            var sum: T = 0;
+            for (0..n) |_| {
+                sum +%= try e;
+                touch();
+                sum +%= e catch return error.Again;
+            }
+            return sum;
+        }
+    };
+    inline for (.{ u8, u16, u32, u64, u128 }) |T| {
+        try expect(try S.catchAfterCall(T, false, 20) == 40);
+        try expect(try S.inBranch(T, false, 20, true) == 21);
+        try expect(try S.inBranch(T, false, 20, false) == 20);
+        try expect(try S.inLoop(T, false, 20, 3) == 120);
+        try std.testing.expectError(error.Fail, S.catchAfterCall(T, true, 20));
+        try std.testing.expectError(error.Fail, S.inBranch(T, true, 20, true));
+        try std.testing.expectError(error.Fail, S.inLoop(T, true, 20, 3));
+    }
+}

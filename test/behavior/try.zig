@@ -247,3 +247,227 @@ test "modify the payload of an error union that is used again" {
         try expect((try modifyPayloadInLoop(T, value, operand, 3)) == (value ^ operand) *% 3);
     }
 }
+
+// `try` on the address of a local that is stored once.
+
+const Payload = struct { a: u64, bytes: [16]u8, b: u32 };
+
+fn payload(seed: u8) Payload {
+    var result: Payload = .{ .a = seed, .bytes = undefined, .b = @as(u32, seed) * 1000 };
+    for (&result.bytes, 0..) |*byte, i| byte.* = seed +% @as(u8, @intCast(i));
+    return result;
+}
+
+noinline fn getPayload(seed: u8) Failure!Payload {
+    if (seed == 0) return error.First;
+    return payload(seed);
+}
+
+noinline fn getBytes(seed: u8) Failure![16]u8 {
+    if (seed == 0) return error.Second;
+    return payload(seed).bytes;
+}
+
+noinline fn getSlice(bytes: []const u8, len: usize) Failure![]const u8 {
+    return if (len > bytes.len) error.First else bytes[0..len];
+}
+
+noinline fn changePayload(ptr: *Payload) void {
+    ptr.a += 100;
+}
+
+noinline fn sliceOfSlice(bytes: []const u8, len: usize) Failure!u16 {
+    const pair = (try getSlice(bytes, len))[0..2];
+    return @as(u16, pair[0]) << 8 | pair[1];
+}
+
+noinline fn sliceOfArray(seed: u8, start: usize) Failure!u32 {
+    // The slice needs an address, so the array stays in the local.
+    const part = (try getBytes(seed))[start..][0..3];
+    const known = (try getBytes(seed))[1..4];
+    return @as(u32, part[0]) + part[2] + known[0] + known[2];
+}
+
+noinline fn partsOfPayload(seed: u8, i: usize) Failure!u64 {
+    const result = getPayload(seed);
+    const fields = (try result).a + (try getPayload(seed)).b;
+    return fields + (try result).bytes[i] + (try result).bytes[2] + (try getBytes(seed))[i + 1];
+}
+
+test "try on the address of a local reads parts of the payload" {
+    try expect(try sliceOfSlice(&.{ 1, 2, 3 }, 3) == 0x102);
+    try expect(sliceOfSlice(&.{ 1, 2, 3 }, 4) == error.First);
+    try expect(try sliceOfArray(10, 5) == 15 + 17 + 11 + 13);
+    try expect(sliceOfArray(0, 5) == error.Second);
+    try expect(try partsOfPayload(7, 4) == 7 + 7000 + 11 + 9 + 12);
+    try expect(partsOfPayload(0, 4) == error.First);
+}
+
+noinline fn storedInLoop(bytes: []const u8, n: usize) Failure!u32 {
+    var sum: u32 = 0;
+    for (0..n) |i| {
+        const pair = (try getSlice(bytes[i..], 2))[0..2];
+        sum = sum * 3 + pair[0] + pair[1];
+    }
+    return sum;
+}
+
+noinline fn storedBeforeLoop(seed: u8, n: usize) Failure!u64 {
+    const result = getPayload(seed);
+    var sum: u64 = 0;
+    for (0..n) |i| {
+        const changed = ((try result).a +% i) ^ (try result).b;
+        sum = sum * 3 + changed + (try result).bytes[i];
+    }
+    return sum;
+}
+
+test "try on the address of a local in a loop" {
+    try expect(try storedInLoop(&.{ 1, 2, 4, 8 }, 3) == (3 * 3 + 6) * 3 + 12);
+    try expect(storedInLoop(&.{ 1, 2, 4, 8 }, 4) == error.First);
+    var sum: u64 = 0;
+    for (0..4) |i| sum = sum * 3 + ((5 + i) ^ 5000) + 5 + i;
+    try expect(try storedBeforeLoop(5, 4) == sum);
+    try expect(storedBeforeLoop(0, 4) == error.First);
+}
+
+noinline fn readInErrdefer(seed: u8, seen: *Failure!Payload, runs: *u32) Failure!u64 {
+    const result = getPayload(seed);
+    errdefer {
+        seen.* = result;
+        runs.* += 1;
+    }
+    if ((try result).a == 9) return error.Second;
+    return (try result).a + (try result).b;
+}
+
+noinline fn setError(result: *Failure!Payload) void {
+    result.* = error.Second;
+}
+
+noinline fn changeInErrdefer(seed: u8, seen: *Failure!Payload) Failure!u64 {
+    var result = getPayload(seed);
+    errdefer {
+        setError(&result);
+        seen.* = result;
+    }
+    return (try result).a;
+}
+
+noinline fn storeInErrdefer(seed: u8, seen: *Failure!Payload) Failure!u64 {
+    var result = getPayload(seed);
+    errdefer {
+        result = error.Second;
+        seen.* = result;
+    }
+    return (try result).a;
+}
+
+noinline fn partOfLocal(seed: u8) Failure!u64 {
+    const pair: [2]Failure!Payload = .{ getPayload(seed), getPayload(seed + 1) };
+    return (try pair[1]).a + (try pair[1]).bytes[1];
+}
+
+noinline fn readAgain(seed: u8, other: u8) Failure!Payload {
+    const result = getPayload(seed);
+    const changed = (try result).a *% 3 +% other;
+    var copy = try result;
+    copy.b +%= @truncate(changed);
+    if ((try result).a != copy.a) return error.Second;
+    return copy;
+}
+
+test "the local is read by the error path and after the try" {
+    var seen: Failure!Payload = undefined;
+    var runs: u32 = 0;
+    try expect(try readInErrdefer(3, &seen, &runs) == 3003);
+    try expect(runs == 0);
+    try expect(readInErrdefer(0, &seen, &runs) == error.First);
+    try expect(runs == 1);
+    try std.testing.expectError(error.First, seen);
+    try expect(readInErrdefer(9, &seen, &runs) == error.Second);
+    try expect(runs == 2);
+    try std.testing.expectEqualDeep(payload(9), try seen);
+
+    try expect(try changeInErrdefer(3, &seen) == 3);
+    try expect(changeInErrdefer(0, &seen) == error.First);
+    try std.testing.expectError(error.Second, seen);
+    seen = payload(1);
+    try expect(try storeInErrdefer(3, &seen) == 3);
+    try expect(storeInErrdefer(0, &seen) == error.First);
+    try std.testing.expectError(error.Second, seen);
+    try expect(try partOfLocal(3) == 9);
+
+    var expected = payload(4);
+    expected.b += 4 * 3 + 1;
+    try std.testing.expectEqualDeep(expected, try readAgain(4, 1));
+    try expect(readAgain(0, 1) == error.First);
+}
+
+noinline fn storedAgain(seed: u8, other: u8) Failure!u64 {
+    var result = getPayload(seed);
+    const before = (try result).a;
+    result = getPayload(other);
+    return before * 1000 + (try result).a;
+}
+
+noinline fn storedAgainFromKnownValues(seed: u8, other: u8) Failure!u64 {
+    const first = getPayload(seed);
+    const second = getPayload(other);
+    var result = first;
+    const before = (try result).a;
+    result = second;
+    return before * 1000 + (try result).a;
+}
+
+noinline fn storedThroughPayload(seed: u8) Failure!Payload {
+    var result = getPayload(seed);
+    (try result).a += 1;
+    (try result).bytes[3] = 200;
+    return result;
+}
+
+noinline fn payloadEscapes(seed: u8) Failure!u64 {
+    var result = getPayload(seed);
+    changePayload(&(try result));
+    return (try result).a;
+}
+
+noinline fn storedOnOnePath(seed: u8, store: bool) Failure!u64 {
+    var result: Failure!Payload = error.Second;
+    if (store) result = getPayload(seed);
+    return (try result).a + (try result).b;
+}
+
+noinline fn sourceChanges(source: *Failure!Payload) Failure!u64 {
+    const result = source.*;
+    source.* = getPayload(50);
+    const a = (try result).a;
+    source.* = error.Second;
+    return a + (try result).b + (try result).bytes[1];
+}
+
+noinline fn sliceSourceChanges(bytes: *[4]u8) Failure!u32 {
+    // The bytes are other memory: they are read after the store.
+    const pair = (try getSlice(bytes, 4))[0..2];
+    bytes[1] = 77;
+    return @as(u32, pair[0]) + pair[1];
+}
+
+test "try on the address of a local while memory changes" {
+    try expect(try storedAgain(2, 6) == 2006);
+    try expect(storedAgain(0, 6) == error.First);
+    try expect(try storedAgainFromKnownValues(2, 6) == 2006);
+    var expected = payload(8);
+    expected.a += 1;
+    expected.bytes[3] = 200;
+    try std.testing.expectEqualDeep(expected, try storedThroughPayload(8));
+    try expect(try payloadEscapes(8) == 108);
+    try expect(try storedOnOnePath(8, true) == 8008);
+    try expect(storedOnOnePath(8, false) == error.Second);
+    var source: Failure!Payload = payload(20);
+    try expect(try sourceChanges(&source) == 20 + 20000 + 21);
+    try std.testing.expectError(error.Second, source);
+    var bytes: [4]u8 = .{ 1, 2, 3, 4 };
+    try expect(try sliceSourceChanges(&bytes) == 78);
+}

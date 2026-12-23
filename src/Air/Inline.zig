@@ -1190,7 +1190,7 @@ pub const Copier = struct {
 
     /// Copies `body` and appends `header` and the copied body to `extra`. Returns the index of
     /// `header`.
-    fn copyBlockBody(c: *Copier, body: []const Air.Inst.Index, header: []const u32) CopyError!u32 {
+    pub fn copyBlockBody(c: *Copier, body: []const Air.Inst.Index, header: []const u32) CopyError!u32 {
         const start = c.scratch.items.len;
         defer c.scratch.shrinkRetainingCapacity(start);
         try c.copyBodyInner(body);
@@ -1428,7 +1428,7 @@ pub const Copier = struct {
     }
 
     /// Adds the copy of `src_inst`, whose data is filled in once its bodies are copied.
-    fn reserve(c: *Copier, src_inst: Air.Inst.Index, tag: Air.Inst.Tag) Error!Air.Inst.Index {
+    pub fn reserve(c: *Copier, src_inst: Air.Inst.Index, tag: Air.Inst.Tag) Error!Air.Inst.Index {
         const index = try c.addInst(.{ .tag = tag, .data = undefined });
         c.map[@backingInt(src_inst)] = index.toRef();
         try c.scratch.append(c.gpa, index);

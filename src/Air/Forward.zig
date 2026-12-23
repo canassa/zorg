@@ -10,6 +10,8 @@
 //!     %3 = struct_field_ptr(%1, 1)
 //!     %4 = load(%3)                    %4 = agg_field_val(%0, 1)
 //!
+//! `try` on the address of such a local, as in `(try f())[0..n]`, becomes `try` on the value.
+//!
 //! No access of any other memory moves, so it does not matter what is written in between. A local
 //! with a name for the debugger stays as it is.
 //!
@@ -414,9 +416,27 @@ fn analyzePart(f: *Forward, inst: Air.Inst.Index, ptr: Air.Inst.Ref, ptr_ty: Typ
             else => {},
         }
         // Reading a part of a part reads all of the outer one first.
-        break :ok f.isLocal(ptr) or parent_ty.abiSize(zcu) <= max_nested_size;
+        break :ok f.isLocal(ptr) or f.isTryPayload(ptr) or parent_ty.abiSize(zcu) <= max_nested_size;
     };
     if (ok) f.roots[@backingInt(inst)] = f.roots[@backingInt(ptr.toIndex().?)] else local.failed = true;
+}
+
+/// `try` on the stored value gives the payload, which all loads through the returned pointer can use.
+/// If the pointer has other uses, for example to slice an array, the local stays in memory.
+fn analyzeTryPtr(f: *Forward, inst: Air.Inst.Index, scope: *const Scope) void {
+    const zcu = f.zcu;
+    const try_ptr = f.air.unwrapTryPtr(inst);
+    const local = f.rootOf(try_ptr.error_union_ptr) orelse return;
+    const ptr_info = try_ptr.error_union_payload_ptr_ty.ptrInfo(zcu);
+    const payload_ty: Type = .fromInterned(ptr_info.child);
+    if (!f.isLocal(try_ptr.error_union_ptr) or ptr_info.flags.is_volatile or !payload_ty.hasRuntimeBits(zcu) or
+        payload_ty.toIntern() != f.air.typeOf(try_ptr.error_union_ptr, &zcu.intern_pool).childType(zcu).errorUnionPayload(zcu).toIntern())
+    {
+        local.failed = true;
+        return;
+    }
+    f.analyzeLoad(try_ptr.error_union_ptr, null, scope);
+    f.roots[@backingInt(inst)] = f.roots[@backingInt(try_ptr.error_union_ptr.toIndex().?)];
 }
 
 const max_nested_size = 16;
@@ -446,6 +466,16 @@ fn isLocal(f: *const Forward, ref: Air.Inst.Ref) bool {
     var inst = ref.toIndex().?;
     while (true) switch (f.air.instructions.items(.tag)[@backingInt(inst)]) {
         .alloc => return true,
+        .ptr_cast => inst = f.air.instructions.items(.data)[@backingInt(inst)].ty_op.operand.toIndex().?,
+        else => return false,
+    };
+}
+
+/// Whether `ref`, which has a root, points to all of what a `try_ptr` returned.
+fn isTryPayload(f: *const Forward, ref: Air.Inst.Ref) bool {
+    var inst = ref.toIndex().?;
+    while (true) switch (f.air.instructions.items(.tag)[@backingInt(inst)]) {
+        .try_ptr, .try_ptr_cold => return true,
         .ptr_cast => inst = f.air.instructions.items(.data)[@backingInt(inst)].ty_op.operand.toIndex().?,
         else => return false,
     };
@@ -491,7 +521,7 @@ fn analyzeOther(f: *Forward, inst: Air.Inst.Index, scope: *const Scope) Error!vo
         },
         .ty_pl_try_ptr => {
             const try_ptr = air.unwrapTryPtr(inst);
-            f.escape(try_ptr.error_union_ptr);
+            f.analyzeTryPtr(inst, scope);
             try f.analyzeBody(try_ptr.else_body, scope, depth);
         },
         .ty_pl_block => try f.analyzeBody(
@@ -593,6 +623,7 @@ pub fn replace(f: *Forward, c: *Copier, inst: Air.Inst.Index) Copier.CopyError!b
             .is_non_null_ptr => .{ data.un_op, .{ .un_op = .is_non_null } },
             .is_err_ptr => .{ data.un_op, .{ .un_op = .is_err } },
             .is_non_err_ptr => .{ data.un_op, .{ .un_op = .is_non_err } },
+            .try_ptr, .try_ptr_cold => return f.replaceTryPtr(c, inst),
             else => {
                 const local = f.rootOf(inst.toRef()) orelse return false;
                 return local.canForward();
@@ -609,6 +640,18 @@ pub fn replace(f: *Forward, c: *Copier, inst: Air.Inst.Index) Copier.CopyError!b
     return true;
 }
 
+fn replaceTryPtr(f: *Forward, c: *Copier, inst: Air.Inst.Index) Copier.CopyError!bool {
+    const try_ptr = f.air.unwrapTryPtr(inst);
+    const local = f.rootOf(try_ptr.error_union_ptr) orelse return false;
+    if (!local.canForward()) return false;
+    const value = try f.valueAt(c, local, try_ptr.error_union_ptr);
+    const is_cold = f.air.instructions.items(.tag)[@backingInt(inst)] == .try_ptr_cold;
+    const index = try c.reserve(inst, if (is_cold) .try_cold else .@"try");
+    const payload = try c.copyBlockBody(try_ptr.else_body, &.{});
+    c.instructions.items(.data)[@backingInt(index)] = .{ .pl_op = .{ .operand = value, .payload = payload } };
+    return true;
+}
+
 /// Adds the instructions that read what `ptr` points to from the value of `local`.
 fn valueAt(f: *Forward, c: *Copier, local: *const Local, ptr: Air.Inst.Ref) Copier.CopyError!Air.Inst.Ref {
     const inst = ptr.toIndex().?;
@@ -617,6 +660,8 @@ fn valueAt(f: *Forward, c: *Copier, local: *const Local, ptr: Air.Inst.Ref) Copi
     switch (tag) {
         .alloc => return c.ref(local.value),
         .ptr_cast => return f.valueAt(c, local, data.ty_op.operand),
+        // The payload, see `replaceTryPtr`.
+        .try_ptr, .try_ptr_cold => return c.ref(ptr),
         .struct_field_ptr => {
             const field = f.air.extraData(Air.StructField, data.ty_pl.payload).data;
             return f.fieldAt(c, local, field.struct_operand, field.field_index, data.ty_pl.ty.childType(f.zcu));

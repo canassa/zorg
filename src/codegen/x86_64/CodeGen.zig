@@ -181076,6 +181076,8 @@ fn genSetMem(
             }),
         },
         .register_offset => |reg_off| {
+            // The prologue stores the result pointer when no register is marked as used yet.
+            if (reg_off.off == 0) return cg.genSetMem(base, disp, ty, .{ .register = reg_off.reg }, opts);
             const reg_set = cg.regSetForType(ty);
             const maybe_src_reg = if (base == .frame)
                 // This can be a spill. If it evicted another register, a caller that has already

@@ -391,6 +391,9 @@ test "payloads of tagged values that stay in use" {
     try checkLivePayload(f32, -1.5);
     try checkLivePayload(f64, -1.5);
     try checkLivePayload(f80, -1.5);
+    try checkLivePayload(f128, -1.5);
+    try checkLivePayload(?f128, -1.5);
+    try checkLivePayload(struct { a: f128, b: f64 }, .{ .a = -1.5, .b = 2 });
     try checkLivePayload(u32, 0xfffffffe);
     try checkLivePayload([1]f32, .{-1.5});
     try checkLivePayload([2]f16, .{ 1, -2 });

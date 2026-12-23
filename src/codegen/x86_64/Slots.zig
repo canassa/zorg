@@ -8,6 +8,7 @@
 //! change them. An instruction that is not listed in `effectOf` may write any register.
 //!
 //! On the way, it lets instructions read registers from where they were copied, see `Copies.zig`.
+//! Loads from a slot that is a copy of another one read the other one, see `SlotCopies.zig`.
 //!
 //! `DeadMoves.zig` removes the instructions that nothing needs any more.
 //!
@@ -218,6 +219,7 @@ const State = struct {
     /// Whether bits 32 to 63 of each register are zero.
     is_dword: u16 = 0,
     copies: Copies.State = .{},
+    slot_copies: SlotCopies = .{},
 
     fn forget(state: *State, reg: Register) void {
         if (reg == .none or !isGp(reg)) return;
@@ -238,6 +240,7 @@ const State = struct {
     }
 
     fn write(state: *State, written: Access) void {
+        state.slot_copies.write(written);
         var it: Holders = .{ .mask = state.holders };
         while (it.next()) |id| for (&state.held[id]) |*entry| {
             if (entry.size > 0 and entry.frame == written.frame and
@@ -275,6 +278,7 @@ const State = struct {
         };
         state.is_dword &= other.is_dword;
         state.copies.merge(&other.copies);
+        state.slot_copies.merge(&other.slot_copies);
     }
 };
 
@@ -290,7 +294,7 @@ const Holders = struct {
 };
 
 /// The bytes of a slot that an instruction accesses, or all of them if `size` is 0.
-const Access = struct { frame: u32, off: i32, size: u32 };
+const Access = SlotCopies.Range;
 
 fn reuse(slots: *Slots, dead: *DeadMoves) Allocator.Error!void {
     var state: State = .{};
@@ -311,6 +315,7 @@ fn reuse(slots: *Slots, dead: *DeadMoves) Allocator.Error!void {
         }
         if (!reachable) continue;
         slots.useRegister(@intCast(index), &state);
+        if (state.slot_copies.len > 0 and slots.useSource(@intCast(index), &state)) slots.useRegister(@intCast(index), &state);
         const tag = slots.tags[index];
         const op = slots.ops[index];
         const effect: Effect = if (slots.isThreadLocal(op, slots.datas[index])) .unknown else effectOf(tag, op, slots.datas[index]);
@@ -420,6 +425,25 @@ fn useRegister(slots: *Slots, index: Mir.Inst.Index, state: *State) void {
     }
 }
 
+/// Lets the instruction read the slot that the one it reads is a copy of.
+fn useSource(slots: *Slots, index: Mir.Inst.Index, state: *const State) bool {
+    const tag = slots.tags[index];
+    const op = slots.ops[index];
+    const data = slots.datas[index];
+    const access = slots.accessOf(tag, op, data) orelse return false;
+    switch (effectOf(tag, op, data)) {
+        .none, .first_ax_dx => {},
+        .first => if (isMemoryFirst(op)) return false,
+        .both, .call, .end, .unknown => return false,
+    }
+    if (tag == .pseudo or slots.excluded.isSet(access.frame)) return false;
+    const source = state.slot_copies.sourceOf(access) orelse return false;
+    // See `Mir.Memory`.
+    const words = slots.extra[memoryPayload(op, data).?..][1..3];
+    words.* = .{ source.frame, @bitCast(source.off) };
+    return true;
+}
+
 /// Follows an instruction that writes its first operand and no other register or memory.
 /// `old` is the instruction before `Copies` changed what it reads. The registers there hold the same bytes, and
 /// can do so for longer.
@@ -435,6 +459,10 @@ fn writeFirst(slots: *const Slots, state: *State, tag: Mir.Inst.Tag, op: Mir.Ins
         if (!is_move or !data.rx.r1.isClass(.general_purpose)) return;
         const bytes = slots.trackable(access) orelse return;
         if (byteSize(data.rx.r1.size()) != bytes.size) return;
+        for (state.held[gpId(old.rx.r1)]) |source| if (source.size >= bytes.size) {
+            state.slot_copies.add(access, .{ .frame = source.frame, .off = source.off, .size = bytes.size });
+            break;
+        };
         state.add(data.rx.r1, bytes);
         if (old.rx.r1 != data.rx.r1) state.add(old.rx.r1, bytes);
         return;
@@ -716,5 +744,6 @@ const isJump = @import("Jumps.zig").isJump;
 const Mir = @import("Mir.zig");
 const Register = bits.Register;
 const SlotCheck = @import("SlotCheck.zig");
+const SlotCopies = @import("SlotCopies.zig");
 const std = @import("std");
 const Zcu = @import("../../Zcu.zig");

@@ -1066,6 +1066,22 @@ pub const File = struct {
     /// we invalidate the corresponding `source_file` dependency, and reset it to `false`.
     zoir_invalidated: bool,
 
+    /// The results for all imports in `zir`, in the same order. `null` if they are not known yet.
+    /// They depend only on `zir`, `path` and `mod`. Allocated into `gpa`.
+    imports: ?[]const Import = null,
+    /// Whether all files which `zir` imports by path are in `Zcu.import_table`.
+    imports_discovered: bool = false,
+
+    pub const Import = union(enum) {
+        file: struct {
+            index: Zcu.File.Index,
+            /// See `Reference.import.module`.
+            module: ?*Module,
+        },
+        module_not_found,
+        illegal_zig_import,
+    };
+
     pub const Path = struct {
         root: enum {
             cwd,
@@ -1108,6 +1124,15 @@ pub const File = struct {
         file.unloadTree(gpa);
         file.unloadSource(gpa);
         file.unloadZir(gpa);
+        file.unloadImports(gpa);
+        file.imports_discovered = false;
+    }
+
+    pub fn unloadImports(file: *File, gpa: Allocator) void {
+        if (file.imports) |imports| {
+            gpa.free(imports);
+            file.imports = null;
+        }
     }
 
     pub fn unloadTree(file: *File, gpa: Allocator) void {

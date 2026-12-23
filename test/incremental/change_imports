@@ -1,0 +1,93 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{d}\n", .{@import("a.zig").value()});
+}
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+#}
+#write a.zig {
+pub fn value() u32 {
+    return @import("one.zig").value;
+}
+#}
+#write one.zig {
+pub const value = 1;
+#}
+#write two.zig {
+pub const value = @import("one.zig").value + 1;
+#}
+#update
+#check stdout {
+1
+#}
+
+#write a.zig {
+pub fn value() u32 {
+    return @import("two.zig").value;
+}
+#}
+#update {
+import another file, which imports the first one#}
+#check stdout {
+2
+#}
+
+#write two.zig {
+pub const value = @import("three.zig").value + 1;
+#}
+#update {
+import a missing file#}
+#check errors {
+three.zig:1:1: error: unable to load "three.zig": FileNotFound
+two.zig:1:27: note: file imported here
+#}
+
+#write main.zig {
+// The importer of the missing file does not change.
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{d}\n", .{@import("a.zig").value()});
+}
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+#}
+#update {
+change something else while the file is missing#}
+#check errors {
+three.zig:1:1: error: unable to load "three.zig": FileNotFound
+two.zig:1:27: note: file imported here
+#}
+
+#write three.zig {
+pub const value = 3;
+#}
+#update {
+create the missing file#}
+#check stdout {
+4
+#}
+
+#write one.zig {
+pub const value = 10;
+#}
+#update {
+change a file which is not imported anymore#}
+#check stdout {
+4
+#}
+
+#write a.zig {
+pub fn value() u32 {
+    return @import("one.zig").value + @import("two.zig").value;
+}
+#}
+#update {
+import it again#}
+#check stdout {
+14
+#}

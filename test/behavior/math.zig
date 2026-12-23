@@ -1345,6 +1345,40 @@ test "@shlWithOverflow" {
     try testShlWithOverflow(u16, 0b0000_0000_0000_0011, 14, 0b1100_0000_0000_0000, 0);
 }
 
+test "@shlWithOverflow of a value next to others on the stack" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn get(comptime T: type, x: T) T {
+            return x;
+        }
+        fn check(comptime T: type) !void {
+            const max: T = maxInt(T);
+            // The calls leave all values on the stack.
+            const a = get(T, max);
+            const b = get(T, 11);
+            const c = get(T, max);
+            const d = get(T, 13);
+            const e = get(T, max);
+            const f = get(T, 17);
+            _ = get(T, 19);
+            const ov_a = @shlWithOverflow(a, 1);
+            const ov_c = @shlWithOverflow(c, 1);
+            const ov_e = @shlWithOverflow(e, 1);
+            try expect(b == 11);
+            try expect(d == 13);
+            try expect(f == 17);
+            for ([_]struct { T, u1 }{ ov_a, ov_c, ov_e }) |ov| {
+                try expect(ov[0] == max *% 2);
+                try expect(ov[1] == 1);
+            }
+        }
+    };
+    inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64, u13, i40, u128, i128 }) |T| try S.check(T);
+}
+
 test "@shlWithOverflow > 64 bits" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;

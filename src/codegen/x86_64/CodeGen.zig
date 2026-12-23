@@ -57797,26 +57797,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 cg.select(&res, &.{ ty_pl.ty, .u1 }, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .exact_signed_int = 8 }, .{ .unsigned_int = .byte }, .any },
                     .patterns = &.{
-                        .{ .src = .{ .mut_mem, .{ .imm = 1 }, .none } },
-                    },
-                    .dst_temps = .{ .{ .ref = .src0 }, .{ .cc = .o } },
-                    .clobbers = .{ .eflags = true },
-                    .each = .{ .once = &.{
-                        .{ ._, ._l, .sa, .dst0b, .src1b, ._, ._ },
-                    } },
-                }, .{
-                    .src_constraints = .{ .{ .exact_unsigned_int = 8 }, .{ .unsigned_int = .byte }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .mut_mem, .{ .imm = 1 }, .none } },
-                    },
-                    .dst_temps = .{ .{ .ref = .src0 }, .{ .cc = .c } },
-                    .clobbers = .{ .eflags = true },
-                    .each = .{ .once = &.{
-                        .{ ._, ._l, .sh, .dst0b, .src1b, ._, ._ },
-                    } },
-                }, .{
-                    .src_constraints = .{ .{ .exact_signed_int = 8 }, .{ .unsigned_int = .byte }, .any },
-                    .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .{ .imm = 1 }, .none } },
                     },
                     .dst_temps = .{ .{ .ref = .src0 }, .{ .cc = .o } },
@@ -57989,26 +57969,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .src_constraints = .{ .{ .exact_signed_int = 16 }, .{ .unsigned_int = .byte }, .any },
                     .patterns = &.{
-                        .{ .src = .{ .mut_mem, .{ .imm = 1 }, .none } },
-                    },
-                    .dst_temps = .{ .{ .ref = .src0 }, .{ .cc = .o } },
-                    .clobbers = .{ .eflags = true },
-                    .each = .{ .once = &.{
-                        .{ ._, ._l, .sa, .dst0w, .src1b, ._, ._ },
-                    } },
-                }, .{
-                    .src_constraints = .{ .{ .exact_unsigned_int = 16 }, .{ .unsigned_int = .byte }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .mut_mem, .{ .imm = 1 }, .none } },
-                    },
-                    .dst_temps = .{ .{ .ref = .src0 }, .{ .cc = .c } },
-                    .clobbers = .{ .eflags = true },
-                    .each = .{ .once = &.{
-                        .{ ._, ._l, .sh, .dst0w, .src1b, ._, ._ },
-                    } },
-                }, .{
-                    .src_constraints = .{ .{ .exact_signed_int = 8 }, .{ .unsigned_int = .byte }, .any },
-                    .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .{ .imm = 1 }, .none } },
                     },
                     .dst_temps = .{ .{ .ref = .src0 }, .{ .cc = .o } },
@@ -58017,7 +57977,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .add, .dst0w, .src0w, ._, ._ },
                     } },
                 }, .{
-                    .src_constraints = .{ .{ .exact_unsigned_int = 8 }, .{ .unsigned_int = .byte }, .any },
+                    .src_constraints = .{ .{ .exact_unsigned_int = 16 }, .{ .unsigned_int = .byte }, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .{ .imm = 1 }, .none } },
                     },
@@ -58208,26 +58168,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }, .{
                     .src_constraints = .{ .{ .exact_signed_int = 32 }, .{ .unsigned_int = .byte }, .any },
                     .patterns = &.{
-                        .{ .src = .{ .mut_mem, .{ .imm = 1 }, .none } },
-                    },
-                    .dst_temps = .{ .{ .ref = .src0 }, .{ .cc = .o } },
-                    .clobbers = .{ .eflags = true },
-                    .each = .{ .once = &.{
-                        .{ ._, ._l, .sa, .dst0d, .src1b, ._, ._ },
-                    } },
-                }, .{
-                    .src_constraints = .{ .{ .exact_unsigned_int = 32 }, .{ .unsigned_int = .byte }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .mut_mem, .{ .imm = 1 }, .none } },
-                    },
-                    .dst_temps = .{ .{ .ref = .src0 }, .{ .cc = .c } },
-                    .clobbers = .{ .eflags = true },
-                    .each = .{ .once = &.{
-                        .{ ._, ._l, .sh, .dst0d, .src1b, ._, ._ },
-                    } },
-                }, .{
-                    .src_constraints = .{ .{ .exact_signed_int = 32 }, .{ .unsigned_int = .byte }, .any },
-                    .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .{ .imm = 1 }, .none } },
                     },
                     .dst_temps = .{ .{ .ref = .src0 }, .{ .cc = .o } },
@@ -58396,28 +58336,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .{ ._, ._, .mov, .dst0d, .tmp0d, ._, ._ },
                         .{ ._, ._r, .sh, .tmp0d, .src1b, ._, ._ },
                         .{ ._, ._, .cmp, .tmp0d, .src0d, ._, ._ },
-                    } },
-                }, .{
-                    .required_features = .{ .@"64bit", null, null, null },
-                    .src_constraints = .{ .{ .exact_signed_int = 64 }, .{ .unsigned_int = .byte }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .mut_mem, .{ .imm = 1 }, .none } },
-                    },
-                    .dst_temps = .{ .{ .ref = .src0 }, .{ .cc = .o } },
-                    .clobbers = .{ .eflags = true },
-                    .each = .{ .once = &.{
-                        .{ ._, ._l, .sa, .dst0q, .src1b, ._, ._ },
-                    } },
-                }, .{
-                    .required_features = .{ .@"64bit", null, null, null },
-                    .src_constraints = .{ .{ .exact_unsigned_int = 64 }, .{ .unsigned_int = .byte }, .any },
-                    .patterns = &.{
-                        .{ .src = .{ .mut_mem, .{ .imm = 1 }, .none } },
-                    },
-                    .dst_temps = .{ .{ .ref = .src0 }, .{ .cc = .c } },
-                    .clobbers = .{ .eflags = true },
-                    .each = .{ .once = &.{
-                        .{ ._, ._l, .sh, .dst0q, .src1b, ._, ._ },
                     } },
                 }, .{
                     .required_features = .{ .@"64bit", null, null, null },
@@ -195147,6 +195065,10 @@ fn select(
             var tmp_owned: [s_tmp_temps.len]bool = @splat(false);
             for (s_tmp_temps, &tmp_owned, case.extra_temps) |*temp, *owned, tmp_spec| temp.*, owned.* = try tmp_spec.create(&s);
             for (dst_temps, dst_tys, case.dst_temps[0..dst_temps.len]) |*dst_temp, dst_ty, tmp_kind| dst_temp.*, _ = try Select.TempSpec.create(.{ .type = dst_ty, .kind = tmp_kind }, &s);
+            // A larger result, such as the tuple of an operation with overflow, does not fit in the slot of an operand.
+            if (std.debug.runtime_safety) for (dst_temps, dst_tys, case.dst_temps[0..dst_temps.len]) |dst_temp, dst_ty, dst_kind|
+                if (dst_kind == .ref and dst_temp.tracking(cg).short == .load_frame)
+                    assert(dst_ty.abiSize(cg.pt.zcu) <= dst_temp.typeOf(cg).abiSize(cg.pt.zcu));
             @memcpy(s_dst_temps[0..dst_temps.len], dst_temps);
 
             switch (case.each) {

@@ -2898,3 +2898,93 @@ test "store the result of a byte division through a pointer in any register" {
     S.field(1, 2, 3, 4, 5, &pair);
     try expect(pair.a == 5 and pair.b == 2);
 }
+
+test "overflow results in registers are returned, passed and stored with both fields" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const Op = enum { add, sub, mul, shl };
+    const S = struct {
+        fn Test(comptime T: type, comptime op: Op) type {
+            return struct {
+                const Result = struct { T, u1 };
+                const Holder = struct { a: u8, result: Result, b: u16 };
+
+                inline fn calc(a: T, b: T) Result {
+                    return switch (op) {
+                        .add => @addWithOverflow(a, b),
+                        .sub => @subWithOverflow(a, b),
+                        .mul => @mulWithOverflow(a, b),
+                        .shl => @shlWithOverflow(a, @as(std.math.Log2Int(T), @intCast(b & 1 & (@bitSizeOf(T) - 1)))),
+                    };
+                }
+                noinline fn returned(a: T, b: T) Result {
+                    return calc(a, b);
+                }
+                noinline fn eql(actual: Result, value: T, overflow: u1) bool {
+                    return actual[0] == value and actual[1] == overflow;
+                }
+                noinline fn passed(f: *const fn (Result, T, u1) bool, a: T, b: T, value: T, overflow: u1) bool {
+                    return f(calc(a, b), value, overflow);
+                }
+                noinline fn held(a: T, b: T) Holder {
+                    return .{ .a = 1, .result = calc(a, b), .b = 2 };
+                }
+                noinline fn optional(a: T, b: T, none: bool) ?Result {
+                    return if (none) null else calc(a, b);
+                }
+                noinline fn errorUnion(a: T, b: T, fail: bool) error{Fail}!Result {
+                    return if (fail) error.Fail else calc(a, b);
+                }
+                noinline fn block(a: T, b: T, which: u8) Result {
+                    const result = result: {
+                        if (which == 0) break :result calc(a, b);
+                        if (which == 1) break :result returned(a, b);
+                        break :result Result{ a, 1 };
+                    };
+                    return .{ result[0], result[1] };
+                }
+                noinline fn store(ptr: *Result, a: T, b: T) void {
+                    ptr.* = calc(a, b);
+                }
+
+                fn check(a: T, b: T) !void {
+                    const shift = if (op == .shl) b & 1 & (@bitSizeOf(T) - 1) else b;
+                    const wide = switch (op) {
+                        .add => @as(i130, a) + shift,
+                        .sub => @as(i130, a) - shift,
+                        .mul => @as(i130, a) * shift,
+                        .shl => @as(i130, a) * (@as(i130, 1) << @intCast(shift)),
+                    };
+                    const value: T = @truncate(@as(@Int(@typeInfo(T).int.signedness, 130), @bitCast(wide)));
+                    const overflow: u1 = @intFromBool(wide < std.math.minInt(T) or wide > std.math.maxInt(T));
+                    var f = &returned;
+                    _ = &f;
+                    try expect(eql(returned(a, b), value, overflow));
+                    try expect(eql(f(a, b), value, overflow));
+                    try expect(passed(&eql, a, b, value, overflow));
+                    const holder = held(a, b);
+                    try expect(holder.a == 1 and holder.b == 2 and eql(holder.result, value, overflow));
+                    try expect(eql(optional(a, b, false).?, value, overflow));
+                    try expect(optional(a, b, true) == null);
+                    try expect(eql(try errorUnion(a, b, false), value, overflow));
+                    try expect(eql(block(a, b, 0), value, overflow));
+                    try expect(eql(block(a, b, 1), value, overflow));
+                    try expect(eql(block(a, b, 2), a, 1));
+                    var stored: Result = .{ 0, 0 };
+                    store(&stored, a, b);
+                    try expect(eql(stored, value, overflow));
+                }
+            };
+        }
+    };
+    inline for (.{ u1, u2, u7, i7, u8, u31, u32, u64 }) |T| {
+        inline for (.{ Op.add, Op.sub, Op.mul, Op.shl }) |op| {
+            if (T == u1 and op == .shl) continue;
+            const values = [_]T{ std.math.minInt(T), 0, 1, std.math.maxInt(T) / 2, std.math.maxInt(T) };
+            for (values) |a| for (values) |b| try S.Test(T, op).check(a, b);
+        }
+    }
+}

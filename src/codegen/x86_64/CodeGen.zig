@@ -10,6 +10,7 @@ const Writer = std.Io.Writer;
 
 const Air = @import("../../Air.zig");
 const Allocator = std.mem.Allocator;
+const DeadMoves = @import("DeadMoves.zig");
 const Emit = @import("Emit.zig");
 const ColdPaths = @import("ColdPaths.zig");
 const Jumps = @import("Jumps.zig");
@@ -147,6 +148,8 @@ mir_strings: std.HashMapUnmanaged(
 mir_locals: std.ArrayList(Mir.Local) = .empty,
 mir_table: std.ArrayList(Mir.Inst.Index) = .empty,
 cold_paths: std.ArrayList(ColdPaths.Path) = .empty,
+/// What calls of Zig functions and external functions do with registers. Other calls are missing.
+mir_calls: std.ArrayList(DeadMoves.Call) = .empty,
 /// The block with `false_relocs` that was just generated. The next instruction takes its jumps.
 finished_condition: ?BlockData = null,
 
@@ -1069,6 +1072,7 @@ fn generateInner(
         function.mir_extra.deinit(gpa);
         function.mir_table.deinit(gpa);
         function.cold_paths.deinit(gpa);
+        function.mir_calls.deinit(gpa);
     }
     try function.inst_tracking.ensureTotalCapacity(gpa, Temp.Index.max);
     for (0..Temp.Index.max) |temp_index| {
@@ -1152,7 +1156,7 @@ fn generateInner(
 
     // Inline assembly can refer to its labels in other ways than by jumps.
     if (std.mem.findScalar(Air.Inst.Tag, function.air.instructions.items(.tag), .assembly) == null) {
-        try ColdPaths.move(gpa, &function.mir_instructions, function.mir_table.items, function.cold_paths.items, .{
+        try ColdPaths.move(gpa, &function.mir_instructions, function.mir_table.items, function.cold_paths.items, function.mir_calls.items, .{
             .tag = .pseudo,
             .ops = .pseudo_cfi_def_cfa_ri_s,
             .data = .{ .ri = .{ .r1 = .rbp, .i = 16 } },
@@ -1165,10 +1169,13 @@ fn generateInner(
         const extra = function.mir_extra.items;
         const table = function.mir_table.items;
         const frame_sizes = function.frame_allocs.items(.abi_size);
-        if (zcu.comp.debug_slots == .verify) Slots.runVerified(gpa, ip, insts, extra, table, frame_sizes, function.target, fn_info.cc) catch |err| switch (err) {
+        var interface: DeadMoves.Interface = .{ .calls = function.mir_calls.items, .ret = 0, .cc = fn_info.cc };
+        for (function.ret_mcv.short.getRegs()) |reg| interface.ret |= DeadMoves.bitOf(reg);
+        interface.ret |= DeadMoves.bitOf(function.err_ret_trace_reg);
+        if (zcu.comp.debug_slots == .verify) Slots.runVerified(gpa, ip, insts, extra, table, frame_sizes, interface, function.target) catch |err| switch (err) {
             error.SlotCheckFailed => return function.fail("wrong use of a stack slot in '{f}' (Zig compiler bug)", .{fmtNav(func.owner_nav, ip)}),
             else => |e| return e,
-        } else try Slots.run(gpa, ip, insts, extra, table, frame_sizes);
+        } else try Slots.run(gpa, ip, insts, extra, table, frame_sizes, interface);
     }
 
     try function.mir_extra.shrinkToLen(gpa);
@@ -1233,6 +1240,7 @@ pub fn generateLazy(
         function.mir_extra.deinit(gpa);
         function.mir_table.deinit(gpa);
         function.cold_paths.deinit(gpa);
+        function.mir_calls.deinit(gpa);
     }
     try function.inst_tracking.ensureTotalCapacity(gpa, Temp.Index.max);
     for (0..Temp.Index.max) |temp_index| {
@@ -177446,7 +177454,32 @@ fn genCall(cg: *CodeGen, info: union(enum) {
         },
         .extern_func => |extern_func| try cg.asmImmediate(.{ ._, .call }, .{ .extern_func = try cg.addString(extern_func.sym) }),
     }
+    try cg.recordCall(fn_info, &call_info, reg_locks.items);
     return call_info.return_value.short;
+}
+
+/// Tells `DeadMoves` about the call that was just generated. `arg_locks` are those of its argument registers.
+fn recordCall(cg: *CodeGen, fn_info: InternPool.Key.FuncType, call_info: *const CallMCValues, arg_locks: []const ?RegisterLock) !void {
+    var reads = DeadMoves.bitOf(call_info.err_ret_trace_reg);
+    for (arg_locks) |arg_lock| {
+        // Something else had locked it, and this does not say which one it is.
+        const lock = arg_lock orelse return;
+        reads |= DeadMoves.bitOf(RegisterManager.regAtTrackedIndex(lock.tracked_index));
+    }
+    // The number of vector registers with variable arguments.
+    if (fn_info.is_var_args) reads |= DeadMoves.bitOf(.rax);
+    // `SlotCheck` believes this list, so compare it with where the calling convention puts the arguments.
+    if (cg.pt.zcu.comp.debug_slots == .verify) {
+        var expected: u16 = 0;
+        for (call_info.args) |*arg| for (arg.getRegs()) |reg| {
+            expected |= DeadMoves.bitOf(reg);
+        };
+        if (call_info.return_value.long == .indirect) expected |= DeadMoves.bitOf(call_info.return_value.long.indirect.reg);
+        if (expected & ~reads != 0) return cg.fail("stack slot check: a call without all of its argument registers (Zig compiler bug)", .{});
+    }
+    var writes: u16 = 0;
+    for (abi.getCallerPreservedRegs(fn_info.cc)) |reg| writes |= DeadMoves.bitOf(reg);
+    try cg.mir_calls.append(cg.gpa, .{ .inst = @intCast(cg.mir_instructions.len - 1), .reads = reads, .writes = writes });
 }
 
 fn airRet(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {

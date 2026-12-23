@@ -51,6 +51,12 @@ pub fn readOriginals(state: *const State, tag: Mir.Inst.Tag, op: Mir.Inst.Ops, d
     for (regs) |reg| if (reg) |r| switch (tag) {
         // The count has to be in cl.
         .sh, .sa, .ro, .rc => if (Slots.byteSize(r.size()) != 1) state.replace(r),
+        // `DeadMoves` takes `xor a, a` for one that does not read `a`.
+        .xor, .sub => {
+            const old = r.*;
+            state.replace(r);
+            if (op == .rr and data.rr.r1 == data.rr.r2) r.* = old;
+        },
         else => state.replace(r),
     };
 

@@ -1,0 +1,65 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+
+#exe {
+-fPIC
+-fPIE
+-Mroot=main.zig
+#}
+
+#write main.zig 0/main.zig
+#update
+#check stdout {
+9
+#}
+
+#write main.zig 1/main.zig
+#update {
+becomes threadlocal, and nothing uses the pointer#}
+#check stdout {
+5
+#}
+
+#write main.zig 2/main.zig
+#update {
+not threadlocal any more#}
+#check stdout {
+9
+#}
+
+#write main.zig 3/main.zig
+#update {
+both at once with another use#}
+#check stdout {
+6
+#}
+
+#write main.zig 4/main.zig
+#update {
+only the pointer is used#}
+#check stdout {
+4
+#}
+
+#write main.zig 5/main.zig
+#update {
+exported#}
+#check stdout {
+9
+#}
+
+#write main.zig 6/main.zig
+#update {
+exported threadlocal#}
+#check stdout {
+5
+#}
+
+#write main.zig 7/main.zig
+#update {
+exported and not threadlocal any more#}
+#check stdout {
+4
+#}

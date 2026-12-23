@@ -1,0 +1,316 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+noinline fn values() [3]u64 {
+    return .{ 1, 2, 3 };
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{any}\n", .{values()}) catch {};
+}
+#}
+#update
+#check stdout {
+{ 1, 2, 3 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..10) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{any}\n", .{values()}) catch {};
+}
+#}
+#update {
+call functions which are next to each other
+#}
+#check stdout {
+{ 59, 73, 1853415425 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..60) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{any}\n", .{values()}) catch {};
+}
+#}
+#update {
+move the last one
+#}
+#check stdout {
+{ 59, 73, 12200432669650806831 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) u64 {
+    var r = x;
+    inline for (0..5) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..60) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{any}\n", .{values()}) catch {};
+}
+#}
+#update {
+grow the one before it
+#}
+#check stdout {
+{ 59, 15729, 12200432669650806831 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..2) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) u64 {
+    var r = x;
+    inline for (0..9) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..60) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{any}\n", .{values()}) catch {};
+}
+#}
+#update {
+grow it into the old place of the last one
+#}
+#check stdout {
+{ 59, 124987524, 12200432669650806831 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..9) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) u64 {
+    var r = x;
+    inline for (0..9) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..60) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{any}\n", .{values()}) catch {};
+}
+#}
+#update {
+grow the first one
+#}
+#check stdout {
+{ 102252251, 124987524, 12200432669650806831 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..9) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) u64 {
+    var r = x;
+    inline for (0..40) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..60) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{any}\n", .{values()}) catch {};
+}
+#}
+#update {
+move the one after it
+#}
+#check stdout {
+{ 102252251, 3911086911635819794, 12200432669650806831 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..14) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) u64 {
+    var r = x;
+    inline for (0..40) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..60) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{any}\n", .{values()}) catch {};
+}
+#}
+#update {
+grow the first one into the old place
+#}
+#check stdout {
+{ 55279419726415, 3911086911635819794, 12200432669650806831 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..14) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) u64 {
+    var r = x;
+    inline for (0..3) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..3) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{any}\n", .{values()}) catch {};
+}
+#}
+#update {
+shrink
+#}
+#check stdout {
+{ 55279419726415, 370, 458 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+noinline fn f0(x: u64) u64 {
+    var r = x;
+    inline for (0..60) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 0;
+}
+noinline fn f1(x: u64) u64 {
+    var r = x;
+    inline for (0..40) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 1;
+}
+noinline fn f2(x: u64) u64 {
+    var r = x;
+    inline for (0..20) |i| r = r *% (i + 3) +% (r >> (i % 13 + 1));
+    return r +% 2;
+}
+noinline fn values() [3]u64 {
+    return .{ f0(4), f1(5), f2(6) };
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print("{any}\n", .{values()}) catch {};
+}
+#}
+#update {
+move all
+#}
+#check stdout {
+{ 10536939927809306862, 3911086911635819794, 15388486460812958492 }
+#}

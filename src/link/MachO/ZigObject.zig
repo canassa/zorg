@@ -784,57 +784,12 @@ pub fn updateFunc(
     const code = aw.written();
 
     const sect_index = try self.getNavOutputSection(macho_file, zcu, func.owner_nav, code, true);
-    const old_rva, const old_alignment = blk: {
-        const atom = self.symbols.items[sym_index].getAtom(macho_file).?;
-        break :blk .{ atom.value, atom.alignment };
-    };
     try self.updateNavCode(macho_file, pt, func.owner_nav, sym_index, sect_index, code);
-    const new_rva, const new_alignment = blk: {
-        const atom = self.symbols.items[sym_index].getAtom(macho_file).?;
-        break :blk .{ atom.value, atom.alignment };
-    };
-
     if (debug_wip_nav) |*wip_nav| self.dwarf.?.finishWipNavFunc(pt, func.owner_nav, code.len, wip_nav) catch |err|
         return macho_file.base.cgFail(func.owner_nav, "falied to finish dwarf function: {s}", .{@errorName(err)});
 
     // Exports will be updated by `Zcu.processExports` after the update.
-    if (old_rva != new_rva and old_rva > 0) {
-        // If we had to reallocate the function, we re-use the existing slot for a trampoline.
-        // In the rare case that the function has been further overaligned we skip creating a
-        // trampoline and update all symbols referring this function.
-        if (old_alignment.order(new_alignment) == .lt) {
-            @panic("TODO update all symbols referring this function");
-        }
-
-        // Create a trampoline to the new location at `old_rva`.
-        if (!self.symbols.items[sym_index].flags.trampoline) {
-            const name = try std.fmt.allocPrint(gpa, "{s}$trampoline", .{
-                self.symbols.items[sym_index].getName(macho_file),
-            });
-            defer gpa.free(name);
-            const name_off = try self.addString(gpa, name);
-            const tr_size = trampolineSize(macho_file.getTarget().cpu.arch);
-            const tr_sym_index = try self.newSymbolWithAtom(gpa, name_off, macho_file);
-            const tr_sym = &self.symbols.items[tr_sym_index];
-            tr_sym.out_n_sect = macho_file.zig_text_sect_index.?;
-            const tr_nlist = &self.symtab.items(.nlist)[tr_sym.nlist_idx];
-            tr_nlist.n_sect = macho_file.zig_text_sect_index.? + 1;
-            const tr_atom = tr_sym.getAtom(macho_file).?;
-            tr_atom.value = old_rva;
-            tr_atom.setAlive(true);
-            tr_atom.alignment = old_alignment;
-            tr_atom.out_n_sect = macho_file.zig_text_sect_index.?;
-            tr_atom.size = tr_size;
-            self.symtab.items(.size)[tr_sym.nlist_idx] = tr_size;
-            const target_sym = &self.symbols.items[sym_index];
-            target_sym.addExtra(.{ .trampoline = tr_sym_index }, macho_file);
-            target_sym.flags.trampoline = true;
-        }
-        const target_sym = self.symbols.items[sym_index];
-        const source_sym = self.symbols.items[target_sym.getExtra(macho_file).trampoline];
-        writeTrampoline(source_sym, target_sym, macho_file) catch |err|
-            return macho_file.base.cgFail(func.owner_nav, "failed to write trampoline: {s}", .{@errorName(err)});
-    }
+    // A function which moved needs nothing else either: `flush` resolves every relocation again.
 }
 
 pub fn updateNav(
@@ -1435,33 +1390,6 @@ pub fn getGlobalSymbol(self: *ZigObject, macho_file: *MachO, name: []const u8, l
     return lookup_gop.value_ptr.*;
 }
 
-const max_trampoline_len = 12;
-
-fn trampolineSize(cpu_arch: std.Target.Cpu.Arch) u64 {
-    const len: u64 = switch (cpu_arch) {
-        .x86_64 => 5, // jmp rel32
-        .aarch64 => 4, // b imm26: no larger than the function whose slot it takes
-        else => @panic("TODO implement trampoline size for this CPU arch"),
-    };
-    assert(len <= max_trampoline_len);
-    return len;
-}
-
-fn writeTrampoline(tr_sym: Symbol, target: Symbol, macho_file: *MachO) !void {
-    const atom = tr_sym.getAtom(macho_file).?;
-    const header = macho_file.sections.items(.header)[atom.out_n_sect];
-    const fileoff = header.offset + atom.value;
-    const source_addr = tr_sym.getAddress(.{}, macho_file);
-    const target_addr = target.getAddress(.{ .trampoline = false }, macho_file);
-    var buf: [max_trampoline_len]u8 = undefined;
-    const out = switch (macho_file.getTarget().cpu.arch) {
-        .x86_64 => try x86_64.writeTrampolineCode(source_addr, target_addr, &buf),
-        .aarch64 => try aarch64.writeTrampolineCode(source_addr, target_addr, &buf),
-        else => @panic("TODO implement write trampoline for this CPU arch"),
-    };
-    return macho_file.pwriteAll(out, fileoff);
-}
-
 pub fn getOrCreateMetadataForNav(
     self: *ZigObject,
     macho_file: *MachO,
@@ -1743,38 +1671,9 @@ const LazySymbolTable = std.array_hash_map.Auto(InternPool.Index, LazySymbolMeta
 const RelocationTable = std.ArrayList(std.ArrayList(Relocation));
 const TlvInitializerTable = std.array_hash_map.Auto(Atom.Index, TlvInitializer);
 
-const x86_64 = struct {
-    fn writeTrampolineCode(source_addr: u64, target_addr: u64, buf: *[max_trampoline_len]u8) ![]u8 {
-        dev.checkAny(&.{ .llvm_backend, .x86_64_backend });
-        const disp = @as(i64, @intCast(target_addr)) - @as(i64, @intCast(source_addr)) - 5;
-        var bytes = [_]u8{
-            0xe9, 0x00, 0x00, 0x00, 0x00, // jmp rel32
-        };
-        assert(bytes.len == trampolineSize(.x86_64));
-        mem.writeInt(i32, bytes[1..][0..4], @intCast(disp), .little);
-        @memcpy(buf[0..bytes.len], &bytes);
-        return buf[0..bytes.len];
-    }
-};
-
-const aarch64 = struct {
-    fn writeTrampolineCode(source_addr: u64, target_addr: u64, buf: *[max_trampoline_len]u8) ![]u8 {
-        dev.checkAny(&.{ .llvm_backend, .aarch64_backend });
-        const disp = @as(i64, @intCast(target_addr)) - @as(i64, @intCast(source_addr));
-        // `b` reaches 128 MiB either way: a Zig text section larger than that would need a
-        // longer trampoline than the slot of the smallest function holds.
-        const imm26 = std.math.cast(i26, @divExact(disp, 4)) orelse return error.TrampolineOutOfRange;
-        const insn: u32 = 0x14000000 | @as(u32, @as(u26, @bitCast(imm26)));
-        assert(4 == trampolineSize(.aarch64));
-        mem.writeInt(u32, buf[0..4], insn, .little);
-        return buf[0..4];
-    }
-};
-
 const assert = std.debug.assert;
 const builtin = @import("builtin");
 const codegen = @import("../../codegen.zig");
-const dev = @import("../../dev.zig");
 const link = @import("../../link.zig");
 const log = std.log.scoped(.link);
 const macho = std.macho;

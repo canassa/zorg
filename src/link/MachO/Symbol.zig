@@ -123,7 +123,6 @@ pub fn getSymbolRank(symbol: Symbol, macho_file: *MachO) u32 {
 
 pub fn getAddress(symbol: Symbol, opts: struct {
     stubs: bool = true,
-    trampoline: bool = true,
 }, macho_file: *MachO) u64 {
     if (opts.stubs) {
         if (symbol.getSectionFlags().stubs) {
@@ -131,9 +130,6 @@ pub fn getAddress(symbol: Symbol, opts: struct {
         } else if (symbol.getSectionFlags().objc_stubs) {
             return symbol.getObjcStubsAddress(macho_file);
         }
-    }
-    if (symbol.flags.trampoline and opts.trampoline) {
-        return symbol.getTrampolineAddress(macho_file);
     }
     if (symbol.getAtom(macho_file)) |atom| return atom.getAddress(macho_file) + symbol.value;
     return symbol.value;
@@ -173,13 +169,6 @@ pub fn getTlvPtrAddress(symbol: Symbol, macho_file: *MachO) u64 {
     return macho_file.tlv_ptr.getAddress(extra.tlv_ptr, macho_file);
 }
 
-pub fn getTrampolineAddress(symbol: Symbol, macho_file: *MachO) u64 {
-    if (!symbol.flags.trampoline) return 0;
-    const zo = macho_file.getZigObject().?;
-    const index = symbol.getExtra(macho_file).trampoline;
-    return zo.symbols.items[index].getAddress(.{}, macho_file);
-}
-
 pub fn getOutputSymtabIndex(symbol: Symbol, macho_file: *MachO) ?u32 {
     if (!symbol.flags.output_symtab) return null;
     assert(!symbol.isSymbolStab(macho_file));
@@ -206,7 +195,6 @@ const AddExtraOpts = struct {
     objc_selrefs: ?u32 = null,
     tlv_ptr: ?u32 = null,
     symtab: ?u32 = null,
-    trampoline: ?u32 = null,
 };
 
 pub fn addExtra(symbol: *Symbol, opts: AddExtraOpts, macho_file: *MachO) void {
@@ -379,10 +367,6 @@ pub const Flags = packed struct {
 
     /// Whether the symbol makes into the output symtab or not.
     output_symtab: bool = false,
-
-    /// ZigObject specific flags
-    /// Whether the symbol has a trampoline
-    trampoline: bool = false,
 };
 
 pub const SectionFlags = packed struct(u8) {
@@ -423,7 +407,6 @@ pub const Extra = struct {
     objc_selrefs: u32 = 0,
     tlv_ptr: u32 = 0,
     symtab: u32 = 0,
-    trampoline: u32 = 0,
 };
 
 pub const Index = u32;

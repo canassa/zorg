@@ -1084,23 +1084,23 @@ comptime {
 }
 
 fn __abs_limb64(out_ptr: [*]u64, a_ptr: [*]const u64, bits: u16) callconv(.c) void {
-    const limb_cnt = limbCount(bits);
-    const out = out_ptr[0..limb_cnt];
-    const a = a_ptr[0..limb_cnt];
+    const limb_cnt = usedLimbCount(bits);
+    const out = varLimbs(out_ptr, bits);
+    const a = constLimbs(a_ptr, bits);
 
     const ms = limbGet(a, limb_cnt - 1);
     if ((ms >> 63) == 0) {
         @memcpy(out, a);
-        return;
+    } else {
+        var carry: u1 = 1;
+        var i: usize = 0;
+        while (i < limb_cnt) : (i += 1) {
+            const s = @addWithOverflow(~limbGet(a, i), carry);
+            limbSet(out, i, s[0]);
+            carry = s[1];
+        }
     }
-
-    var carry: u1 = 1;
-    var i: usize = 0;
-    while (i < limb_cnt) : (i += 1) {
-        const s = @addWithOverflow(~limbGet(a, i), carry);
-        limbSet(out, i, s[0]);
-        carry = s[1];
-    }
+    fixLastLimb(out_ptr, false, bits);
 }
 
 fn test__abs_limb64(comptime T: type, a: T, expected: @Int(.unsigned, @typeInfo(T).int.bits)) !void {
@@ -1129,4 +1129,16 @@ test __abs_limb64 {
     try test__abs_limb64(i255, minInt(i255), 1 << 254);
 
     try test__abs_limb64(i150, -40, 40);
+}
+
+test "__abs_limb64 with garbage in the unused limb" {
+    if (comptime limbCount(150) == usedLimbCount(150)) return error.SkipZigTest;
+
+    for ([_]u64{ 0, maxInt(u64) }) |garbage| for ([_]i150{ -40, 40 }) |a| {
+        var a_limbs = asLimbs(a);
+        a_limbs[if (endian == .little) a_limbs.len - 1 else 0] = garbage;
+        var out: Limbs(u150) = undefined;
+        __abs_limb64(&out, &a_limbs, 150);
+        try testing.expectEqual(asLimbs(@as(u150, 40)), out);
+    };
 }

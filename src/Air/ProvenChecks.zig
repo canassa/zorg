@@ -1,15 +1,40 @@
-//! The conditions of the safety checks that ran before the current instruction on every path to it.
-//! Only remembers the latest ones, which bounds the time to look one up.
+//! What is known before the current instruction because of the conditions on every path to it: those of
+//! safety checks, and those of branches and loops.
+//!
+//! An instruction keeps its value, so a condition stays true for the values that it compared. Two
+//! loads give the same value only if they read the same local, nothing but loads and stores uses the
+//! address of that local, and no store to it can run between them. Loads of any other memory never do.
 
-conditions: [capacity]Air.Inst.Index = undefined,
+conditions: [capacity]Condition = undefined,
 /// How many conditions hold here. Those that no longer fit in `conditions` are forgotten.
 len: u32 = 0,
 /// No condition below this is in `conditions` anymore.
 first: u32 = 0,
 
+/// For each instruction of the original AIR, depending on its tag:
+/// - `alloc`: when it was stored to last, or 0 if its address is used for something else.
+/// - `load` of such a local: when the value that it reads was stored.
+/// - `block` that replaces an `int_cast_safe`: the operand, a `Ref`.
+/// Otherwise 0. Empty if there are no locals.
+notes: []u32 = &.{},
+/// Goes up with every store to a local and every start of a loop.
+clock: u32 = 1,
+/// When the last loop started. A store further down in it can run before what comes next, so
+/// every local counts as stored to then.
+loop_start: u32 = 0,
+
 const capacity = 8;
 /// How far to compare the instructions that compute two operands.
 const max_depth = 3;
+/// The longest body to look for a way out in.
+const max_body_len = 32;
+
+const Condition = struct {
+    inst: Air.Inst.Index,
+    /// Whether it is true or false.
+    holds: bool,
+    less: ?Less,
+};
 
 pub const Check = struct {
     /// The instruction that computes whether the check succeeds.
@@ -39,30 +64,361 @@ pub fn unwrap(air: *const Air, block_inst: Air.Inst.Index) ?Check {
     return .{ .condition = cond_br.condition.toIndex() orelse return null, .leave = leave };
 }
 
-pub fn add(proven: *ProvenChecks, condition: Air.Inst.Index) void {
+pub fn init(gpa: Allocator, air: *const Air) Allocator.Error!ProvenChecks {
+    const tags = air.instructions.items(.tag);
+    if (std.mem.findScalar(Air.Inst.Tag, tags, .alloc) == null) return .{};
+    var proven: ProvenChecks = .{ .notes = try gpa.alloc(u32, tags.len) };
+    for (proven.notes, tags) |*note, tag| note.* = @intFromBool(tag == .alloc);
+    if (!proven.findEscapes(air)) @memset(proven.notes, 0);
+    return proven;
+}
+
+pub fn deinit(proven: *ProvenChecks, gpa: Allocator) void {
+    gpa.free(proven.notes);
+}
+
+/// Forgets the locals whose address is used by anything but loads and stores. Returns false if that
+/// is not possible to tell.
+fn findEscapes(proven: *ProvenChecks, air: *const Air) bool {
+    for (air.instructions.items(.tag), air.instructions.items(.data)) |tag, data| switch (tag) {
+        .alloc, .load, .dbg_var_ptr => {},
+        .store, .store_safe => proven.escape(data.bin_op.rhs),
+        else => switch (Inline.shape(tag) orelse Forward.ownShape(tag) orelse return false) {
+            .un_op => proven.escape(data.un_op),
+            .bin_op => {
+                proven.escape(data.bin_op.lhs);
+                proven.escape(data.bin_op.rhs);
+            },
+            .ty_op => proven.escape(data.ty_op.operand),
+            .atomic_load => proven.escape(data.atomic_load.ptr),
+            .prefetch => proven.escape(data.prefetch.ptr),
+            .reduce => proven.escape(data.reduce.operand),
+            .br => proven.escape(data.br.operand),
+            .pl_op_bin,
+            .pl_op_call,
+            .pl_op_atomic_rmw,
+            .pl_op_cond_br,
+            .pl_op_switch_br,
+            .pl_op_try,
+            .pl_op_name,
+            .pl_op_immediate,
+            => proven.escape(data.pl_op.operand),
+            .none, .ty, .arg, .ty_nav, .dbg_stmt, .repeat => {},
+            // The operands are all in `extra`.
+            .ty_pl_bin,
+            .ty_pl_struct_field,
+            .ty_pl_field_parent_ptr,
+            .ty_pl_vector_cmp,
+            .ty_pl_cmpxchg,
+            .ty_pl_union_init,
+            .ty_pl_aggregate_init,
+            .ty_pl_shuffle_one,
+            .ty_pl_shuffle_two,
+            .ty_pl_asm,
+            .ty_pl_try_ptr,
+            .ty_pl_block,
+            .ty_pl_dbg_inline_block,
+            => {},
+        },
+    };
+    // Something else in `extra` that looks like an operand only makes this know less.
+    for (air.extra.items) |word| proven.escape(@fromBackingInt(word));
+    return true;
+}
+
+fn escape(proven: *ProvenChecks, ref: Air.Inst.Ref) void {
+    const index = @backingInt(ref.toIndexAllowNone() orelse return);
+    if (index < proven.notes.len) proven.notes[index] = 0;
+}
+
+fn noteOf(proven: *const ProvenChecks, inst: Air.Inst.Index) u32 {
+    const index = @backingInt(inst);
+    return if (index < proven.notes.len) proven.notes[index] else 0;
+}
+
+/// Every store has to be reported in the order of the AIR, as do loads and loops.
+pub fn store(proven: *ProvenChecks, ptr: Air.Inst.Ref) void {
+    const inst = ptr.toIndex() orelse return;
+    if (proven.noteOf(inst) == 0) return;
+    proven.clock += 1;
+    proven.notes[@backingInt(inst)] = proven.clock;
+}
+
+pub fn load(proven: *ProvenChecks, inst: Air.Inst.Index, ptr: Air.Inst.Ref) void {
+    const stored = proven.noteOf(ptr.toIndex() orelse return);
+    if (stored == 0 or @backingInt(inst) >= proven.notes.len) return;
+    proven.notes[@backingInt(inst)] = @max(stored, proven.loop_start);
+}
+
+pub fn startLoop(proven: *ProvenChecks) void {
+    proven.clock += 1;
+    proven.loop_start = proven.clock;
+}
+
+/// `inst` is about to become a block that checks `operand` and casts it to another integer type.
+pub fn cast(proven: *ProvenChecks, inst: Air.Inst.Index, operand: Air.Inst.Ref) void {
+    if (@backingInt(inst) < proven.notes.len) proven.notes[@backingInt(inst)] = @backingInt(operand);
+}
+
+/// From here on, `condition` is true or false, as `holds` says.
+pub fn add(proven: *ProvenChecks, air: *const Air, zcu: *const Zcu, condition: Air.Inst.Ref, holds: bool) void {
+    proven.addInner(air, zcu, condition.toIndex() orelse return, holds, max_depth);
+}
+
+fn addInner(proven: *ProvenChecks, air: *const Air, zcu: *const Zcu, inst: Air.Inst.Index, holds: bool, depth: u32) void {
+    if (depth > 0) switch (air.instructions.items(.tag)[@backingInt(inst)]) {
+        .bit_and, .bit_or => |tag| if (holds == (tag == .bit_and)) {
+            const bin_op = air.instructions.items(.data)[@backingInt(inst)].bin_op;
+            if (bin_op.lhs.toIndex()) |lhs| proven.addInner(air, zcu, lhs, holds, depth - 1);
+            if (bin_op.rhs.toIndex()) |rhs| proven.addInner(air, zcu, rhs, holds, depth - 1);
+            return;
+        },
+        .block => return proven.addBlock(air, zcu, inst, holds, depth - 1),
+        .not => {
+            const operand = air.instructions.items(.data)[@backingInt(inst)].ty_op.operand;
+            return if (operand.toIndex()) |source| proven.addInner(air, zcu, source, !holds, depth - 1);
+        },
+        else => {},
+    };
+    const less: ?Less = .init(proven, air, zcu, inst, holds);
+    if (less == null) {
+        // Everything else can only be compared to the condition of a check, which is always true.
+        if (!holds) return;
+        switch (air.instructions.items(.tag)[@backingInt(inst)]) {
+            .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .is_null, .is_non_null => {},
+            else => return,
+        }
+    }
     // Leaving a scope can leave none of the conditions before it.
     proven.first = @min(proven.first, proven.len);
-    proven.conditions[proven.len % capacity] = condition;
+    proven.conditions[proven.len % capacity] = .{ .inst = inst, .holds = holds, .less = less };
     proven.len += 1;
     proven.first = @max(proven.first, proven.len -| capacity);
 }
 
-pub fn contains(proven: *const ProvenChecks, air: *const Air, condition: Air.Inst.Index) bool {
+/// The conditions of `a and b`, if that is true, and those of `a or b`, if that is false. Both are a
+/// block that `a` leaves with the other result, or else `b` with its own.
+fn addBlock(proven: *ProvenChecks, air: *const Air, zcu: *const Zcu, block: Air.Inst.Index, holds: bool, depth: u32) void {
+    const body = air.unwrapBlock(block).body;
+    if (body.len == 0 or !isSimple(air, body[0 .. body.len - 1], max_depth)) return;
+    const last = body[body.len - 1];
+    if (air.instructions.items(.tag)[@backingInt(last)] != .cond_br) return;
+    const cond_br = air.unwrapCondBr(last);
+    const other: Air.Inst.Ref = if (holds) .bool_false else .bool_true;
+    const then_result = resultOf(air, cond_br.then_body, block) orelse return;
+    const else_result = resultOf(air, cond_br.else_body, block) orelse return;
+    const first_holds, const second = if (else_result == other)
+        .{ true, then_result }
+    else if (then_result == other)
+        .{ false, else_result }
+    else
+        return;
+    if (second == other) return;
+    if (cond_br.condition.toIndex()) |inst| proven.addInner(air, zcu, inst, first_holds, depth);
+    if (second.toIndex()) |inst| proven.addInner(air, zcu, inst, holds, depth);
+}
+
+/// The operand of the `br` to `block` that ends `body`, if there is no other one.
+fn resultOf(air: *const Air, body: []const Air.Inst.Index, block: Air.Inst.Index) ?Air.Inst.Ref {
+    if (body.len == 0 or !isSimple(air, body[0 .. body.len - 1], max_depth)) return null;
+    const last = @backingInt(body[body.len - 1]);
+    if (air.instructions.items(.tag)[last] != .br) return null;
+    const br = air.instructions.items(.data)[last].br;
+    return if (br.block_inst == block) br.operand else null;
+}
+
+/// After `block`: adds the condition of the branch at its end, if only one side of it gets there.
+pub fn addAfter(proven: *ProvenChecks, air: *const Air, zcu: *const Zcu, block: Air.Inst.Index) void {
+    const body = air.unwrapBlock(block).body;
+    if (body.len == 0) return;
+    const last = body[body.len - 1];
+    if (air.instructions.items(.tag)[@backingInt(last)] != .cond_br) return;
+    if (!isSimple(air, body[0 .. body.len - 1], max_depth)) return;
+    const cond_br = air.unwrapCondBr(last);
+    const then_leaves = neverReaches(air, cond_br.then_body, block);
+    const else_leaves = neverReaches(air, cond_br.else_body, block);
+    if (then_leaves != else_leaves) proven.add(air, zcu, cond_br.condition, else_leaves);
+}
+
+/// Whether it is certain that no path through `body` gets to the end of `block`.
+fn neverReaches(air: *const Air, body: []const Air.Inst.Index, block: Air.Inst.Index) bool {
+    if (body.len == 0 or !isSimple(air, body[0 .. body.len - 1], max_depth)) return false;
+    const last = @backingInt(body[body.len - 1]);
+    return switch (air.instructions.items(.tag)[last]) {
+        .br => air.instructions.items(.data)[last].br.block_inst != block,
+        .ret, .ret_safe, .ret_load, .repeat, .unreach, .trap => true,
+        else => false,
+    };
+}
+
+/// Whether `insts` always run one after the other, except that a safety check can panic. This looks
+/// into blocks up to `depth` deep.
+fn isSimple(air: *const Air, insts: []const Air.Inst.Index, depth: u32) bool {
+    if (insts.len > max_body_len) return false;
+    for (insts) |inst| switch (air.instructions.items(.tag)[@backingInt(inst)]) {
+        .block => if (depth == 0 or !isClosed(air, inst, depth - 1)) return false,
+        .loop,
+        .cond_br,
+        .switch_br,
+        .loop_switch_br,
+        .@"try",
+        .try_cold,
+        .try_ptr,
+        .try_ptr_cold,
+        .dbg_inline_block,
+        => return false,
+        else => {},
+    };
+    return true;
+}
+
+/// Whether every path into `block` gets to its end or panics. That is so for a check, a cast with a
+/// check, `a and b` and `a or b`.
+fn isClosed(air: *const Air, block: Air.Inst.Index, depth: u32) bool {
+    const body = air.unwrapBlock(block).body;
+    if (body.len == 0 or !isSimple(air, body[0 .. body.len - 1], depth)) return false;
+    const last = body[body.len - 1];
+    switch (air.instructions.items(.tag)[@backingInt(last)]) {
+        .br => return air.instructions.items(.data)[@backingInt(last)].br.block_inst == block,
+        .cond_br => {
+            const cond_br = air.unwrapCondBr(last);
+            for ([2][]const Air.Inst.Index{ cond_br.then_body, cond_br.else_body }) |side| {
+                if (side.len == 0 or !isSimple(air, side[0 .. side.len - 1], depth)) return false;
+                const end = @backingInt(side[side.len - 1]);
+                switch (air.instructions.items(.tag)[end]) {
+                    .br => if (air.instructions.items(.data)[end].br.block_inst != block) return false,
+                    .unreach, .trap => {},
+                    else => return false,
+                }
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
+/// Whether the condition of a check is true.
+pub fn contains(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, condition: Air.Inst.Index) bool {
+    const goal: ?Less = .init(proven, air, zcu, condition, true);
     var index = proven.len;
     while (index > proven.first) {
         index -= 1;
-        if (sameInst(air, proven.conditions[index % capacity], condition, max_depth)) return true;
+        const known = &proven.conditions[index % capacity];
+        if (known.holds and proven.sameInst(air, known.inst, condition, max_depth)) return true;
+        if (goal) |g| if (known.less) |less| if (less.implies(g, proven, air)) return true;
     }
     return false;
 }
 
-fn sameRef(air: *const Air, a: Air.Inst.Ref, b: Air.Inst.Ref, depth: u32) bool {
+/// Whether the integer `operand` is at least or at most `limit`.
+pub fn isInRange(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, operand: Air.Inst.Ref, side: enum { min, max }, limit: Air.Inst.Ref) bool {
+    if (proven.len == proven.first) return false;
+    const value: Less.Side = .init(proven, air, zcu, operand);
+    const bound: Less.Side = .init(proven, air, zcu, limit);
+    const goal: Less = switch (side) {
+        .min => .{ .lhs = bound, .rhs = value, .strict = false },
+        .max => .{ .lhs = value, .rhs = bound, .strict = false },
+    };
+    var index = proven.len;
+    while (index > proven.first) {
+        index -= 1;
+        if (proven.conditions[index % capacity].less) |less| if (less.implies(goal, proven, air)) return true;
+    }
+    return false;
+}
+
+/// `lhs < rhs`, or `lhs <= rhs` if not `strict`, of integers as numbers, whatever their types are.
+const Less = struct {
+    lhs: Side,
+    rhs: Side,
+    strict: bool,
+
+    const Side = union(enum) {
+        number: i128,
+        /// Not the cast of another integer.
+        ref: Air.Inst.Ref,
+
+        fn init(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, operand: Air.Inst.Ref) Side {
+            var ref = operand;
+            while (ref.toIndex()) |inst| ref = switch (air.instructions.items(.tag)[@backingInt(inst)]) {
+                // The cast of a number that does not fit is illegal, so if this runs, it did.
+                .int_cast => cast: {
+                    const source = air.instructions.items(.data)[@backingInt(inst)].ty_op.operand;
+                    if (air.typeOf(source, &zcu.intern_pool).zigTypeTag(zcu) != .int) break;
+                    break :cast source;
+                },
+                // Comparisons have these between `usize` and `u64`.
+                .bit_cast => cast: {
+                    const ty_op = air.instructions.items(.data)[@backingInt(inst)].ty_op;
+                    const source_ty = air.typeOf(ty_op.operand, &zcu.intern_pool);
+                    if (source_ty.zigTypeTag(zcu) != .int or ty_op.ty.zigTypeTag(zcu) != .int) break;
+                    if (!std.meta.eql(source_ty.intInfo(zcu), ty_op.ty.intInfo(zcu))) break;
+                    break :cast ty_op.operand;
+                },
+                .block => switch (proven.noteOf(inst)) {
+                    0 => break,
+                    else => |source| @fromBackingInt(source),
+                },
+                else => break,
+            };
+            if (ref.toInterned()) |value| switch (zcu.intern_pool.indexToKey(value)) {
+                .int => |int| switch (int.storage) {
+                    .big_int => {},
+                    inline .u64, .i64 => |number| return .{ .number = number },
+                },
+                else => {},
+            };
+            return .{ .ref = ref };
+        }
+
+        fn eql(a: Side, b: Side, proven: *const ProvenChecks, air: *const Air) bool {
+            return switch (a) {
+                .number => |number| b == .number and b.number == number,
+                .ref => |ref| b == .ref and proven.sameRef(air, ref, b.ref, max_depth),
+            };
+        }
+    };
+
+    /// What `condition` says when it is true or false.
+    fn init(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, condition: Air.Inst.Index, holds: bool) ?Less {
+        const swap, const strict = switch (air.instructions.items(.tag)[@backingInt(condition)]) {
+            .cmp_lt => .{ false, true },
+            .cmp_lte => .{ false, false },
+            .cmp_gt => .{ true, true },
+            .cmp_gte => .{ true, false },
+            else => return null,
+        };
+        const bin_op = air.instructions.items(.data)[@backingInt(condition)].bin_op;
+        // Not `<` is `>=` for integers, but not for floats.
+        if (air.typeOf(bin_op.lhs, &zcu.intern_pool).zigTypeTag(zcu) != .int) return null;
+        const lhs: Side = .init(proven, air, zcu, bin_op.lhs);
+        const rhs: Side = .init(proven, air, zcu, bin_op.rhs);
+        return if (swap == holds)
+            .{ .lhs = rhs, .rhs = lhs, .strict = strict == holds }
+        else
+            .{ .lhs = lhs, .rhs = rhs, .strict = strict == holds };
+    }
+
+    fn implies(less: Less, goal: Less, proven: *const ProvenChecks, air: *const Air) bool {
+        const difference = @as(i128, @intFromBool(less.strict)) - @intFromBool(goal.strict);
+        // `lhs + strict <= rhs` says the same for both.
+        if (less.lhs.eql(goal.lhs, proven, air)) {
+            if (less.rhs == .number and goal.rhs == .number) return less.rhs.number - difference <= goal.rhs.number;
+            return difference >= 0 and less.rhs.eql(goal.rhs, proven, air);
+        }
+        if (less.lhs == .number and goal.lhs == .number and less.rhs.eql(goal.rhs, proven, air))
+            return less.lhs.number + difference >= goal.lhs.number;
+        return false;
+    }
+};
+
+fn sameRef(proven: *const ProvenChecks, air: *const Air, a: Air.Inst.Ref, b: Air.Inst.Ref, depth: u32) bool {
     if (a == b) return true;
-    return sameInst(air, a.toIndex() orelse return false, b.toIndex() orelse return false, depth);
+    return proven.sameInst(air, a.toIndex() orelse return false, b.toIndex() orelse return false, depth);
 }
 
 /// Whether two instructions compute the same value because they do the same with the same operands.
-fn sameInst(air: *const Air, a: Air.Inst.Index, b: Air.Inst.Index, depth: u32) bool {
+fn sameInst(proven: *const ProvenChecks, air: *const Air, a: Air.Inst.Index, b: Air.Inst.Index, depth: u32) bool {
     if (a == b) return true;
     if (depth == 0) return false;
     const tag = air.instructions.items(.tag)[@backingInt(a)];
@@ -70,7 +426,7 @@ fn sameInst(air: *const Air, a: Air.Inst.Index, b: Air.Inst.Index, depth: u32) b
     const a_data = air.instructions.items(.data)[@backingInt(a)];
     const b_data = air.instructions.items(.data)[@backingInt(b)];
     return switch (tag) {
-        // Nothing with an effect or a dependency on memory belongs here.
+        // Nothing with an effect belongs here, or a dependency on memory that others can write.
         .cmp_lt,
         .cmp_lte,
         .cmp_eq,
@@ -88,21 +444,28 @@ fn sameInst(air: *const Air, a: Air.Inst.Index, b: Air.Inst.Index, depth: u32) b
         .mul_wrap,
         .bit_and,
         .shr,
-        => sameRef(air, a_data.bin_op.lhs, b_data.bin_op.lhs, depth - 1) and
-            sameRef(air, a_data.bin_op.rhs, b_data.bin_op.rhs, depth - 1),
+        => proven.sameRef(air, a_data.bin_op.lhs, b_data.bin_op.lhs, depth - 1) and
+            proven.sameRef(air, a_data.bin_op.rhs, b_data.bin_op.rhs, depth - 1),
         .is_null,
         .is_non_null,
-        => sameRef(air, a_data.un_op, b_data.un_op, depth - 1),
+        => proven.sameRef(air, a_data.un_op, b_data.un_op, depth - 1),
         .slice_len,
         .slice_ptr,
         .int_cast,
         .bit_cast,
         .trunc,
         => a_data.ty_op.ty.toIntern() == b_data.ty_op.ty.toIntern() and
-            sameRef(air, a_data.ty_op.operand, b_data.ty_op.operand, depth - 1),
+            proven.sameRef(air, a_data.ty_op.operand, b_data.ty_op.operand, depth - 1),
+        .load => a_data.ty_op.operand == b_data.ty_op.operand and
+            proven.noteOf(a) != 0 and proven.noteOf(a) == proven.noteOf(b),
         else => false,
     };
 }
 
 const Air = @import("../Air.zig");
+const Allocator = std.mem.Allocator;
+const Forward = @import("Forward.zig");
+const Inline = @import("Inline.zig");
 const ProvenChecks = @This();
+const Zcu = @import("../Zcu.zig");
+const std = @import("std");

@@ -379,6 +379,8 @@ pub fn legalize(air: *Air, pt: Zcu.PerThread, features: *const Features) Error!v
         .features = .init(features),
     };
     defer air.* = l.getTmpAir();
+    if (l.features.has(.remove_proven_checks)) l.proven = try .init(pt.zcu.gpa, air);
+    defer l.proven.deinit(pt.zcu.gpa);
     const main_extra = l.extraData(Air.Block, l.air_extra.items[@backingInt(Air.ExtraIndex.main_block)]);
     try l.legalizeBody(main_extra.end, main_extra.data.body_len);
 }
@@ -773,6 +775,8 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .int_cast_safe => if (l.features.has(.expand_int_cast_safe)) {
                 assert(!l.features.has(.scalarize_int_cast_safe)); // it doesn't make sense to do both
                 if (try l.safeIntcastBlockPayload(inst)) |payload| {
+                    const ty_op = l.air_instructions.items(.data)[@backingInt(inst)].ty_op;
+                    if (ty_op.ty.zigTypeTag(zcu) == .int) l.proven.cast(inst, ty_op.operand);
                     continue :inst l.replaceInst(inst, .block, payload);
                 }
                 const ty_op = l.air_instructions.items(.data)[@backingInt(inst)].ty_op;
@@ -836,17 +840,19 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 if (air_tag == .block and l.features.has(.remove_proven_checks)) {
                     const air = l.getTmpAir();
                     if (ProvenChecks.unwrap(&air, inst)) |check| {
-                        if (l.proven.contains(&air, check.condition)) {
+                        if (l.proven.contains(&air, zcu, check.condition)) {
                             // Only leave the block.
                             l.air_extra.items[extra.end] = @backingInt(check.leave);
                             continue;
                         }
                         try l.legalizeBody(extra.end, extra.data.body_len);
-                        l.proven.add(check.condition);
+                        l.proven.add(&l.getTmpAir(), zcu, check.condition.toRef(), true);
                         continue;
                     }
                 }
+                if (air_tag == .loop) l.proven.startLoop();
                 try l.legalizeBody(extra.end, extra.data.body_len);
+                if (air_tag == .block and l.features.has(.remove_proven_checks)) l.proven.addAfter(&l.getTmpAir(), zcu, inst);
             },
             .repeat,
             .br,
@@ -927,12 +933,18 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 };
             },
             .cond_br => {
+                const proven_len = l.proven.len;
                 const pl_op = l.air_instructions.items(.data)[@backingInt(inst)].pl_op;
                 const extra = l.extraData(Air.CondBr, pl_op.payload);
-                try l.legalizeBody(extra.end, extra.data.then_body_len);
-                try l.legalizeBody(extra.end + extra.data.then_body_len, extra.data.else_body_len);
+                const body_starts = [2]usize{ extra.end, extra.end + extra.data.then_body_len };
+                for (body_starts, [2]u32{ extra.data.then_body_len, extra.data.else_body_len }, [2]bool{ true, false }) |start, len, holds| {
+                    if (l.features.has(.remove_proven_checks)) l.proven.add(&l.getTmpAir(), zcu, pl_op.operand, holds);
+                    try l.legalizeBody(start, len);
+                    l.proven.len = proven_len;
+                }
             },
-            .switch_br, .loop_switch_br => {
+            .switch_br, .loop_switch_br => |air_tag| {
+                if (air_tag == .loop_switch_br) l.proven.startLoop();
                 const pl_op = l.air_instructions.items(.data)[@backingInt(inst)].pl_op;
                 const extra = l.extraData(Air.SwitchBr, pl_op.payload);
                 const hint_bag_count = @divCeil(extra.data.cases_len + 1, 10);
@@ -980,6 +992,7 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 if (ptr_info.packed_offset.host_size > 0 and ptr_info.flags.vector_index == .none) {
                     continue :inst l.replaceInst(inst, .block, try l.packedLoadBlockPayload(inst));
                 }
+                l.proven.load(inst, ty_op.operand);
             },
             .ret, .ret_safe, .ret_load => {},
             .store, .store_safe => if (l.features.has(.expand_packed_store)) {
@@ -988,6 +1001,7 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 if (ptr_info.packed_offset.host_size > 0 and ptr_info.flags.vector_index == .none) {
                     continue :inst l.replaceInst(inst, .block, try l.packedStoreBlockPayload(inst));
                 }
+                l.proven.store(bin_op.lhs);
             },
             .unreach,
             .optional_payload,
@@ -2408,7 +2422,7 @@ fn safeIntcastBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!?Air.I
     const operand_info = operand_scalar_ty.intInfo(zcu);
     const dest_info = dest_scalar_ty.intInfo(zcu);
 
-    const have_min_check, const have_max_check = c: {
+    var have_min_check, var have_max_check = c: {
         const dest_pos_bits = dest_info.bits - @intFromBool(dest_info.signedness == .signed);
         const operand_pos_bits = operand_info.bits - @intFromBool(operand_info.signedness == .signed);
         const dest_allows_neg = dest_info.signedness == .signed and dest_info.bits > 0;
@@ -2418,6 +2432,19 @@ fn safeIntcastBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!?Air.I
             dest_pos_bits < operand_pos_bits,
         };
     };
+
+    if (l.features.has(.remove_proven_checks) and !is_vector and l.proven.len > 0) {
+        const dest_int_ty = if (dest_is_enum) dest_ty.backingIntType(zcu) else dest_ty;
+        const air = l.getTmpAir();
+        if (have_min_check) {
+            const min: Air.Inst.Ref = .fromValue(try dest_int_ty.minInt(pt, operand_ty));
+            have_min_check = !l.proven.isInRange(&air, zcu, operand_ref, .min, min);
+        }
+        if (have_max_check) {
+            const max: Air.Inst.Ref = .fromValue(try dest_int_ty.maxInt(pt, operand_ty));
+            have_max_check = !l.proven.isInRange(&air, zcu, operand_ref, .max, max);
+        }
+    }
 
     if (!have_enum_value_check and !have_min_check and !have_max_check) {
         return null;

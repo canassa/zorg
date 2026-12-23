@@ -138,6 +138,9 @@
         .auto_inline = .{
             .path = "auto_inline",
         },
+        .linked_object_unwind = .{
+            .path = "linked_object_unwind",
+        },
         .loop_alignment = .{
             .path = "loop_alignment",
         },

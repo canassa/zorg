@@ -29,6 +29,7 @@ test {
     _ = @import("behavior/promoted_locals.zig");
     _ = @import("behavior/error_union_registers.zig");
     _ = @import("behavior/comptime_memory.zig");
+    _ = @import("behavior/condition_blocks.zig");
     _ = @import("behavior/const_slice_child.zig");
     _ = @import("behavior/decl_literals.zig");
     _ = @import("behavior/decltest.zig");

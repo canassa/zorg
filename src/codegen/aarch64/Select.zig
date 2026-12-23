@@ -8129,7 +8129,7 @@ fn selectIntCastSafe(isel: *Select, inst: Air.Inst.Index, air_tag: Air.Inst.Tag)
                 if (dst_int_info.bits <= 32 and src_int_info.bits <= 32)
                     try isel.moveInt32(dst_ra, src_mat.ra)
                 else
-                    try isel.emit(if (can_be_negative and dst_active_bits > 32 and src_active_bits <= 32)
+                    try isel.emit(if (can_be_negative and src_int_info.bits <= 32)
                         .sbfm(dst_ra.x(), src_mat.ra.x(), .{
                             .N = .doubleword,
                             .immr = 0,

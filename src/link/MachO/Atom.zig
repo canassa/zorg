@@ -733,6 +733,7 @@ fn resolveRelocInner(
             assert(rel.meta.length == 2);
             assert(rel.meta.pcrel);
             if (rel.getTargetSymbol(self, macho_file).getSectionFlags().has_got) {
+                x86_64.unrelax(code[rel_offset - 2 ..]);
                 try writer.writeInt(i32, @intCast(G + A - P), .little);
             } else {
                 try x86_64.relaxGotLoad(self, code[rel_offset - 3 ..], rel, macho_file);
@@ -747,6 +748,7 @@ fn resolveRelocInner(
             const sym = rel.getTargetSymbol(self, macho_file);
             if (sym.getSectionFlags().tlv_ptr) {
                 const S_: i64 = @intCast(sym.getTlvPtrAddress(macho_file));
+                x86_64.unrelax(code[rel_offset - 2 ..]);
                 try writer.writeInt(i32, @intCast(S_ + A - P), .little);
             } else {
                 try x86_64.relaxTlv(code[rel_offset - 3 ..], t);
@@ -862,6 +864,7 @@ const x86_64 = struct {
                 relocs_log.debug("    relaxing {f} => {f}", .{ old_inst.encoding, inst.encoding });
                 encode(&.{inst}, code) catch return error.RelaxFail;
             },
+            .lea => {}, // relaxed by an earlier `flush`
             else => |x| {
                 var err = try diags.addErrorWithNotes(2);
                 try err.addMsg("{s}: 0x{x}: 0x{x}: failed to relax relocation of type {f}", .{
@@ -886,8 +889,16 @@ const x86_64 = struct {
                 relocs_log.debug("    relaxing {f} => {f}", .{ old_inst.encoding, inst.encoding });
                 encode(&.{inst}, code) catch return error.RelaxFail;
             },
+            .lea => {}, // relaxed by an earlier `flush`
             else => return error.RelaxFail,
         }
+    }
+
+    /// The code of the Zig object is read back from the output file, where an earlier `flush` may have
+    /// relaxed a load through the GOT or a TLV pointer which is needed now.
+    fn unrelax(code: []u8) void {
+        const mov: u8, const lea: u8 = .{ 0x8b, 0x8d };
+        if (code[0] == lea) code[0] = mov;
     }
 
     fn disassemble(code: []const u8) ?Instruction {

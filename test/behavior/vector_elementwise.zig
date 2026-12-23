@@ -59,6 +59,7 @@ fn testShifts(comptime T: type, comptime len: usize) !void {
 }
 
 test "shift all elements by a constant" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: vectors of these types as arguments
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64, u24, i5 }) |T| {
         // LLVM gives wrong results, and reports overflows that there are not.
         if (builtin.zig_backend == .stage2_llvm and T == u24) continue; // TODO
@@ -116,6 +117,7 @@ fn testVariableShifts(comptime T: type, comptime len: usize) !void {
 }
 
 test "shift each element by its own amount" {
+    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .aarch64) return error.SkipZigTest; // TODO: LLVM gives wrong results in Debug
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64 }) |T| {
         inline for (.{ 1, 2, 3, 4, 8, 16 }) |len| try testVariableShifts(T, len);
     }
@@ -186,6 +188,8 @@ fn testCompare(comptime T: type, comptime len: usize) !void {
 }
 
 test "compare all elements" {
+    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .aarch64) return error.SkipZigTest; // TODO: LLVM gives wrong results in Debug
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: vectors of these types as arguments
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64, u7, i24, f32, f64 }) |T| {
         inline for (.{ 1, 2, 3, 4, 8, 16, 32 }) |len| try testCompare(T, len);
     }

@@ -115,6 +115,11 @@ fn testLengths(comptime T: type) !void {
     inline for (1..max_len + 1) |len| {
         // With LLVM all but one of 24 elements of these types are wrong after the conversion.
         if (builtin.zig_backend == .stage2_llvm and len == 24 and (T == u7 or T == u65)) continue; // TODO
+        // LLVM crashes when a function returns a vector of one u1 with AVX-512, or on aarch64 a vector of
+        // pointers with an even length that is not a power of two.
+        if (builtin.zig_backend == .stage2_llvm and len == 1 and T == u1) continue; // TODO
+        if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .aarch64 and (T == *u8 or T == ?*u8) and
+            len % 2 == 0 and !comptime std.math.isPowerOfTwo(len)) continue; // TODO
         try Convert(T, len).check(memory[0..page]);
     }
 }
@@ -136,10 +141,12 @@ test "pointer elements" {
 }
 
 test "bool elements" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: vectors of these types as arguments
     try testLengths(bool);
 }
 
 test "elements with padding" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: vectors of these types as arguments
     inline for (.{ u1, u7, i24, u65, f80 }) |T| try testLengths(T);
 }
 

@@ -3780,6 +3780,10 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
 
+    // All exports are checked again below. An export can collide or not without a change to its unit.
+    for (zcu.failed_exports.values()) |msg| msg.destroy(gpa);
+    zcu.failed_exports.clearRetainingCapacity();
+
     if (zcu.single_exports.count() == 0 and zcu.multi_exports.count() == 0) {
         // We can avoid a call to `resolveReferences` in this case.
         return;

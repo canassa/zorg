@@ -2458,8 +2458,27 @@ pub fn ensureTotalCapacityPrecise(mf: *MappedFile, new_capacity: usize) Error!vo
         unmap(mf);
     }
 
+    try mf.map(aligned_capacity, .{ .populate = true });
+}
+
+/// Maps `file`, the output file of an earlier update, after `unmap`. An update writes to few of its
+/// pages, so they are not prefaulted: for a file of hundreds of megabytes that would take most of the
+/// time of a small update.
+pub fn remap(mf: *MappedFile, file: Io.File) Error!void {
+    assert(mf.memory_map.memory.len == 0);
+    mf.memory_map.file = file;
+    const size: usize = @intCast(mf.nodes.items[0].location().resolve(mf)[1]);
+    const capacity = mf.flags.block_size.forward(size +| size / growth_factor);
+    try mf.map(@intCast(capacity), .{ .populate = false });
+}
+
+fn map(mf: *MappedFile, len: usize, options: struct { populate: bool }) Error!void {
+    const io = mf.io;
     const file = mf.memory_map.file;
-    mf.memory_map = Io.File.MemoryMap.create(io, file, .{ .len = aligned_capacity }) catch |err| {
+    mf.memory_map = Io.File.MemoryMap.create(io, file, .{
+        .len = len,
+        .populate = options.populate,
+    }) catch |err| {
         mf.io_err = switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             error.WouldBlock => error.Unexpected, // file was not opened as non-blocking

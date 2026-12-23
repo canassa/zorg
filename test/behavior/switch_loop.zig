@@ -847,3 +847,79 @@ test "switch loop on the results of operations on wide integers" {
         }
     }
 }
+
+test "switch loop with a jump table and calls in the prongs" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        noinline fn next(x: u64) u64 {
+            return x +% 1;
+        }
+        // The values are in registers at the head of the loop, and on the stack after a call.
+        noinline fn run(comptime T: type, comptime base: T, first: T, n: u64) u64 {
+            const a = next(n);
+            const b = next(a);
+            const c = next(b);
+            const d = next(c);
+            const e = next(d);
+            const f = next(e);
+            const g = next(f);
+            const h = next(g);
+            const i = next(h);
+            const j = next(i);
+            const k = next(j);
+            const l = next(k);
+            var left: u32 = 6;
+            const last = sw: switch (first) {
+                base => {
+                    left -= 1;
+                    if (next(left) == 1) break :sw a;
+                    continue :sw base + 3;
+                },
+                base + 1 => {
+                    left -= 1;
+                    if (next(left) == 1) break :sw b;
+                    continue :sw base + 2;
+                },
+                base + 2 => {
+                    left -= 1;
+                    if (next(left) == 1) break :sw c;
+                    continue :sw base + 4;
+                },
+                base + 3 => {
+                    left -= 1;
+                    if (next(left) == 1) break :sw d;
+                    continue :sw base + 1;
+                },
+                else => {
+                    left -= 1;
+                    if (next(left) == 1) break :sw e;
+                    continue :sw base;
+                },
+            };
+            return last + 100 * (a + b + c + d + e + f + g + h + i + j + k + l);
+        }
+        fn check(comptime T: type, comptime base: T) !void {
+            // 0, 3, 1, 2, 4, 0
+            try expect(run(T, base, base, 0) == 1 + 100 * 78);
+            // 1, 2, 4, 0, 3, 1
+            try expect(run(T, base, base + 1, 0) == 2 + 100 * 78);
+            // 4, 0, 3, 1, 2, 4
+            try expect(run(T, base, base + 4, 0) == 5 + 100 * 78);
+        }
+    };
+    try S.check(u8, 200);
+    try S.check(i32, -2);
+    try S.check(u32, 0xffff_0000);
+    try S.check(u40, 0);
+    try S.check(i48, -3);
+    try S.check(u64, 0);
+    try S.check(u64, 0x12_3456_7890);
+    try S.check(i64, -0x12_3456_7890);
+    try S.check(u128, 0);
+    try S.check(u128, 1 << 100);
+    try S.check(i100, -(1 << 80));
+    try S.check(u200, 1 << 150);
+}

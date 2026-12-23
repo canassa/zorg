@@ -178269,6 +178269,10 @@ fn lowerSwitchBr(
 
         var min_space: Value.BigIntSpace = undefined;
         const min_bigint = min.?.toBigInt(&min_space, zcu);
+        // `airSwitchDispatch` has the registers of the head of the loop when it calculates the index, so it must
+        // not need another one: for a constant that is no immediate, for a mask, or to compare a wide integer.
+        if (is_loop and condition_bits > 32 and
+            (condition_bits != 64 or !min_bigint.fitsInTwosComp(.signed, 32))) break :table;
         var max_space: Value.BigIntSpace = undefined;
         const max_bigint = max.?.toBigInt(&max_space, zcu);
         const limbs = try allocator.alloc(

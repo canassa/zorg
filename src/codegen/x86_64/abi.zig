@@ -593,7 +593,8 @@ pub fn getCAbiSseReturnRegs(cc: std.lang.CallingConvention.Tag) []const Register
 pub fn getCAbiLinkerScratchReg(cc: std.lang.CallingConvention.Tag) Register {
     return switch (cc) {
         .auto => zigcc.int_return_regs[zigcc.int_return_regs.len - 1],
-        .x86_64_sysv => SysV.c_abi_int_return_regs[0],
+        // Not rax: a variadic function receives the number of its vector registers in al.
+        .x86_64_sysv => .r11,
         .x86_64_win => Win64.c_abi_int_return_regs[0],
         else => unreachable,
     };

@@ -376,3 +376,57 @@ test "overflowed frame varargs" {
     S.foo(&actual, 2, 3, 4, 5, 6, 7, @as(u64, 100), @as(u64, 200), @as(u64, 300));
     try std.testing.expectEqualSlices(u64, &.{ 100, 200, 300 }, &actual);
 }
+
+test "vector register count of variadic functions on x86_64" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.zig_backend != .stage2_x86_64 and builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
+
+    const S = struct {
+        const Big = extern struct { sum: f64, a: f64, b: f64, c: f64 };
+
+        inline fn sumList(ap: *std.lang.VaList, n: c_int) f64 {
+            var total: f64 = 0;
+            for (0..@intCast(n)) |_| total += @cVaArg(ap, f64);
+            return total;
+        }
+        // The low byte of the address is 0, which al must not be.
+        fn sum(n: c_int, ...) align(256) callconv(.c) f64 {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            return sumList(&ap, n);
+        }
+        fn sumBig(n: c_int, ...) align(256) callconv(.c) Big {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            return .{ .sum = sumList(&ap, n), .a = 1, .b = 2, .c = 3 };
+        }
+        fn LargeFrame(comptime size: usize) type {
+            return struct {
+                fn sum(n: c_int, ...) callconv(.c) f64 {
+                    var buf: [size]u8 = undefined;
+                    const ptr: *volatile [size]u8 = &buf;
+                    ptr[0] = 1;
+                    var ap = @cVaStart();
+                    defer @cVaEnd(&ap);
+                    return sumList(&ap, n) * @as(f64, @floatFromInt(ptr[0]));
+                }
+            };
+        }
+        noinline fn throughPointer(f: *const fn (c_int, ...) callconv(.c) f64) f64 {
+            return f(3, @as(f64, 1.5), @as(f64, 2.5), @as(f64, 3.0));
+        }
+        noinline fn resultInMemory(f: *const fn (c_int, ...) callconv(.c) Big, depth: u32) bool {
+            // Other low bytes of the address of the result.
+            var pad: [16]u8 align(16) = undefined;
+            const ptr: *volatile [16]u8 = &pad;
+            ptr[0] = @truncate(depth);
+            const direct = sumBig(3, @as(f64, 1.5), @as(f64, 2.5), @as(f64, 3.0));
+            const indirect = f(3, @as(f64, 1.5), @as(f64, 2.5), @as(f64, 3.0));
+            if (direct.sum != 7 or indirect.sum != 7 or indirect.c != 3) return false;
+            return depth == 0 or (resultInMemory(f, depth - 1) and ptr[0] == @as(u8, @truncate(depth)));
+        }
+    };
+    try expect(S.throughPointer(&S.sum) == 7);
+    try expect(S.resultInMemory(&S.sumBig, 20));
+    inline for (0..16) |i| try expect(S.throughPointer(&S.LargeFrame(200000 + 16 * i).sum) == 7);
+}

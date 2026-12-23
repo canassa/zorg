@@ -178646,6 +178646,9 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     try arg_map.ensureTotalCapacity(@intCast(outputs.len + inputs.len));
     defer arg_map.deinit();
 
+    // Operands which can be in any register of a class must not get one of these.
+    const named_regs = try self.asmNamedRegs(unwrapped_asm);
+
     var it = unwrapped_asm.iterateOutputs();
     while (it.next()) |out| {
         const maybe_inst: ?Air.Inst.Index = switch (out.operand) {
@@ -178673,12 +178676,12 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
             const arg_maybe_reg: ?Register = if (std.mem.eql(u8, rest, "r") or
                 std.mem.eql(u8, rest, "f") or std.mem.eql(u8, rest, "x"))
                 registerAlias(
-                    self.register_manager.tryAllocReg(maybe_inst, switch (rest[0]) {
+                    try self.asmAllocReg(switch (rest[0]) {
                         'r' => abi.RegisterClass.gp,
                         'f' => abi.RegisterClass.x87,
                         'x' => abi.RegisterClass.sse,
                         else => unreachable,
-                    }) orelse return self.fail("ran out of registers lowering inline asm", .{}),
+                    }, named_regs),
                     @intCast(ty.abiSize(zcu)),
                 )
             else if (std.mem.eql(u8, rest, "m"))
@@ -178689,11 +178692,10 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
             else if (std.mem.eql(u8, rest, "g") or
                 std.mem.eql(u8, rest, "rm") or std.mem.eql(u8, rest, "mr") or
                 std.mem.eql(u8, rest, "r,m") or std.mem.eql(u8, rest, "m,r"))
-                self.register_manager.tryAllocReg(maybe_inst, abi.RegisterClass.gp) orelse
-                    if (out.operand != .none)
-                        null
-                    else
-                        return self.fail("ran out of registers lowering inline asm", .{})
+                if (out.operand != .none)
+                    self.register_manager.tryAllocReg(null, abi.RegisterClass.gp.differenceWith(named_regs))
+                else
+                    try self.asmAllocReg(abi.RegisterClass.gp, named_regs)
             else if (std.mem.startsWith(u8, rest, "{") and std.mem.endsWith(u8, rest, "}"))
                 parseRegName(rest["{".len .. rest.len - "}".len]) orelse
                     return self.fail("invalid register constraint: '{s}'", .{out.constraint})
@@ -178709,15 +178711,18 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                 switch (ptr_mcv) {
                     .immediate => |addr| if (std.math.cast(i32, @as(i64, @bitCast(addr)))) |_|
                         break :arg ptr_mcv.deref(),
-                    .register, .register_offset, .lea_frame => break :arg ptr_mcv.deref(),
+                    .register, .register_offset, .lea_frame => break :arg try self.asmMemoryOperand(ptr_mcv.deref(), named_regs),
                     else => {},
                 }
-                break :arg .{ .indirect = .{ .reg = try self.copyToTmpRegister(.usize, ptr_mcv) } };
+                const addr_reg = try self.asmAllocReg(abi.RegisterClass.gp, named_regs);
+                try self.genSetReg(addr_reg, .usize, ptr_mcv, .{});
+                break :arg .{ .indirect = .{ .reg = addr_reg } };
             };
         };
         if (arg_mcv.getReg()) |reg| if (RegisterManager.indexOfRegIntoTracked(reg)) |tracked_index| {
-            try self.register_manager.getRegIndex(tracked_index, maybe_inst);
-            _ = self.register_manager.lockRegIndexAssumeUnused(tracked_index);
+            // Several outputs can have the same register, for example `al` and `ah`, or one address.
+            if (arg_mcv == .register) try self.register_manager.getRegIndex(tracked_index, maybe_inst);
+            _ = self.register_manager.lockRegIndex(tracked_index);
         };
         if (!std.mem.eql(u8, out.name, "_"))
             arg_map.putAssumeCapacityNoClobber(out.name, @intCast(args_len));
@@ -178740,20 +178745,12 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                 'x' => abi.RegisterClass.sse,
                 else => unreachable,
             };
-            if (input_mcv.isRegister()) {
-                const reg = input_mcv.getReg().?;
-                if (rc.isSet(RegisterManager.indexOfRegIntoTracked(reg).?)) {
-                    const alias = registerAlias(reg, @intCast(ty.abiSize(zcu)));
-                    break :arg switch (input_mcv) {
-                        else => unreachable,
-                        .register => .{ .register = alias },
-                        .register_offset => |reg_off| .{
-                            .register_offset = .{ .reg = alias, .off = reg_off.off },
-                        },
-                    };
-                }
+            switch (input_mcv) {
+                .register => |reg| if (rc.differenceWith(named_regs).isSet(RegisterManager.indexOfRegIntoTracked(reg).?))
+                    break :arg .{ .register = registerAlias(reg, @intCast(ty.abiSize(zcu))) },
+                else => {},
             }
-            const reg = try self.register_manager.allocReg(null, rc);
+            const reg = try self.asmAllocReg(rc, named_regs);
             try self.genSetReg(reg, ty, input_mcv, .{});
             break :arg .{ .register = registerAlias(reg, @intCast(ty.abiSize(zcu))) };
         } else if (std.mem.eql(u8, in.constraint, "i") or std.mem.eql(u8, in.constraint, "n"))
@@ -178767,7 +178764,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
             switch (input_mcv) {
                 .memory => |addr| if (std.math.cast(i32, @as(i64, @bitCast(addr)))) |_|
                     break :arg input_mcv,
-                .indirect, .load_frame => break :arg input_mcv,
+                .indirect, .load_frame => break :arg try self.asmMemoryOperand(input_mcv, named_regs),
                 .load_nav, .load_uav, .load_lazy_sym, .load_extern_func => {},
                 else => {
                     const temp_mcv = try self.allocTempRegOrMem(ty, false);
@@ -178775,7 +178772,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                     break :arg temp_mcv;
                 },
             }
-            const addr_reg = self.register_manager.tryAllocReg(null, abi.RegisterClass.gp) orelse {
+            const addr_reg = self.register_manager.tryAllocReg(null, abi.RegisterClass.gp.differenceWith(named_regs)) orelse {
                 const temp_mcv = try self.allocTempRegOrMem(ty, false);
                 try self.genCopy(ty, temp_mcv, input_mcv, .{});
                 break :arg temp_mcv;
@@ -178787,17 +178784,18 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
             std.mem.eql(u8, in.constraint, "r,m") or std.mem.eql(u8, in.constraint, "m,r"))
         arg: {
             switch (input_mcv) {
-                .register, .indirect, .load_frame => break :arg input_mcv,
+                .register => |reg| if (!asmIsNamed(reg, named_regs)) break :arg input_mcv,
+                .indirect, .load_frame => break :arg try self.asmMemoryOperand(input_mcv, named_regs),
                 .memory => |addr| if (std.math.cast(i32, @as(i64, @bitCast(addr)))) |_|
                     break :arg input_mcv,
                 else => {},
             }
-            const temp_mcv = try self.allocTempRegOrMem(ty, true);
-            try self.genCopy(ty, temp_mcv, input_mcv, .{});
-            break :arg temp_mcv;
-        } else if (std.mem.eql(u8, in.constraint, "X"))
-            input_mcv
-        else if (std.mem.startsWith(u8, in.constraint, "{") and std.mem.endsWith(u8, in.constraint, "}")) arg: {
+            break :arg try self.asmCopyOperand(ty, input_mcv, named_regs);
+        } else if (std.mem.eql(u8, in.constraint, "X")) switch (input_mcv) {
+            .register => |reg| if (asmIsNamed(reg, named_regs)) try self.asmCopyOperand(ty, input_mcv, named_regs) else input_mcv,
+            .indirect => try self.asmMemoryOperand(input_mcv, named_regs),
+            else => input_mcv,
+        } else if (std.mem.startsWith(u8, in.constraint, "{") and std.mem.endsWith(u8, in.constraint, "}")) arg: {
             const reg = parseRegName(in.constraint["{".len .. in.constraint.len - "}".len]) orelse
                 return self.fail("invalid register constraint: '{s}'", .{in.constraint});
             try self.register_manager.getReg(reg, null);
@@ -178819,11 +178817,16 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     }
     assert(args_len == args.len);
 
+    // Any instruction in here can write these.
+    try self.spillEflagsIfOccupied();
+
     const ip = &zcu.intern_pool;
     const clobbers_val: Value = .fromInterned(unwrapped_asm.clobbers);
     const clobbers_ty = clobbers_val.typeOf(zcu);
     var clobbers_bigint_buf: Value.BigIntSpace = undefined;
     const clobbers_bigint = clobbers_val.toBigInt(&clobbers_bigint_buf, zcu);
+    var clobbered_regs: abi.RegisterManager.RegisterBitSet = .empty;
+    defer self.asmUnlockRegs(&clobbered_regs);
     for (0..clobbers_ty.structFieldCount(zcu)) |field_index| {
         assert(clobbers_ty.fieldType(field_index, zcu).toIntern() == .bool_type);
         const limb_bits = @bitSizeOf(std.math.big.Limb);
@@ -178847,10 +178850,15 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
             std.mem.eql(u8, clobber, "eflags") or
             std.mem.eql(u8, clobber, "rflags"))
         {
-            try self.spillEflagsIfOccupied();
+            // done above
         } else {
-            try self.register_manager.getReg(parseRegName(clobber) orelse
-                return self.fail("invalid clobber: '{s}'", .{clobber}), null);
+            const reg = parseRegName(clobber) orelse return self.fail("invalid clobber: '{s}'", .{clobber});
+            const tracked_index = RegisterManager.indexOfRegIntoTracked(reg) orelse continue;
+            // An operand which has the same name owns it already.
+            // The lock also keeps temporary values out, which some operands need between the instructions.
+            if (self.register_manager.lockRegIndex(tracked_index) == null) continue;
+            clobbered_regs.set(tracked_index);
+            try self.register_manager.getRegIndex(tracked_index, null);
         }
     }
 
@@ -179351,6 +179359,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     while (label_it.next()) |label| if (label.value_ptr.pending_relocs.items.len > 0)
         return self.fail("undefined label: '{s}'", .{label.key_ptr.*});
 
+    self.asmUnlockRegs(&clobbered_regs);
     it = unwrapped_asm.iterateOutputs();
     while (it.next()) |out| {
         const arg_mcv = args[it.current - 1];
@@ -179378,6 +179387,88 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
     for (outputs) |output| if (output != .none) try self.feed(&bt, output);
     for (inputs) |input| try self.feed(&bt, input);
     return self.finishAirResult(inst, result);
+}
+
+/// All registers which an operand or a clobber of `unwrapped_asm` names.
+fn asmNamedRegs(self: *CodeGen, unwrapped_asm: Air.UnwrappedAsm) !abi.RegisterManager.RegisterBitSet {
+    const zcu = self.pt.zcu;
+    var named_regs: abi.RegisterManager.RegisterBitSet = .empty;
+    const add = struct {
+        fn add(regs: *abi.RegisterManager.RegisterBitSet, constraint: []const u8) void {
+            const start = std.mem.findScalar(u8, constraint, '{') orelse return;
+            if (!std.mem.endsWith(u8, constraint, "}")) return;
+            const reg = parseRegName(constraint[start + 1 .. constraint.len - 1]) orelse return;
+            regs.set(RegisterManager.indexOfRegIntoTracked(reg) orelse return);
+        }
+    }.add;
+    var it = unwrapped_asm.iterateOutputs();
+    while (it.next()) |out| add(&named_regs, out.constraint);
+    it = unwrapped_asm.iterateInputs();
+    while (it.next()) |in| add(&named_regs, in.constraint);
+
+    const clobbers_val: Value = .fromInterned(unwrapped_asm.clobbers);
+    const clobbers_ty = clobbers_val.typeOf(zcu);
+    var bigint_buf: Value.BigIntSpace = undefined;
+    const clobbers = clobbers_val.toBigInt(&bigint_buf, zcu);
+    const limb_bits = @bitSizeOf(std.math.big.Limb);
+    for (0..clobbers_ty.structFieldCount(zcu)) |field_index| {
+        if (field_index / limb_bits >= clobbers.limbs.len) break;
+        if (@as(u1, @truncate(clobbers.limbs[field_index / limb_bits] >> @intCast(field_index % limb_bits))) == 0) continue;
+        const name = clobbers_ty.structFieldName(field_index, zcu).toSlice(&zcu.intern_pool).?;
+        const reg = parseRegName(name) orelse continue;
+        named_regs.set(RegisterManager.indexOfRegIntoTracked(reg) orelse continue);
+    }
+    return named_regs;
+}
+
+fn asmIsNamed(reg: Register, named_regs: abi.RegisterManager.RegisterBitSet) bool {
+    return named_regs.isSet(RegisterManager.indexOfRegIntoTracked(reg) orelse return false);
+}
+
+fn asmAllocReg(
+    self: *CodeGen,
+    class: abi.RegisterManager.RegisterBitSet,
+    named_regs: abi.RegisterManager.RegisterBitSet,
+) !Register {
+    return self.register_manager.allocReg(null, class.differenceWith(named_regs)) catch |err| switch (err) {
+        error.OutOfRegisters => self.fail("ran out of registers lowering inline asm", .{}),
+        else => |e| e,
+    };
+}
+
+/// Moves the address of a memory operand if it is in a register that the assembly can write first.
+fn asmMemoryOperand(self: *CodeGen, mcv: MCValue, named_regs: abi.RegisterManager.RegisterBitSet) !MCValue {
+    switch (mcv) {
+        .indirect => |reg_off| {
+            if (!asmIsNamed(reg_off.reg, named_regs)) return mcv;
+            const addr_reg = try self.asmAllocReg(abi.RegisterClass.gp, named_regs);
+            try self.genSetReg(addr_reg, .usize, .{ .register = reg_off.reg.to64() }, .{});
+            return .{ .indirect = .{ .reg = addr_reg, .off = reg_off.off } };
+        },
+        else => return mcv,
+    }
+}
+
+/// For a constraint that allows registers and memory.
+fn asmCopyOperand(self: *CodeGen, ty: Type, mcv: MCValue, named_regs: abi.RegisterManager.RegisterBitSet) !MCValue {
+    const abi_size: u32 = @intCast(ty.abiSize(self.pt.zcu));
+    if (std.math.isPowerOfTwo(abi_size) and abi_size <= 8) {
+        const class = self.regSetForType(ty).differenceWith(named_regs);
+        if (self.register_manager.tryAllocReg(null, class)) |reg| {
+            const alias = registerAlias(reg, abi_size);
+            try self.genSetReg(alias, ty, mcv, .{});
+            return .{ .register = alias };
+        }
+    }
+    const temp_mcv = try self.allocTempRegOrMem(ty, false);
+    try self.genCopy(ty, temp_mcv, mcv, .{});
+    return temp_mcv;
+}
+
+fn asmUnlockRegs(self: *CodeGen, regs: *abi.RegisterManager.RegisterBitSet) void {
+    var it = regs.iterator(.{});
+    while (it.next()) |tracked_index| self.register_manager.unlockReg(.{ .tracked_index = @intCast(tracked_index) });
+    regs.* = .empty;
 }
 
 const MoveStrategy = union(enum) {

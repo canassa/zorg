@@ -178560,15 +178560,20 @@ fn airSwitchDispatch(self: *CodeGen, inst: Air.Inst.Index) !void {
             },
         }
         {
+            // The same as in `lowerSwitchBr`: the index is unsigned, and fits in the low part of a wide condition.
+            const index_ty: Type = if (unsigned_condition_ty.intInfo(self.pt.zcu).bits <= self.target.ptrBitWidth())
+                unsigned_condition_ty
+            else
+                .usize;
             const condition_index_reg = if (condition_mcv.isRegister()) condition_mcv.getReg().? else cond: {
                 const condition_index_reg =
                     RegisterManager.regAtTrackedIndex(@intCast(loop_data.state.free_registers.findFirstSet().?));
-                try self.genSetReg(condition_index_reg, condition_ty, condition_mcv, .{});
+                try self.genSetReg(condition_index_reg, index_ty, condition_mcv, .{});
                 break :cond condition_index_reg;
             };
             const condition_index_lock = self.register_manager.lockReg(condition_index_reg);
             defer if (condition_index_lock) |lock| self.register_manager.unlockReg(lock);
-            try self.truncateRegister(condition_ty, condition_index_reg);
+            try self.truncateRegister(index_ty, condition_index_reg);
             const ptr_size = @divExact(self.target.ptrBitWidth(), 8);
             try self.asmMemory(.{ ._mp, .j }, .{
                 .base = .table,

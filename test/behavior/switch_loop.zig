@@ -256,7 +256,6 @@ test "switch loop on non-exhaustive enum" {
 }
 
 test "switch loop with discarded tag capture" {
-
     const S = struct {
         const U = union(enum) {
             a: u32,
@@ -724,4 +723,91 @@ test "dense labeled switch dispatch on bytes and enum states" {
     try expect(tokens.spaces == 19);
     try expect(tokens.other == 4);
     try expect(std.meta.eql(S.countTokens(""), Counts{}));
+}
+
+fn expectSwitchLoop(comptime T: type, comptime base: comptime_int) !void {
+    const S = struct {
+        noinline fn withElse(first: T) u32 {
+            var count: u32 = 0;
+            return state: switch (first) {
+                base => {
+                    count += 1;
+                    continue :state base + 1;
+                },
+                base + 1 => {
+                    count += 10;
+                    continue :state base + 4;
+                },
+                base + 4 => {
+                    count += 100;
+                    continue :state base + 5;
+                },
+                base + 5 => {
+                    count += 1000;
+                    continue :state base + 7;
+                },
+                base + 7 => {
+                    count += 10000;
+                    continue :state base + 3;
+                },
+                else => |value| count + @as(u32, if (value == base + 3) 100000 else 7),
+            };
+        }
+        /// The next value is only known at runtime.
+        noinline fn runtime(values: []const T) u32 {
+            var i: usize = 0;
+            var count: u32 = 0;
+            return state: switch (values[0]) {
+                base, base + 2 => {
+                    count += 1;
+                    i += 1;
+                    continue :state values[i];
+                },
+                base + 1, base + 6 => {
+                    count += 10;
+                    i += 1;
+                    continue :state values[i];
+                },
+                base + 5 => {
+                    count += 100;
+                    i += 1;
+                    continue :state values[i];
+                },
+                base + 7 => count,
+                else => {
+                    count += 1000;
+                    i += 1;
+                    continue :state values[i];
+                },
+            };
+        }
+    };
+    var first: T = base;
+    _ = &first;
+    try expect(S.withElse(first) == 111111);
+    const min = std.math.minInt(T);
+    const max = std.math.maxInt(T);
+    try expect(S.runtime(&.{ base, base + 6, base + 5, base + 3, base + 1, base + 2, base + 5, base + 7 }) == 1222);
+    if (base != min and base + 7 != max) {
+        try expect(S.runtime(&.{ base + 6, min, max, base - 1, base + 8, base, base + 7 }) == 4011);
+    }
+}
+
+test "switch loop on signed and wide integers" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    try expectSwitchLoop(u3, 0);
+    try expectSwitchLoop(i3, -4);
+    try expectSwitchLoop(i4, -4);
+    try expectSwitchLoop(i8, -128);
+    try expectSwitchLoop(i8, 120);
+    try expectSwitchLoop(u9, 500);
+    try expectSwitchLoop(i32, -3);
+    try expectSwitchLoop(i64, std.math.minInt(i64));
+    try expectSwitchLoop(u64, std.math.maxInt(u64) - 7);
+    try expectSwitchLoop(u65, 1);
+    try expectSwitchLoop(u65, (1 << 65) - 8);
+    try expectSwitchLoop(i100, -3);
+    try expectSwitchLoop(u128, (1 << 64) - 2);
+    try expectSwitchLoop(i200, -1);
 }

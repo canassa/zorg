@@ -182210,7 +182210,10 @@ fn airAtomicLoad(self: *CodeGen, inst: Air.Inst.Index) !void {
 
         const unused = self.liveness.isUnused(inst);
 
-        const dst_mcv: MCValue = if (unused)
+        const dst_mcv: MCValue = if (ptr_ty.childType(self.pt.zcu).abiSize(self.pt.zcu) > 8)
+            // It does not fit where the pointer is.
+            try self.allocRegOrMem(inst, false)
+        else if (unused)
             .{ .register = try self.register_manager.allocReg(null, self.regSetForType(ptr_ty.childType(self.pt.zcu))) }
         else if (self.reuseOperand(inst, atomic_load.ptr, 0, ptr_mcv))
             ptr_mcv

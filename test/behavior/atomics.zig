@@ -137,6 +137,48 @@ fn test_u128_cmpxchg() !void {
     try expect(x == 0);
 }
 
+test "128-bit atomic load" {
+    if (!supports_128_bit_atomics) return error.SkipZigTest;
+
+    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: no atomic loads of 16 bytes, as in Zig 0.17.1
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        noinline fn touch(x: *u64) void {
+            x.* += 1;
+        }
+        noinline fn load(ptr: *const u128) u128 {
+            return @atomicLoad(u128, ptr, .seq_cst);
+        }
+        // The call and the many values put the pointer on the stack.
+        noinline fn loadAfterCall(ptrs: *const [2]*const u128, words: *[8]u64) u128 {
+            const ptr = ptrs[0];
+            const a = words[0];
+            const b = words[1];
+            const c = words[2];
+            const d = words[3];
+            const e = words[4];
+            const f = words[5];
+            const g = words[6];
+            touch(&words[7]);
+            const x = @atomicLoad(u128, ptr, .seq_cst);
+            touch(&words[7]);
+            return x + a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + words[7];
+        }
+        noinline fn ignore(ptr: *const u128) void {
+            _ = @atomicLoad(u128, ptr, .seq_cst);
+        }
+    };
+    var x: u128 align(16) = 0x11112222333344445555666677778000;
+    _ = &x;
+    var words: [8]u64 = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    try expect(S.load(&x) == x);
+    try expect(S.loadAfterCall(&.{ &x, &x }, &words) == x + 140 + 10);
+    S.ignore(&x);
+}
+
 var a_global_variable = @as(u32, 1234);
 
 test "cmpxchg on a global variable" {

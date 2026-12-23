@@ -102,3 +102,23 @@ test "threadlocal variables are distinct in each thread" {
     }
     try expect(tls_initialized == 0xfedcba9876543210 and tls_zero == 999 and S.member().* == 99);
 }
+
+threadlocal var no_bits: void = {};
+threadlocal var no_bits_aligned: [0]u64 = .{};
+threadlocal var no_bits_struct: struct { only: enum { value } } = .{ .only = .value };
+
+test "threadlocal variables without runtime bits" {
+    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
+
+    const ptr = &no_bits;
+    ptr.* = {};
+    const aligned_ptr = &no_bits_aligned;
+    try expect(@intFromPtr(aligned_ptr) % @alignOf(u64) == 0);
+    try expect(aligned_ptr.len == 0);
+    const struct_ptr = &no_bits_struct;
+    try expect(struct_ptr.only == .value);
+}

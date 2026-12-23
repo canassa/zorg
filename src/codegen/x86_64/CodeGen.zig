@@ -173711,7 +173711,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             .runtime_nav_ptr => {
                 const ty_nav = air_datas[@backingInt(inst)].ty_nav;
                 const nav = ip.getNav(ty_nav.nav);
-                const is_threadlocal = zcu.comp.config.any_non_single_threaded and nav.resolved.?.@"threadlocal";
+                // A variable without runtime bits has no symbol.
+                const has_symbol = Type.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu) or nav.getExtern(ip) != null;
+                const is_threadlocal = has_symbol and zcu.comp.config.any_non_single_threaded and nav.resolved.?.@"threadlocal";
 
                 if (is_threadlocal) switch (cg.target.ofmt) {
                     .elf => if (cg.mod.pic) {
@@ -173745,7 +173747,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     else => unreachable,
                 };
 
-                var res = try cg.tempInit(ty_nav.ty, .{ .lea_nav = ty_nav.nav });
+                var res = try cg.tempInit(ty_nav.ty, if (has_symbol)
+                    .{ .lea_nav = ty_nav.nav }
+                else // the same address as in `codegen.lowerValue`
+                    .{ .immediate = zcu.navAlignment(ty_nav.nav).forward(@intCast((@as(u66, 1) << @intCast(cg.target.ptrBitWidth() + 1)) / 3)) });
                 if (is_threadlocal) while (try res.toRegClass(true, .general_purpose, cg)) {};
                 try res.finish(inst, &.{}, &.{}, cg);
             },

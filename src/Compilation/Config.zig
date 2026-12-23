@@ -356,6 +356,10 @@ pub fn resolve(options: Options) ResolveError!Config {
         // and not an object file or executable.
         if (!use_lib_llvm and options.emit_bin) break :b false;
 
+        // Updates of a Mach-O file need our own backend: the linker for it cannot take a new object
+        // file from LLVM on every update, and LLD does not support Mach-O.
+        if (options.incremental and options.have_zcu and target.ofmt == .macho) break :b false;
+
         // Prefer LLVM for release builds.
         if (root_optimize_mode != .debug) break :b true;
 
@@ -456,7 +460,8 @@ pub fn resolve(options: Options) ResolveError!Config {
 
         if (target_util.preferNewLinkerOverLld(target)) break :b true;
 
-        break :b options.incremental;
+        // MachO2 does not accept Zig code yet.
+        break :b options.incremental and target.ofmt != .macho;
     };
 
     const pie = b: {

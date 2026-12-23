@@ -4015,19 +4015,36 @@ fn updateConstIncompleteInner(
                     },
                     else => {
                         const zir = &zf.zir.?;
-                        const data = zir.instructions.items(.data)[@backingInt(src_inst.inst)].extended;
-                        const src_line, const src_column = src_loc: switch (data.opcode) {
+                        const inst = zir.instructions.get(@backingInt(src_inst.inst));
+                        const src_line, const src_column = src_loc: switch (inst.tag) {
                             else => unreachable,
-                            .struct_decl => {
-                                const decl = zir.getStructDecl(src_inst.inst);
-                                break :src_loc .{ decl.src_line, decl.src_column };
-                            },
-                            .reify_struct => {
+                            .struct_init, .struct_init_ref => {
                                 const decl = zir.extraData(
-                                    std.zig.Zir.Inst.ReifyStruct,
-                                    data.operand,
+                                    std.zig.Zir.Inst.StructInit,
+                                    inst.data.pl_node.payload_index,
                                 ).data;
                                 break :src_loc .{ decl.src_line, decl.src_column };
+                            },
+                            .struct_init_anon => {
+                                const decl = zir.extraData(
+                                    std.zig.Zir.Inst.StructInitAnon,
+                                    inst.data.pl_node.payload_index,
+                                ).data;
+                                break :src_loc .{ decl.src_line, decl.src_column };
+                            },
+                            .extended => switch (inst.data.extended.opcode) {
+                                else => unreachable,
+                                .struct_decl => {
+                                    const decl = zir.getStructDecl(src_inst.inst);
+                                    break :src_loc .{ decl.src_line, decl.src_column };
+                                },
+                                .reify_struct => {
+                                    const decl = zir.extraData(
+                                        std.zig.Zir.Inst.ReifyStruct,
+                                        inst.data.extended.operand,
+                                    ).data;
+                                    break :src_loc .{ decl.src_line, decl.src_column };
+                                },
                             },
                         };
                         break :container .{

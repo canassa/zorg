@@ -1,0 +1,84 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const Param = @import("param.zig").Param;
+
+fn callback(_: Param) u32 {
+    return 7;
+}
+const VTable = struct { callback: *const fn (Param) u32 };
+const vtable: VTable = .{ .callback = &callback };
+/// Only these refer to the function. They stay equal when `Param` changes.
+var current: *const VTable = &vtable;
+var direct: *const fn (Param) u32 = &callback;
+
+noinline fn read(ptr: anytype) @TypeOf(ptr.*) {
+    const v: *const volatile @TypeOf(ptr.*) = ptr;
+    return v.*;
+}
+
+pub fn main() !void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    const vt = read(&current);
+    const f = read(&direct);
+    if (@import("param.zig").at_runtime) {
+        try w.interface.print("{d} {d}\n", .{ vt.callback(undefined), f(undefined) });
+    } else {
+        try w.interface.print("comptime only: {any}\n", .{@intFromPtr(vt) != 0 and @intFromPtr(f) != 0});
+    }
+}
+#}
+
+#write param.zig {
+pub const Param = struct { x: comptime_int };
+pub const at_runtime = false;
+#}
+#update {
+initial version#}
+#check stdout {
+comptime only: true
+#}
+
+#write param.zig {
+pub const Param = struct { x: u8 };
+pub const at_runtime = true;
+#}
+#update {
+runtime parameter#}
+#check stdout {
+7 7
+#}
+
+#write param.zig {
+pub const Param = struct { x: [4]u64 };
+pub const at_runtime = true;
+#}
+#update {
+larger runtime parameter#}
+#check stdout {
+7 7
+#}
+
+#write param.zig {
+pub const Param = struct { x: comptime_int };
+pub const at_runtime = false;
+#}
+#update {
+comptime-only parameter#}
+#check stdout {
+comptime only: true
+#}
+
+#write param.zig {
+pub const Param = struct { x: u8 };
+pub const at_runtime = true;
+#}
+#update {
+runtime parameter again#}
+#check stdout {
+7 7
+#}

@@ -276,6 +276,9 @@ fn loadComptimePtrInner(
             {
                 return .runtime_load;
             }
+            // The result can contain or be derived from pointers to fields in this value, which do not
+            // change when only the offsets of the fields do.
+            try sema.declareValueLayoutDependencies(nav.resolved.?.value, src);
             break :val .{ .interned = nav.resolved.?.value };
         },
         .comptime_alloc => |alloc_index| sema.getComptimeAlloc(alloc_index).val,

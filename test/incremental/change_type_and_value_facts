@@ -512,7 +512,7 @@ pub fn go() void { _ = f(n) catch |e| switch (e) { error.One => p("one", .{}), e
 
 #write callconv.zig {
 const p = @import("main.zig").p;
-fn f(a: u64, b: u32, c: u8) callconv(.{ .x86_64_win = .{} }) u64 { return a * 100 + b * 10 + c; }
+fn f(a: u64, b: u32, c: u8) callconv(if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .auto) u64 { return a * 100 + b * 10 + c; }
 var fp: *const @TypeOf(f) = &f;
 pub fn go() void { var a: u64 = 1; a += 1; p("{d} {d}", .{f(a, 3, 4), fp(a, 5, 6)}); }
 #}
@@ -520,7 +520,7 @@ pub fn go() void { var a: u64 = 1; a += 1; p("{d} {d}", .{f(a, 3, 4), fp(a, 5, 6
 #write callconv_alias.zig {
 const std = @import("std");
 const p = @import("main.zig").p;
-const CC: std.lang.CallingConvention = .{ .x86_64_win = .{} };
+const CC: std.lang.CallingConvention = if (@import("builtin").cpu.arch == .x86_64) .{ .x86_64_win = .{} } else .auto;
 fn f(a: u64, b: u32, c: u8) callconv(CC) u64 { return a * 100 + b * 10 + c; }
 var fp: *const fn (u64, u32, u8) callconv(CC) u64 = &f;
 pub fn go() void { var a: u64 = 1; a += 1; p("{d} {d}", .{f(a, 3, 4), fp(a, 5, 6)}); }

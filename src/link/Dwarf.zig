@@ -445,8 +445,19 @@ pub const Section = struct {
         dwarf: *Dwarf,
         contents: []const u8,
     ) (UpdateError || Writer.Error)!void {
-        try sec.resizeEntry(unit, entry, dwarf, @intCast(contents.len));
         const unit_ptr = sec.getUnit(unit);
+        if (contents.len == 0 and unit_ptr.getEntry(entry).len > 0) {
+            // The line program of a function which became a constant, for example. The entry keeps
+            // its place, but has nothing but padding.
+            const padding: u8 = if (sec == &dwarf.debug_line.section)
+                DW.LNS.const_add_pc
+            else if (sec == &dwarf.debug_loclists.section)
+                DW.LLE.end_of_list
+            else
+                unreachable;
+            return sec.replaceEntry(unit, entry, dwarf, &.{padding});
+        }
+        try sec.resizeEntry(unit, entry, dwarf, @intCast(contents.len));
         try unit_ptr.getEntry(entry).replace(unit_ptr, sec, dwarf, contents);
     }
 
@@ -3222,20 +3233,14 @@ fn updateComptimeNavInner(dwarf: *Dwarf, pt: Zcu.PerThread, nav_index: InternPoo
 
     if (nav_gop.found_existing) {
         if (tag == .func) switch (try dwarf.debug_info.declAbbrevCode(unit, nav_gop.value_ptr.*)) {
-            else => unreachable,
-
             .decl_nullary_func,
             .decl_func,
             .decl_instance_nullary_func,
             .decl_instance_func,
             => return,
 
-            .null,
-            .decl_nullary_func_generic,
-            .decl_func_generic,
-            .decl_instance_nullary_func_generic,
-            .decl_instance_func_generic,
-            => {},
+            // Not generated yet, a generic function, or anything else: a constant can become a function.
+            else => {},
         };
         dwarf.debug_info.section.getUnit(unit).getEntry(nav_gop.value_ptr.*).clear();
     } else {

@@ -148,6 +148,8 @@ fn newAtom(self: *ZigObject, allocator: Allocator, name: MachO.String, macho_fil
     self.atoms_indexes.appendAssumeCapacity(index);
     const atom = self.getAtom(index).?;
     atom.name = name;
+    // Until it gets its contents: code which names a nav can be followed by an error in that nav.
+    atom.setAlive(false);
 
     const relocs_index = @as(u32, @intCast(self.relocs.items.len));
     self.relocs.addOneAssumeCapacity().* = .empty;
@@ -501,6 +503,7 @@ pub fn calcSymtabSize(self: *ZigObject, macho_file: *MachO) void {
     defer tracy.end();
 
     for (self.symbols.items, 0..) |*sym, i| {
+        sym.flags.output_symtab = false;
         const ref = self.getSymbolRef(@intCast(i), macho_file);
         const file = ref.getFile(macho_file) orelse continue;
         if (file.getIndex() != self.index) continue;
@@ -850,10 +853,17 @@ pub fn updateNav(
         // All-zero bytes still need file contents when relocations fill them in.
         const has_relocs = self.symbols.items[sym_index].getAtom(macho_file).?.getRelocs(macho_file).len > 0;
         const sect_index = try self.getNavOutputSection(macho_file, zcu, nav_index, code, has_relocs);
-        if (isThreadlocal(macho_file, nav_index))
-            try self.updateTlv(macho_file, zcu, nav_index, sym_index, sect_index, code)
-        else
+        if (isThreadlocal(macho_file, nav_index)) {
+            try self.updateTlv(macho_file, zcu, nav_index, sym_index, sect_index, code);
+        } else {
+            // A variable which is not threadlocal any more leaves its initializer behind.
+            if (self.navs.get(nav_index).?.tlv_init) |init_sym_index| {
+                const init_atom = self.symbols.items[init_sym_index].getAtom(macho_file).?;
+                init_atom.freeRelocs(macho_file);
+                init_atom.setAlive(false);
+            }
             try self.updateNavCode(macho_file, pt, nav_index, sym_index, sect_index, code);
+        }
 
         if (debug_wip_nav) |*wip_nav| self.dwarf.?.finishWipNav(pt, nav_index, wip_nav) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled, error.AlreadyReported => |e| return e,
@@ -897,8 +907,7 @@ fn updateNavCode(
     const nlist = &self.symtab.items(.nlist)[sym.nlist_idx];
     const atom = sym.getAtom(macho_file).?;
 
-    sym.out_n_sect = sect_index;
-    atom.out_n_sect = sect_index;
+    self.setOutputSection(macho_file, sym_index, sect_index);
 
     const sym_name = try std.fmt.allocPrintSentinel(gpa, "_{s}", .{nav.fqn.toSlice(ip)}, 0);
     defer gpa.free(sym_name);
@@ -950,6 +959,20 @@ fn updateNavCode(
     }
 }
 
+/// Gives the symbol of a nav, and its atom, the output section `sect_index`. An atom which was in
+/// another one has no place in the new one yet, so it is allocated like a new atom.
+fn setOutputSection(self: *ZigObject, macho_file: *MachO, sym_index: Symbol.Index, sect_index: u8) void {
+    const sym = &self.symbols.items[sym_index];
+    const atom = sym.getAtom(macho_file).?;
+    if (atom.out_n_sect != sect_index) {
+        atom.unlink(macho_file);
+        atom.value = 0;
+        atom.size = 0;
+    }
+    sym.out_n_sect = sect_index;
+    atom.out_n_sect = sect_index;
+}
+
 /// Lowering a TLV on macOS involves two stages:
 /// 1. first we lower the initializer into appopriate section (__thread_data or __thread_bss)
 /// 2. next, we create a corresponding threadlocal variable descriptor in __thread_vars
@@ -970,6 +993,7 @@ fn updateTlv(
     // 1. Lower TLV initializer
     const init_sym_index = try self.createTlvInitializer(
         macho_file,
+        nav_index,
         nav.fqn.toSlice(ip),
         zcu.navAlignment(nav_index),
         sect_index,
@@ -995,20 +1019,26 @@ fn updateTlv(
 fn createTlvInitializer(
     self: *ZigObject,
     macho_file: *MachO,
+    nav_index: InternPool.Nav.Index,
     name: []const u8,
     alignment: Atom.Alignment,
     sect_index: u8,
     code: []const u8,
 ) !Symbol.Index {
     const gpa = macho_file.base.comp.gpa;
-    const sym_name = try std.fmt.allocPrint(gpa, "{s}$tlv$init", .{name});
-    defer gpa.free(sym_name);
-    const string = try self.addString(gpa, sym_name);
-
-    const sym_index = try self.newSymbolWithAtom(gpa, string, macho_file);
+    const metadata = self.navs.getPtr(nav_index).?;
+    const sym_index = metadata.tlv_init orelse sym_index: {
+        const sym_name = try std.fmt.allocPrint(gpa, "{s}$tlv$init", .{name});
+        defer gpa.free(sym_name);
+        const string = try self.addString(gpa, sym_name);
+        const sym_index = try self.newSymbolWithAtom(gpa, string, macho_file);
+        metadata.tlv_init = sym_index;
+        break :sym_index sym_index;
+    };
     const sym = &self.symbols.items[sym_index];
     const nlist = &self.symtab.items(.nlist)[sym.nlist_idx];
     const atom = sym.getAtom(macho_file).?;
+    atom.freeRelocs(macho_file);
     sym.out_n_sect = sect_index;
     atom.out_n_sect = sect_index;
     atom.setAlive(true);
@@ -1021,7 +1051,7 @@ fn createTlvInitializer(
     const header = slice.items(.header)[sect_index];
 
     const gop = try self.tlv_initializers.getOrPut(gpa, atom.atom_index);
-    assert(!gop.found_existing); // TODO incremental updates
+    if (gop.found_existing) gop.value_ptr.deinit(gpa);
     gop.value_ptr.* = .{ .symbol_index = sym_index };
 
     // We only store the data for the TLV if it's non-zerofill.
@@ -1051,8 +1081,7 @@ fn createTlvDescriptor(
         try macho_file.addSection("__DATA", "__thread_vars", .{
             .flags = macho.S_THREAD_LOCAL_VARIABLES,
         });
-    sym.out_n_sect = sect_index;
-    atom.out_n_sect = sect_index;
+    self.setOutputSection(macho_file, sym_index, sect_index);
 
     sym.value = 0;
     sym.name = try self.addString(gpa, name);
@@ -1644,6 +1673,8 @@ const AvMetadata = struct {
     symbol_index: Symbol.Index,
     /// A list of all exports aliases of this Av.
     exports: std.ArrayList(Symbol.Index) = .empty,
+    /// Only used for navs: the initial value of a variable which is, or was, threadlocal.
+    tlv_init: ?Symbol.Index = null,
     /// Only used for `Uav`s: the `Zcu.generation` in which it was generated.
     generation: u32 = 0,
 };

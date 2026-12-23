@@ -1,0 +1,849 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+const moved_0: [2]u32 = .{ 1, 1 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+var moved_1: [2]u32 = .{ 2, 2 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+1 1
+12 12
+22 22
+0 0
+32 32
+2 2
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+var moved_0: [2]u32 = .{ 1, 1 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+const moved_1: [2]u32 = .{ 2, 2 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+swap const and var
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+1 1
+12 12
+22 22
+0 0
+32 32
+2 2
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+const moved_0: [2]u32 = .{ 1, 1 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+var moved_1: [2]u32 = .{ 2, 2 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+swap them back
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+1 1
+12 12
+22 22
+0 0
+32 32
+2 2
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+var moved_0: [2]u32 = .{ 1, 1 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+const moved_1: [2]u32 = .{ 2, 2 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+swap them again
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+1 1
+12 12
+22 22
+0 0
+32 32
+2 2
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+var moved_0: [2]u32 = .{ 0, 0 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+var moved_1: [2]u32 = .{ 2, 2 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+var to zero, const to var
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+0 0
+12 12
+22 22
+0 0
+32 32
+2 2
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+var moved_0: [2]u32 = .{ 3, 3 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+var moved_1: [2]u32 = .{ 0, 0 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+zero to a value, var to zero
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+3 3
+12 12
+22 22
+0 0
+32 32
+0 0
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+var moved_0: [2]u32 = .{ 0, 0 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+var moved_1: [2]u32 = .{ 4, 4 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+swap zero and a value
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+0 0
+12 12
+22 22
+0 0
+32 32
+4 4
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+threadlocal var moved_0: [2]u32 = .{ 5, 5 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+var moved_1: [2]u32 = .{ 4, 4 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+var to threadlocal
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+5 5
+12 12
+22 22
+0 0
+32 32
+4 4
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+var moved_0: [2]u32 = .{ 5, 5 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+threadlocal var moved_1: [2]u32 = .{ 4, 4 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+swap threadlocal and var
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+5 5
+12 12
+22 22
+0 0
+32 32
+4 4
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+threadlocal var moved_0: [2]u32 = .{ 5, 5 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+var moved_1: [2]u32 = .{ 4, 4 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+swap them back
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+5 5
+12 12
+22 22
+0 0
+32 32
+4 4
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+threadlocal var moved_0: [2]u32 = .{ 0, 0 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+threadlocal var moved_1: [2]u32 = .{ 4, 4 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+threadlocal to zero, var to threadlocal
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+0 0
+12 12
+22 22
+0 0
+32 32
+4 4
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+threadlocal var moved_0: [2]u32 = .{ 6, 6 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+threadlocal var moved_1: [2]u32 = .{ 0, 0 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+swap zero and a value of threadlocals
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+6 6
+12 12
+22 22
+0 0
+32 32
+0 0
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+const moved_0: [2]u32 = .{ 6, 6 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+var moved_1: [2]u32 = .{ 0, 0 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+threadlocals to const and to zero var
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+6 6
+12 12
+22 22
+0 0
+32 32
+0 0
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+threadlocal var moved_0: [2]u32 = .{ 6, 6 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+const moved_1: [2]u32 = .{ 7, 7 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+const to threadlocal, zero var to const
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+6 6
+12 12
+22 22
+0 0
+32 32
+7 7
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+var moved_0: [2]u32 = .{ 0, 0 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+threadlocal var moved_1: [2]u32 = .{ 0, 0 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+threadlocal to zero var, const to zero threadlocal
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+0 0
+12 12
+22 22
+0 0
+32 32
+0 0
+13 13
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const const_0: [2]u32 = .{ 11, 11 };
+var var_0: [2]u32 = .{ 21, 21 };
+var zero_0: [2]u32 = .{ 0, 0 };
+threadlocal var tls_0: [2]u32 = .{ 31, 31 };
+const moved_0: [2]u32 = .{ 8, 8 };
+const const_1: [2]u32 = .{ 12, 12 };
+var var_1: [2]u32 = .{ 22, 22 };
+var zero_1: [2]u32 = .{ 0, 0 };
+threadlocal var tls_1: [2]u32 = .{ 32, 32 };
+var moved_1: [2]u32 = .{ 9, 9 };
+const const_2: [2]u32 = .{ 13, 13 };
+
+fn read(ptr: *const volatile [2]u32) [2]u32 {
+    return ptr.*;
+}
+pub fn main() void {
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    for ([_][2]u32{
+        read(&const_0),
+        read(&var_0),
+        read(&zero_0),
+        read(&tls_0),
+        read(&moved_0),
+        read(&const_1),
+        read(&var_1),
+        read(&zero_1),
+        read(&tls_1),
+        read(&moved_1),
+        read(&const_2),
+    }) |value| w.interface.print("{d} {d}\n", .{ value[0], value[1] }) catch {};
+}
+#}
+#update {
+to where it began
+#}
+#check stdout {
+11 11
+21 21
+0 0
+31 31
+8 8
+12 12
+22 22
+0 0
+32 32
+9 9
+13 13
+#}

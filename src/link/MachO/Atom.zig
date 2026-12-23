@@ -244,6 +244,21 @@ pub fn freeListEligible(self: Atom, macho_file: *MachO) bool {
     return surplus >= MachO.min_text_capacity;
 }
 
+/// Takes the atom out of the lists of its output section, and leaves the rest of it (its
+/// relocations above all) alone. An atom which gets another output section must do this
+/// before `out_n_sect` changes.
+pub fn unlink(self: *Atom, macho_file: *MachO) void {
+    const zo = macho_file.getZigObject().?;
+    const free_list = &macho_file.sections.items(.free_list)[self.out_n_sect];
+    const last_atom_index = &macho_file.sections.items(.last_atom_index)[self.out_n_sect];
+    if (mem.findScalar(Index, free_list.items, self.atom_index)) |i| _ = free_list.swapRemove(i);
+    if (zo.getAtom(self.prev_index)) |prev| prev.next_index = self.next_index;
+    if (zo.getAtom(self.next_index)) |next| next.prev_index = self.prev_index;
+    if (last_atom_index.* == self.atom_index) last_atom_index.* = self.prev_index;
+    self.prev_index = 0;
+    self.next_index = 0;
+}
+
 pub fn allocate(self: *Atom, macho_file: *MachO) !void {
     const zo = macho_file.getZigObject().?;
     const sect = &macho_file.sections.items(.header)[self.out_n_sect];
@@ -253,11 +268,7 @@ pub fn allocate(self: *Atom, macho_file: *MachO) !void {
 
     // An atom allocated again (it grew, or a lazy symbol was made again) first leaves its
     // place: the last atom would otherwise be placed after, and linked to, itself.
-    if (zo.getAtom(self.prev_index)) |prev| prev.next_index = self.next_index;
-    if (zo.getAtom(self.next_index)) |next| next.prev_index = self.prev_index;
-    if (last_atom_index.* == self.atom_index) last_atom_index.* = self.prev_index;
-    self.prev_index = 0;
-    self.next_index = 0;
+    self.unlink(macho_file);
 
     // We use these to indicate our intention to update metadata, placing the new atom,
     // and possibly removing a free list node.
@@ -351,6 +362,7 @@ pub fn allocate(self: *Atom, macho_file: *MachO) !void {
         const big_atom = zo.getAtom(big_atom_index).?;
         self.prev_index = big_atom_index;
         self.next_index = big_atom.next_index;
+        if (zo.getAtom(self.next_index)) |next| next.prev_index = self.atom_index;
         big_atom.next_index = self.atom_index;
     } else {
         self.prev_index = 0;

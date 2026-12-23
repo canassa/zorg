@@ -2166,3 +2166,67 @@ test "switch with a range on one and two bits" {
         try expect(S.two(value) == expected);
     }
 }
+
+test "switch on the result of an operation on a wide integer" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        noinline fn few(comptime T: type, x: T, mask: T) u32 {
+            return switch (x & mask) {
+                5 => 1,
+                6 => 2,
+                7 => 3,
+                else => 4,
+            };
+        }
+        noinline fn many(comptime T: type, x: T, mask: T) u32 {
+            return switch (x & mask) {
+                3 => 1,
+                4 => 2,
+                5 => 3,
+                6 => 4,
+                7 => 5,
+                9 => 6,
+                else => 7,
+            };
+        }
+        noinline fn ranges(comptime T: type, x: T, mask: T) u32 {
+            return switch (x & mask) {
+                0...1 => 1,
+                2...5 => 2,
+                6, 7 => 3,
+                1000 => 4,
+                8...11 => 5,
+                else => 6,
+            };
+        }
+        noinline fn usedAgain(comptime T: type, x: T, mask: T) T {
+            const y = x & mask;
+            const r: T = switch (y) {
+                5 => 1,
+                6 => ~y,
+                1000 => 2,
+                else => |z| z +% 3,
+            };
+            return r ^ y;
+        }
+    };
+    inline for (.{ u65, i65, u96, u128, i128, u256 }) |T| {
+        const few = [_]u32{ 4, 4, 4, 4, 4, 1, 2, 3, 4, 4, 4, 4, 4 };
+        const many = [_]u32{ 7, 7, 7, 1, 2, 3, 4, 5, 7, 6, 7, 7, 7 };
+        const ranges = [_]u32{ 1, 1, 2, 2, 2, 2, 3, 3, 5, 5, 5, 5, 6 };
+        for (few, many, ranges, 0..) |a, b, c, i| {
+            const x: T = @as(T, 1 << 63) + @as(T, @intCast(i));
+            try expect(S.few(T, x, 15) == a);
+            try expect(S.many(T, x, 15) == b);
+            try expect(S.ranges(T, x, 15) == c);
+            const y: T = @intCast(i);
+            const r: T = switch (i) {
+                5 => 1,
+                6 => ~y,
+                else => y + 3,
+            };
+            try expect(S.usedAgain(T, x, 15) == r ^ y);
+        }
+    }
+}

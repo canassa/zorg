@@ -178546,6 +178546,12 @@ fn lowerSwitchBr(
     }
 }
 
+/// Integers with more than 8 bytes can be here. A comparison of these modifies the register, so it is no
+/// place for the condition of a switch, which is compared many times.
+fn isVectorRegister(mcv: MCValue) bool {
+    return mcv == .register and mcv.register.isClass(.sse);
+}
+
 fn airSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     const switch_br = self.air.unwrapSwitch(inst);
     if (self.eflags_inst) |eflags_inst| switch (self.inst_tracking.getPtr(eflags_inst).?.getCondition().?) {
@@ -178555,7 +178561,12 @@ fn airSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
         .z_and_np, .nz_or_p => if (switch_br.operand.toIndex() != eflags_inst or
             !self.liveness.operandDies(inst, 0)) try self.spillEflagsIfOccupied(),
     };
-    const condition = try self.resolveInst(switch_br.operand);
+    const operand_mcv = try self.resolveInst(switch_br.operand);
+    const condition: MCValue = if (isVectorRegister(operand_mcv)) condition: {
+        const condition = try self.allocTempRegOrMem(self.typeOf(switch_br.operand), false);
+        try self.genCopy(self.typeOf(switch_br.operand), condition, operand_mcv, .{});
+        break :condition condition;
+    } else operand_mcv;
 
     // If the condition dies here in this switch instruction, process
     // that death now instead of later as this has an effect on
@@ -178580,7 +178591,7 @@ fn airLoopSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
     };
     const condition = try self.resolveInst(switch_br.operand);
 
-    const mat_cond = if (condition.isModifiable(self) and
+    const mat_cond = if (condition.isModifiable(self) and !isVectorRegister(condition) and
         self.reuseOperand(inst, switch_br.operand, 0, condition))
         condition
     else mat_cond: {

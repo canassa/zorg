@@ -2559,7 +2559,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
-                cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
+                if (cg.isPairInt(cg.typeOf(bin_op.lhs))) {
+                    res[0] = try cg.genPairBinOp(.add, &ops);
+                } else cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .int = .byte }, .{ .int = .byte }, .any },
                     .patterns = &.{
                         .{ .src = .{ .mut_mem, .imm8, .none } },
@@ -4720,7 +4722,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
-                cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
+                if (cg.isPairInt(cg.typeOf(bin_op.lhs)) and cg.typeOf(bin_op.lhs).intInfo(zcu).bits == 128) {
+                    res[0] = try cg.genPairSatOp(.add, &ops);
+                } else cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .exact_int = 1 }, .{ .exact_int = 1 }, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .imm8, .none } },
@@ -13284,7 +13288,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
-                cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
+                if (cg.isPairInt(cg.typeOf(bin_op.lhs))) {
+                    res[0] = try cg.genPairBinOp(.sub, &ops);
+                } else cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .int = .byte }, .{ .int = .byte }, .any },
                     .patterns = &.{
                         .{ .src = .{ .mut_mem, .imm8, .none } },
@@ -15470,7 +15476,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
-                cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
+                if (cg.isPairInt(cg.typeOf(bin_op.lhs)) and cg.typeOf(bin_op.lhs).intInfo(zcu).bits == 128) {
+                    res[0] = try cg.genPairSatOp(.sub, &ops);
+                } else cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .exact_int = 1 }, .{ .exact_int = 1 }, .any },
                     .patterns = &.{
                         .{ .src = .{ .mut_mem, .{ .imm = 0 }, .none } },
@@ -52393,7 +52401,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const res_ty, const bin_op = try cg.overflowOperands(inst);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [2]Temp = undefined;
-                cg.select(&res, &.{ res_ty, .u1 }, &ops, comptime &.{ .{
+                if (cg.isPairInt(cg.typeOf(bin_op.lhs)) and cg.typeOf(bin_op.lhs).intInfo(zcu).bits == 128) {
+                    res = try cg.genPairOverflowOp(.add, &ops);
+                } else cg.select(&res, &.{ res_ty, .u1 }, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .exact_signed_int = 8 }, .{ .exact_signed_int = 8 }, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .imm8, .none } },
@@ -53246,7 +53256,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const res_ty, const bin_op = try cg.overflowOperands(inst);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [2]Temp = undefined;
-                cg.select(&res, &.{ res_ty, .u1 }, &ops, comptime &.{ .{
+                if (cg.isPairInt(cg.typeOf(bin_op.lhs)) and cg.typeOf(bin_op.lhs).intInfo(zcu).bits == 128) {
+                    res = try cg.genPairOverflowOp(.sub, &ops);
+                } else cg.select(&res, &.{ res_ty, .u1 }, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .exact_signed_int = 8 }, .{ .exact_signed_int = 8 }, .any },
                     .patterns = &.{
                         .{ .src = .{ .to_mut_gpr, .imm8, .none } },
@@ -61149,7 +61161,14 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
-                cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, switch (@as(Mir.Inst.Tag, switch (air_tag) {
+                if (cg.isPairInt(cg.typeOf(bin_op.lhs))) {
+                    res[0] = try cg.genPairBinOp(switch (air_tag) {
+                        else => unreachable,
+                        .bit_and => .@"and",
+                        .bit_or => .@"or",
+                        .xor => .xor,
+                    }, &ops);
+                } else cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, switch (@as(Mir.Inst.Tag, switch (air_tag) {
                     else => unreachable,
                     .bit_and => .@"and",
                     .bit_or => .@"or",
@@ -61520,7 +61539,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 if (cg.typeOf(bin_op.lhs).isVector(zcu)) break :fallback try cg.airVectorShift(inst, .srl);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
-                cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
+                if (cg.isPairInt(cg.typeOf(bin_op.lhs))) {
+                    res[0] = try cg.genPairShift(.r, &ops);
+                } else cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .signed_int = .byte }, .{ .unsigned_int = .byte }, .any },
                     .patterns = &.{
                         .{ .src = .{ .mut_mem, .imm8, .none } },
@@ -62085,7 +62106,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 if (cg.typeOf(bin_op.lhs).isVector(zcu)) break :fallback try cg.airVectorShift(inst, .sll);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 var res: [1]Temp = undefined;
-                cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
+                if (cg.isPairInt(cg.typeOf(bin_op.lhs))) {
+                    res[0] = try cg.genPairShift(.l, &ops);
+                } else cg.select(&res, &.{cg.typeOf(bin_op.lhs)}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .signed_int = .byte }, .{ .unsigned_int = .byte }, .any },
                     .patterns = &.{
                         .{ .src = .{ .mut_mem, .imm8, .none } },
@@ -65882,7 +65905,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 var res: [1]Temp = undefined;
-                cg.select(&res, &.{ty_op.ty}, &ops, comptime &.{ .{
+                if (cg.isPairInt(ty_op.ty)) {
+                    try cg.spillEflagsIfOccupied();
+                    while (try ops[0].toMutPair(cg)) {}
+                    for (ops[0].tracking(cg).short.register_pair) |reg| try cg.asmRegister(.{ ._, .not }, reg.to64());
+                    try cg.genPairWrap(ops[0]);
+                    res[0] = ops[0];
+                } else cg.select(&res, &.{ty_op.ty}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .bool_vec = .byte }, .any, .any },
                     .patterns = &.{
                         .{ .src = .{ .mut_mem, .none, .none } },
@@ -93673,7 +93702,15 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const src_ty = cg.typeOf(ty_op.operand);
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 var res: [1]Temp = undefined;
-                cg.select(&res, &.{dst_ty}, &ops, if (dst_ty.scalarType(zcu).abiSize(zcu) <= src_ty.scalarType(zcu).abiSize(zcu)) comptime &.{ .{
+                if (cg.isPairInt(src_ty) and dst_ty.abiSize(zcu) <= 8) try cg.toLowPart(&ops[0]);
+                if (cg.isPairInt(dst_ty) and src_ty.abiSize(zcu) <= 8) {
+                    res[0] = try cg.genPairExtend(dst_ty, &ops[0]);
+                } else if (cg.isPairInt(dst_ty) and cg.isPairInt(src_ty)) {
+                    // The value fits, so its bits above those of the type stay the same.
+                    while (try ops[0].toMutPair(cg)) {}
+                    cg.temp_type[@backingInt(ops[0].unwrap(cg).temp)] = dst_ty;
+                    res[0] = ops[0];
+                } else cg.select(&res, &.{dst_ty}, &ops, if (dst_ty.scalarType(zcu).abiSize(zcu) <= src_ty.scalarType(zcu).abiSize(zcu)) comptime &.{ .{
                     .dst_constraints = .{ .{ .int = .dword }, .any },
                     .patterns = &.{
                         .{ .src = .{ .mut_mem, .none, .none } },
@@ -98430,6 +98467,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 var res: [1]Temp = undefined;
+                if (cg.isPairInt(cg.typeOf(ty_op.operand)) and !cg.isPairInt(ty_op.ty)) try cg.toLowPart(&ops[0]);
                 cg.select(&res, &.{ty_op.ty}, &ops, comptime &.{ .{
                     .src_constraints = .{ .{ .signed_int = .gpr }, .any, .any },
                     .dst_constraints = .{ .{ .exact_signed_int = 1 }, .any },
@@ -181234,6 +181272,22 @@ fn genSetMem(
             }),
         },
         .register_pair_overflow => |rpo| switch (ty.zigTypeTag(zcu)) {
+            .@"struct" => {
+                try cg.genSetMem(
+                    base,
+                    disp + @as(i32, @intCast(ty.structFieldOffset(0, zcu))),
+                    ty.fieldType(0, zcu),
+                    .{ .register_pair = rpo.pair },
+                    opts,
+                );
+                try cg.genSetMem(
+                    base,
+                    disp + @as(i32, @intCast(ty.structFieldOffset(1, zcu))),
+                    ty.fieldType(1, zcu),
+                    .{ .eflags = rpo.eflags },
+                    opts,
+                );
+            },
             .optional => {
                 assert(!ty.optionalReprIsPayload(zcu));
                 const child_ty = ty.optionalChild(zcu);
@@ -181310,8 +181364,8 @@ fn genSetMem(
                 try cg.genSetMem(base, disp, ty, .{ .register = src_reg }, opts);
             },
             else => {
-                if (cg.isRegPairSlice(ty)) switch (src_mcv) {
-                    // See `tempTryLoadSlice`.
+                if (cg.prefersRegPair(ty)) switch (src_mcv) {
+                    // See `tempTryLoadPair`.
                     .indirect, .load_frame => {
                         const src_lock = if (src_mcv.getReg()) |reg| cg.register_manager.lockReg(reg) else null;
                         defer if (src_lock) |lock| cg.register_manager.unlockReg(lock);
@@ -185105,6 +185159,46 @@ const Temp = struct {
         mcv.* = .{ .register_mask = .{ .reg = reg, .info = info } };
     }
 
+    /// Whether the value is in two general purpose registers that can be modified.
+    fn isMutPair(temp: Temp, cg: *CodeGen) bool {
+        return temp.isMut(cg) and temp.tracking(cg).short == .register_pair;
+    }
+
+    /// Makes the value usable for `pairParts`. Returns whether anything changed.
+    fn toPairOperand(temp: *Temp, cg: *CodeGen) InnerError!bool {
+        const mcv = temp.tracking(cg).short;
+        if (mcv == .register_pair) return false;
+        if (cg.pairConstant(mcv)) |limbs| {
+            return for (limbs) |limb| {
+                if (std.math.cast(i32, @as(i64, @bitCast(limb))) == null) break temp.toMutPair(cg);
+            } else false;
+        }
+        if (mcv == .register) return temp.toMutPair(cg); // a vector register
+        return temp.toBase(false, cg);
+    }
+
+    /// Puts the value in two registers that can be modified. Returns whether anything changed.
+    fn toMutPair(temp: *Temp, cg: *CodeGen) InnerError!bool {
+        if (temp.isMutPair(cg)) return false;
+        const constant = cg.pairConstant(temp.tracking(cg).short);
+        if (constant == null) switch (temp.tracking(cg).short) {
+            .register, .register_pair => {},
+            else => if (try temp.toBase(false, cg)) return true,
+        };
+        const new_temp = try cg.tempAllocRegPair(temp.typeOf(cg), abi.RegisterClass.gp);
+        const new_regs = new_temp.tracking(cg).short.register_pair;
+        if (constant) |limbs| {
+            for (new_regs, limbs) |new_reg, limb| try cg.genSetReg(new_reg, .usize, .{ .immediate = limb }, .{});
+        } else if (temp.tracking(cg).short == .register) {
+            try cg.genCopy(temp.typeOf(cg), .{ .register_pair = new_regs }, temp.tracking(cg).short, .{});
+        } else for (new_regs, try cg.pairParts(temp.*)) |new_reg, part| {
+            try part.emit(cg, .{ ._, .mov }, new_reg.to64());
+        }
+        try temp.die(cg);
+        temp.* = new_temp;
+        return true;
+    }
+
     fn toLea(temp: *Temp, cg: *CodeGen) InnerError!bool {
         switch (temp.tracking(cg).short) {
             .none,
@@ -185187,11 +185281,11 @@ const Temp = struct {
     };
 
     fn load(ptr: *Temp, val_ty: Type, opts: AccessOptions, cg: *CodeGen) InnerError!Temp {
-        if (cg.isRegPairSlice(val_ty)) {
+        if (cg.prefersRegPair(val_ty)) {
             try ptr.toOffset(opts.disp, cg);
             while (try ptr.toLea(cg)) {}
             switch (ptr.tracking(cg).short) {
-                .register, .register_offset, .lea_frame => if (try cg.tempTryLoadSlice(
+                .register, .register_offset, .lea_frame => if (try cg.tempTryLoadPair(
                     val_ty,
                     ptr.tracking(cg).short.deref(),
                     0,
@@ -185242,7 +185336,7 @@ const Temp = struct {
         const zcu = cg.pt.zcu;
         const val_ty = val.typeOf(cg);
         try ptr.toOffset(opts.disp, cg);
-        try val.preferSliceRegs(cg);
+        try val.preferRegPair(cg);
         while (try ptr.toLea(cg)) {}
         val_to_gpr: while (true) : (while (try ptr.toLea(cg) or
             try val.toRegClass(false, .general_purpose, cg))
@@ -185363,24 +185457,28 @@ const Temp = struct {
         }
     }
 
-    /// Before a copy of `val`, see `tempTryLoadSlice`.
-    fn preferSliceRegs(val: *Temp, cg: *CodeGen) InnerError!void {
-        if (!cg.isRegPairSlice(val.typeOf(cg))) return;
+    /// Before a copy of `val`, see `tempTryLoadPair`.
+    fn preferRegPair(val: *Temp, cg: *CodeGen) InnerError!void {
+        if (val.tracking(cg).short == .register_pair_overflow) {
+            _ = try val.toMemory(false, cg);
+            return;
+        }
+        if (!cg.prefersRegPair(val.typeOf(cg))) return;
         const val_mcv = val.tracking(cg).short;
         switch (val_mcv) {
             .indirect, .load_frame => {},
             else => return,
         }
-        const new_val = try cg.tempTryLoadSlice(val.typeOf(cg), val_mcv, 0) orelse return;
+        const new_val = try cg.tempTryLoadPair(val.typeOf(cg), val_mcv, 0) orelse return;
         try val.die(cg);
         val.* = new_val;
     }
 
     fn read(src: *Temp, val_ty: Type, opts: AccessOptions, cg: *CodeGen) InnerError!Temp {
-        if (cg.isRegPairSlice(val_ty)) {
+        if (cg.prefersRegPair(val_ty)) {
             while (try src.toBase(false, cg)) {}
             switch (src.tracking(cg).short) {
-                .indirect, .load_frame => if (try cg.tempTryLoadSlice(
+                .indirect, .load_frame => if (try cg.tempTryLoadPair(
                     val_ty,
                     src.tracking(cg).short,
                     opts.disp,
@@ -185429,7 +185527,7 @@ const Temp = struct {
     fn write(dst: *Temp, val: *Temp, opts: AccessOptions, cg: *CodeGen) InnerError!void {
         const zcu = cg.pt.zcu;
         const val_ty = val.typeOf(cg);
-        try val.preferSliceRegs(cg);
+        try val.preferRegPair(cg);
         while (try dst.toBase(false, cg)) {}
         val_to_gpr: while (true) : (while (try dst.toBase(false, cg) or
             try val.toRegClass(false, .general_purpose, cg))
@@ -185608,8 +185706,9 @@ const Temp = struct {
                     break :part_ty .fromInterned(tuple_type.types.get(ip)[part_index]);
                 },
             };
+            // The type of the last part of an array can have padding.
             const part_size: u31 =
-                @intCast(if (is_full) part_ty.abiSize(zcu) else cg.unalignedSize(part_ty));
+                @intCast(@min(src_size, if (is_full) part_ty.abiSize(zcu) else cg.unalignedSize(part_ty)));
             const src_rc = src_reg.class();
             if (src_rc == .x87 or std.math.isPowerOfTwo(part_size)) {
                 // hack around linker relocation bugs
@@ -187136,6 +187235,7 @@ const Temp = struct {
     }
 
     fn wrapInt(temp: *Temp, cg: *CodeGen) Select.Error!void {
+        if (temp.tracking(cg).short == .register_pair) return cg.genPairWrap(temp.*);
         var ops: [1]Temp = .{temp.*};
         var res: [1]Temp = undefined;
         try cg.select(&res, &.{temp.typeOf(cg)}, &ops, comptime &.{ .{
@@ -189566,6 +189666,7 @@ const Temp = struct {
     /// Supports any `op` using `cg.intInfo(lhs.typeOf(cg)).?.signedness` as the signedness.
     /// Returns `error.SelectFailed` when `cg.intInfo(lhs.typeOf(cg)) == null`.
     fn cmpInts(lhs: *Temp, op: std.math.CompareOperator, rhs: *Temp, cg: *CodeGen) Select.Error!Temp {
+        if (cg.isPairInt(lhs.typeOf(cg))) return cg.genPairCmp(op, lhs, rhs);
         var ops: [2]Temp = .{ lhs.*, rhs.* };
         var res: [1]Temp = undefined;
         switch (op) {
@@ -191832,14 +191933,14 @@ fn tempAlloc(cg: *CodeGen, ty: Type) InnerError!Temp {
     return .{ .index = temp_index.toIndex() };
 }
 
-fn isRegPairSlice(cg: *CodeGen, ty: Type) bool {
-    return ty.isSlice(cg.pt.zcu) and ty.abiSize(cg.pt.zcu) == 16;
+fn prefersRegPair(cg: *CodeGen, ty: Type) bool {
+    return (ty.isSlice(cg.pt.zcu) and ty.abiSize(cg.pt.zcu) == 16) or cg.isPairInt(ty);
 }
 
-/// Loads a slice into two registers if two are free. A copy to the stack
+/// Loads a slice or an integer into two registers if two are free. A copy to the stack
 /// through a vector register would wait for the two halves when they were just
 /// stored one by one, and every use of the length or pointer would reload it.
-fn tempTryLoadSlice(cg: *CodeGen, ty: Type, src: MCValue, disp: i32) InnerError!?Temp {
+fn tempTryLoadPair(cg: *CodeGen, ty: Type, src: MCValue, disp: i32) InnerError!?Temp {
     const temp_index = cg.next_temp_index;
     const regs = cg.register_manager.tryAllocRegs(
         2,
@@ -191981,6 +192082,310 @@ fn tempMemFromAlignedValue(cg: *CodeGen, alignment: InternPool.Alignment, value:
             },
         })).toIntern(),
     } });
+}
+
+/// Whether `ty` is an integer of two registers.
+fn isPairInt(cg: *CodeGen, ty: Type) bool {
+    if (cg.target.cpu.arch != .x86_64) return false;
+    const int_info = cg.intInfo(ty) orelse return false;
+    return int_info.bits > 64 and int_info.bits <= 128;
+}
+
+/// The two registers of an integer, the low one first, or what can stand in for them as an operand.
+const PairPart = union(enum) {
+    reg: Register,
+    mem: Memory,
+    imm: Immediate,
+
+    fn emit(part: PairPart, cg: *CodeGen, tag: Mir.Inst.FixedTag, dst_reg: Register) !void {
+        switch (part) {
+            .reg => |reg| try cg.asmRegisterRegister(tag, dst_reg, reg),
+            .mem => |mem| try cg.asmRegisterMemory(tag, dst_reg, mem),
+            .imm => |imm| try cg.asmRegisterImmediate(tag, dst_reg, imm),
+        }
+    }
+
+    fn isImm(part: PairPart, value: i32) bool {
+        return switch (part) {
+            .imm => |imm| imm.signed == value,
+            else => false,
+        };
+    }
+};
+
+fn pairConstant(cg: *CodeGen, mcv: MCValue) ?[2]u64 {
+    const zcu = cg.pt.zcu;
+    const val: Value = switch (mcv) {
+        .load_uav => |uav| .fromInterned(uav.val),
+        else => return null,
+    };
+    switch (zcu.intern_pool.indexToKey(val.toIntern())) {
+        .int => {},
+        else => return null,
+    }
+    var space: Value.BigIntSpace = undefined;
+    var bytes: [16]u8 = undefined;
+    val.toBigInt(&space, zcu).writeTwosComplement(&bytes, .little);
+    return .{ std.mem.readInt(u64, bytes[0..8], .little), std.mem.readInt(u64, bytes[8..16], .little) };
+}
+
+/// Requires that `temp.toPairOperand` returned false.
+fn pairParts(cg: *CodeGen, temp: Temp) ![2]PairPart {
+    const mcv = temp.tracking(cg).short;
+    var parts: [2]PairPart = undefined;
+    if (cg.pairConstant(mcv)) |limbs| {
+        for (&parts, limbs) |*part, limb| part.* = .{ .imm = .s(@intCast(@as(i64, @bitCast(limb)))) };
+    } else switch (mcv) {
+        .register_pair => |regs| for (&parts, regs) |*part, reg| {
+            part.* = .{ .reg = reg.to64() };
+        },
+        else => for (&parts, [_]i32{ 0, 8 }) |*part, disp| {
+            part.* = .{ .mem = try mcv.mem(cg, .{ .size = .qword, .disp = disp }) };
+        },
+    }
+    return parts;
+}
+
+/// Adds, subtracts or combines the bits of two integers for which `isPairInt` holds.
+/// For addition and subtraction the flags are those of the instruction for the high part.
+fn genPairBinOp(cg: *CodeGen, tag: enum { add, sub, @"and", @"or", xor }, ops: *[2]Temp) !Temp {
+    try cg.spillEflagsIfOccupied();
+    if (tag != .sub and !ops[0].isMutPair(cg) and
+        (ops[1].isMutPair(cg) or ops[0].tracking(cg).short == .load_uav)) std.mem.swap(Temp, &ops[0], &ops[1]);
+    while (try ops[0].toMutPair(cg) or try ops[1].toPairOperand(cg)) {}
+    const dst_regs = ops[0].tracking(cg).short.register_pair;
+    for (dst_regs, try cg.pairParts(ops[1]), 0..) |dst_reg, part, part_index| {
+        const mir_tag: Mir.Inst.FixedTag = .{ ._, switch (tag) {
+            .add => if (part_index == 0) .add else .adc,
+            .sub => if (part_index == 0) .sub else .sbb,
+            .@"and" => if (part.isImm(-1)) continue else .@"and",
+            .@"or" => if (part.isImm(0)) continue else .@"or",
+            .xor => if (part.isImm(0)) continue else .xor,
+        } };
+        try part.emit(cg, mir_tag, dst_reg.to64());
+    }
+    return ops[0];
+}
+
+/// Adds or subtracts two integers of 128 bits. The second result is the overflow bit.
+fn genPairOverflowOp(cg: *CodeGen, tag: enum { add, sub }, ops: *[2]Temp) ![2]Temp {
+    const signedness = cg.intInfo(ops[0].typeOf(cg)).?.signedness;
+    const res = try cg.genPairBinOp(switch (tag) {
+        .add => .add,
+        .sub => .sub,
+    }, ops);
+    return .{ res, try cg.tempInit(.u1, .{ .eflags = switch (signedness) {
+        .signed => .o,
+        .unsigned => .c,
+    } }) };
+}
+
+/// Adds or subtracts two integers of 128 bits, with the nearest value of the type on overflow.
+fn genPairSatOp(cg: *CodeGen, tag: enum { add, sub }, ops: *[2]Temp) !Temp {
+    const signedness = cg.intInfo(ops[0].typeOf(cg)).?.signedness;
+    const res = try cg.genPairBinOp(switch (tag) {
+        .add => .add,
+        .sub => .sub,
+    }, ops);
+    const lo_reg, const hi_reg = res.tracking(cg).short.register_pair;
+    const in_range_reloc = try cg.asmJccReloc(switch (signedness) {
+        .signed => .no,
+        .unsigned => .nc,
+    }, undefined);
+    switch (signedness) {
+        .signed => {
+            // The sign is the wrong one.
+            try cg.asmRegisterRegister(.{ ._, .mov }, lo_reg.to64(), hi_reg.to64());
+            try cg.asmRegisterImmediate(.{ ._r, .sa }, lo_reg.to64(), .u(63));
+            try cg.asmRegisterRegister(.{ ._, .mov }, hi_reg.to64(), lo_reg.to64());
+            try cg.asmRegisterImmediate(.{ ._c, .bt }, hi_reg.to64(), .u(63));
+        },
+        .unsigned => for ([_]Register{ lo_reg, hi_reg }) |reg| switch (tag) {
+            .add => try cg.asmRegisterImmediate(.{ ._, .@"or" }, reg.to64(), .s(-1)),
+            .sub => try cg.asmRegisterRegister(.{ ._, .xor }, reg.to32(), reg.to32()),
+        },
+    }
+    cg.performReloc(in_range_reloc);
+    return res;
+}
+
+/// Shifts an integer for which `isPairInt` holds. The bits above those of the type are not cleared.
+fn genPairShift(cg: *CodeGen, dir: enum { l, r }, ops: *[2]Temp) !Temp {
+    const fill_sign = dir == .r and cg.intInfo(ops[0].typeOf(cg)).?.signedness == .signed;
+    // The bits move from the first register to the second one.
+    const src_index: u1 = switch (dir) {
+        .l => 0,
+        .r => 1,
+    };
+    const single_tag: Mir.Inst.FixedTag = switch (dir) {
+        .l => .{ ._l, .sh },
+        .r => .{ ._r, if (fill_sign) .sa else .sh },
+    };
+    const double_tag: Mir.Inst.FixedTag = switch (dir) {
+        .l => .{ ._ld, .sh },
+        .r => .{ ._rd, .sh },
+    };
+    try cg.spillEflagsIfOccupied();
+    switch (ops[1].tracking(cg).short) {
+        .immediate => |amount| {
+            while (try ops[0].toMutPair(cg)) {}
+            const regs = ops[0].tracking(cg).short.register_pair;
+            const src_reg = regs[src_index].to64();
+            const dst_reg = regs[~src_index].to64();
+            if (amount == 0) return ops[0];
+            if (amount < 64) {
+                try cg.asmRegisterRegisterImmediate(double_tag, dst_reg, src_reg, .u(amount));
+                try cg.asmRegisterImmediate(single_tag, src_reg, .u(amount));
+                return ops[0];
+            }
+            try cg.asmRegisterRegister(.{ ._, .mov }, dst_reg, src_reg);
+            if (amount > 64) try cg.asmRegisterImmediate(single_tag, dst_reg, .u(amount - 64));
+            if (fill_sign)
+                try cg.asmRegisterImmediate(single_tag, src_reg, .u(63))
+            else
+                try cg.asmRegisterRegister(.{ ._, .xor }, src_reg.to32(), src_reg.to32());
+            return ops[0];
+        },
+        else => {},
+    }
+    _ = try ops[1].toReg(.cl, cg);
+    const amount_lock = cg.register_manager.lockReg(.rcx);
+    defer if (amount_lock) |lock| cg.register_manager.unlockReg(lock);
+    while (try ops[0].toMutPair(cg)) {}
+    const regs = ops[0].tracking(cg).short.register_pair;
+    const pair_locks = cg.register_manager.lockRegs(2, regs);
+    defer for (pair_locks) |pair_lock| if (pair_lock) |lock| cg.register_manager.unlockReg(lock);
+    const src_reg = regs[src_index].to64();
+    const dst_reg = regs[~src_index].to64();
+    const fill_reg = (try cg.register_manager.allocReg(null, abi.RegisterClass.gp)).to64();
+    try cg.asmRegisterRegisterRegister(double_tag, dst_reg, src_reg, .cl);
+    try cg.asmRegisterRegister(single_tag, src_reg, .cl);
+    if (fill_sign) {
+        try cg.asmRegisterRegister(.{ ._, .mov }, fill_reg, src_reg);
+        try cg.asmRegisterImmediate(single_tag, fill_reg, .u(63));
+    } else try cg.asmRegisterRegister(.{ ._, .xor }, fill_reg.to32(), fill_reg.to32());
+    // Only the low 6 bits of the amount were used.
+    try cg.asmRegisterImmediate(.{ ._, .@"test" }, .cl, .u(64));
+    try cg.asmCmovccRegisterRegister(.nz, dst_reg, src_reg);
+    try cg.asmCmovccRegisterRegister(.nz, src_reg, fill_reg);
+    return ops[0];
+}
+
+/// Compares two integers for which `isPairInt` holds, without changing them.
+fn genPairCmp(cg: *CodeGen, op: std.math.CompareOperator, lhs: *Temp, rhs: *Temp) !Temp {
+    const signedness = cg.intInfo(lhs.typeOf(cg)).?.signedness;
+    try cg.spillEflagsIfOccupied();
+    while (try lhs.toPairOperand(cg) or try rhs.toPairOperand(cg)) {}
+    var pair_locks: [2][2]?RegisterLock = @splat(@splat(null));
+    for (&pair_locks, [_]*Temp{ lhs, rhs }) |*locks, temp| switch (temp.tracking(cg).short) {
+        .register_pair => |regs| locks.* = cg.register_manager.lockRegs(2, regs),
+        .indirect => |reg_off| locks[0] = cg.register_manager.lockReg(reg_off.reg),
+        else => {},
+    };
+    defer for (pair_locks) |locks| for (locks) |opt_lock| if (opt_lock) |lock| cg.register_manager.unlockReg(lock);
+    var lhs_parts = try cg.pairParts(lhs.*);
+    var rhs_parts = try cg.pairParts(rhs.*);
+    const cc: Condition = switch (op) {
+        .eq, .neq => cc: {
+            if (lhs_parts[0] == .imm) std.mem.swap([2]PairPart, &lhs_parts, &rhs_parts);
+            const tmp_regs = try cg.register_manager.allocRegs(2, @splat(null), abi.RegisterClass.gp);
+            if (rhs_parts[0].isImm(0) and rhs_parts[1].isImm(0)) {
+                try lhs_parts[0].emit(cg, .{ ._, .mov }, tmp_regs[0].to64());
+                try lhs_parts[1].emit(cg, .{ ._, .@"or" }, tmp_regs[0].to64());
+            } else {
+                for (tmp_regs, lhs_parts, rhs_parts) |tmp_reg, lhs_part, rhs_part| {
+                    try lhs_part.emit(cg, .{ ._, .mov }, tmp_reg.to64());
+                    if (!rhs_part.isImm(0)) try rhs_part.emit(cg, .{ ._, .xor }, tmp_reg.to64());
+                }
+                try cg.asmRegisterRegister(.{ ._, .@"or" }, tmp_regs[0].to64(), tmp_regs[1].to64());
+            }
+            break :cc if (op == .eq) .z else .nz;
+        },
+        .lt, .lte, .gte, .gt => cc: {
+            const less = op == .lt or op == .gt;
+            if (op == .lte or op == .gt) std.mem.swap([2]PairPart, &lhs_parts, &rhs_parts);
+            const tmp_reg = (try cg.register_manager.allocReg(null, abi.RegisterClass.gp)).to64();
+            const lhs_lo_reg = switch (lhs_parts[0]) {
+                .reg => |reg| reg,
+                else => lhs_lo_reg: {
+                    try lhs_parts[0].emit(cg, .{ ._, .mov }, tmp_reg);
+                    break :lhs_lo_reg tmp_reg;
+                },
+            };
+            try rhs_parts[0].emit(cg, .{ ._, .cmp }, lhs_lo_reg);
+            try lhs_parts[1].emit(cg, .{ ._, .mov }, tmp_reg);
+            try rhs_parts[1].emit(cg, .{ ._, .sbb }, tmp_reg);
+            break :cc switch (signedness) {
+                .signed => if (less) .l else .ge,
+                .unsigned => if (less) .b else .ae,
+            };
+        },
+    };
+    return cg.tempInit(.bool, .{ .eflags = cc });
+}
+
+/// Leaves only the low 64 bits of an integer for which `isPairInt` holds, if that is simple.
+fn toLowPart(cg: *CodeGen, temp: *Temp) !void {
+    switch (temp.tracking(cg).short) {
+        .register_pair, .load_frame => {},
+        else => return,
+    }
+    try temp.toLimb(switch (cg.intInfo(temp.typeOf(cg)).?.signedness) {
+        .signed => .i64,
+        .unsigned => .u64,
+    }, 0, cg);
+}
+
+/// Converts an integer of one register to the type `dst_ty`, for which `isPairInt` holds.
+fn genPairExtend(cg: *CodeGen, dst_ty: Type, temp: *Temp) !Temp {
+    const src_ty = temp.typeOf(cg);
+    const signedness = cg.intInfo(src_ty).?.signedness;
+    if (signedness == .signed) try cg.spillEflagsIfOccupied();
+    while (try temp.toRegClass(true, .general_purpose, cg)) {}
+    const lo_reg = temp.tracking(cg).short.register;
+    const src_size: u32 = @intCast(src_ty.abiSize(cg.pt.zcu));
+    switch (src_size) {
+        1, 2 => switch (signedness) {
+            .signed => try cg.asmRegisterRegister(.{ ._, .movsx }, lo_reg.to64(), registerAlias(lo_reg, src_size)),
+            .unsigned => try cg.asmRegisterRegister(.{ ._, .movzx }, lo_reg.to32(), registerAlias(lo_reg, src_size)),
+        },
+        4 => switch (signedness) {
+            .signed => try cg.asmRegisterRegister(.{ ._d, .movsx }, lo_reg.to64(), lo_reg.to32()),
+            .unsigned => try cg.asmRegisterRegister(.{ ._, .mov }, lo_reg.to32(), lo_reg.to32()),
+        },
+        else => {},
+    }
+    // From now on all of the register counts, also if it is spilled.
+    const lo_index = temp.unwrap(cg).temp;
+    try cg.freeValue(lo_index.tracking(cg).long, .{});
+    lo_index.tracking(cg).* = .init(.{ .register = lo_reg.to64() });
+    cg.temp_type[@backingInt(lo_index)] = .u64;
+    var hi = hi: {
+        const lo_lock = cg.register_manager.lockReg(lo_reg);
+        defer if (lo_lock) |lock| cg.register_manager.unlockReg(lock);
+        break :hi try cg.tempAllocReg(.u64, abi.RegisterClass.gp);
+    };
+    const hi_reg = hi.tracking(cg).short.register;
+    switch (signedness) {
+        .signed => {
+            try cg.asmRegisterRegister(.{ ._, .mov }, hi_reg.to64(), lo_reg.to64());
+            try cg.asmRegisterImmediate(.{ ._r, .sa }, hi_reg.to64(), .u(63));
+        },
+        // Keeps the flags.
+        .unsigned => try cg.asmRegisterImmediate(.{ ._, .mov }, hi_reg.to32(), .u(0)),
+    }
+    try temp.toPair(&hi, dst_ty, cg);
+    return temp.*;
+}
+
+/// Clears or sets the bits above those of the type of `temp`, which is in two registers.
+fn genPairWrap(cg: *CodeGen, temp: Temp) !void {
+    const int_info = cg.intInfo(temp.typeOf(cg)).?;
+    if (int_info.bits == 128) return;
+    const regs = temp.tracking(cg).short.register_pair;
+    const locks = cg.register_manager.lockRegs(2, regs);
+    defer for (locks) |opt_lock| if (opt_lock) |lock| cg.register_manager.unlockReg(lock);
+    try cg.truncateRegister(try cg.pt.intType(int_info.signedness, int_info.bits - 64), regs[1].to64());
 }
 
 fn tempFromOperand(cg: *CodeGen, op_ref: Air.Inst.Ref, op_dies: bool) InnerError!Temp {

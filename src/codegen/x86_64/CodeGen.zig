@@ -180145,7 +180145,7 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
             } },
         }, opts),
         inline .register_pair, .register_triple, .register_quadruple => |dst_regs, dst_tag| {
-            const src_info: ?struct { addr_reg: Register, addr_lock: RegisterLock } = src_info: switch (src_mcv) {
+            const src_info: ?struct { addr_reg: Register, addr_lock: ?RegisterLock } = src_info: switch (src_mcv) {
                 .undef, .memory, .indirect, .load_frame => null,
                 .register => |src_reg| switch (dst_regs[0].class()) {
                     .general_purpose => switch (src_reg.class()) {
@@ -180219,10 +180219,14 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
                     return;
                 },
                 .load_nav, .load_uav, .load_lazy_sym, .load_extern_func => {
-                    const src_addr_reg =
-                        (try self.register_manager.allocReg(null, abi.RegisterClass.gp)).to64();
-                    const src_addr_lock = self.register_manager.lockRegAssumeUnused(src_addr_reg);
-                    errdefer self.register_manager.unlockReg(src_addr_lock);
+                    // Not one of `dst_regs` from the allocator: they can belong to an instruction already,
+                    // see `airBr`, and it would be spilled here before it has its value.
+                    const src_addr_reg = switch (dst_regs[0].class()) {
+                        .general_purpose => dst_regs[0].to64(),
+                        else => (try self.register_manager.allocReg(null, abi.RegisterClass.gp)).to64(),
+                    };
+                    const src_addr_lock = self.register_manager.lockReg(src_addr_reg);
+                    errdefer if (src_addr_lock) |lock| self.register_manager.unlockReg(lock);
 
                     try self.genSetReg(src_addr_reg, .usize, src_mcv.address(), opts);
                     break :src_info .{ .addr_reg = src_addr_reg, .addr_lock = src_addr_lock };
@@ -180233,7 +180237,7 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
                     @tagName(src_mcv), ty.fmt(zcu),
                 }),
             };
-            defer if (src_info) |info| self.register_manager.unlockReg(info.addr_lock);
+            defer if (src_info) |info| if (info.addr_lock) |lock| self.register_manager.unlockReg(lock);
 
             for ([_]bool{ false, true }) |emit_hazard| {
                 var hazard_count: u3 = 0;

@@ -530,3 +530,156 @@ test "locals in loops with operations that need many registers" {
     try expectEqual(comptime saturateInLoop(-12345678901234567, 40), saturateInLoop(-12345678901234567, 40));
     try expectEqual(comptime overflowInLoop(-12345678901234567, 40), overflowInLoop(-12345678901234567, 40));
 }
+
+/// Runs `body` while `count` values are only in registers, or wherever the compiler puts them if there are
+/// more values than registers. Returns whether all of them are still the same afterwards.
+inline fn whileHolding(
+    comptime count: usize,
+    values: *const volatile [16]u64,
+    out: *volatile [16]u64,
+    arg: anytype,
+    comptime body: anytype,
+) @typeInfo(@TypeOf(body)).@"fn".return_type.? {
+    if (count == 0) return body(arg);
+    const value = values[count - 1];
+    const result = whileHolding(count - 1, values, out, arg, body);
+    out[count - 1] = value;
+    return result;
+}
+
+fn testHolding(arg: anytype, comptime body: anytype, expected: anytype) !void {
+    const S = struct {
+        noinline fn call(comptime count: usize, values: *const volatile [16]u64, out: *volatile [16]u64, a: @TypeOf(arg)) @TypeOf(expected) {
+            return whileHolding(count, values, out, a, body);
+        }
+    };
+    var values: [16]u64 = undefined;
+    for (&values, 0..) |*value, i| value.* = (i + 1) *% 0x9e3779b97f4a7c15;
+    inline for (0..values.len + 1) |count| {
+        var out: [16]u64 = @splat(0);
+        try expectEqual(expected, S.call(count, &values, &out, arg));
+        for (values[0..count], out[0..count]) |value, copy| try expectEqual(value, copy);
+    }
+}
+
+test "constant slice as the other result of a block while all registers are in use" {
+    const S = struct {
+        const other: []const u8 = "none";
+        inline fn orElse(q: *const ?[]const u8) []const u8 {
+            return q.* orelse other;
+        }
+        inline fn caught(q: *const anyerror![]const u8) []const u8 {
+            return q.* catch other;
+        }
+        inline fn chosen(q: *const struct { []const u8, u8 }) []const u8 {
+            return switch (q[1]) {
+                0 => q[0],
+                1 => other,
+                else => "more",
+            };
+        }
+    };
+    var opt: ?[]const u8 = null;
+    try testHolding(&opt, S.orElse, S.other);
+    opt = "some";
+    try testHolding(&opt, S.orElse, @as([]const u8, opt.?));
+    var eu: anyerror![]const u8 = error.Failed;
+    try testHolding(&eu, S.caught, S.other);
+    eu = "some";
+    try testHolding(&eu, S.caught, @as([]const u8, eu catch unreachable));
+    var pair: struct { []const u8, u8 } = .{ "some", 1 };
+    try testHolding(&pair, S.chosen, S.other);
+    pair[1] = 0;
+    try testHolding(&pair, S.chosen, pair[0]);
+}
+
+test "constant integer of two registers as the other result of a block while all registers are in use" {
+    const S = struct {
+        fn of(comptime T: type) type {
+            return struct {
+                const other: T = @truncate(0x123456789abcdef0fedcba9876543210);
+                inline fn orElse(q: *const ?T) T {
+                    return q.* orelse other;
+                }
+                inline fn chosen(q: *const struct { T, u8 }) T {
+                    return if (q[1] == 0) q[0] +% 1 else other;
+                }
+            };
+        }
+    };
+    inline for (.{ u65, u100, u128 }) |T| {
+        const other = S.of(T).other;
+        var opt: ?T = null;
+        try testHolding(&opt, S.of(T).orElse, other);
+        opt = 7 << 62;
+        try testHolding(&opt, S.of(T).orElse, @as(T, 7 << 62));
+        var pair: struct { T, u8 } = .{ 7 << 62, 1 };
+        try testHolding(&pair, S.of(T).chosen, other);
+        pair[1] = 0;
+        try testHolding(&pair, S.of(T).chosen, @as(T, (7 << 62) + 1));
+    }
+}
+
+test "optionals and error unions as the results of a block while all registers are in use" {
+    const S = struct {
+        const other: ?[]const u8 = "none";
+        const no: anyerror!u64 = error.Failed;
+        const yes: ?u64 = 0x123456789abcdef0;
+        inline fn optSlice(q: *const struct { ?[]const u8, u8 }) ?[]const u8 {
+            return if (q[1] == 0) q[0] else other;
+        }
+        inline fn errorUnion(q: *const struct { anyerror!u64, u8 }) anyerror!u64 {
+            return if (q[1] == 0) q[0] else no;
+        }
+        inline fn optInt(q: *const struct { ?u64, u8 }) ?u64 {
+            return if (q[1] == 0) q[0] else yes;
+        }
+    };
+    var opt_slice: struct { ?[]const u8, u8 } = .{ null, 1 };
+    try testHolding(&opt_slice, S.optSlice, S.other);
+    var eu: struct { anyerror!u64, u8 } = .{ 5, 1 };
+    try testHolding(&eu, S.errorUnion, S.no);
+    var opt_int: struct { ?u64, u8 } = .{ null, 1 };
+    try testHolding(&opt_int, S.optInt, S.yes);
+}
+
+test "constant condition of a labeled switch while all registers are in use" {
+    const S = struct {
+        inline fn wide(q: *const struct { u128, u32 }) u32 {
+            var steps: u32 = 0;
+            return sw: switch (q[0]) {
+                0 => {
+                    steps += q[1];
+                    continue :sw 1 << 100;
+                },
+                1 << 100 => {
+                    steps += 10 * q[1];
+                    continue :sw 0xffff_ffff_ffff_ffff_0000_0000_0000_0001;
+                },
+                0xffff_ffff_ffff_ffff_0000_0000_0000_0001 => steps,
+                else => 0,
+            };
+        }
+    };
+    var start: struct { u128, u32 } = .{ 0, 3 };
+    try testHolding(&start, S.wide, @as(u32, 33));
+}
+
+test "integer of two registers to a vector register while all registers are in use" {
+    const S = struct {
+        inline fn float(q: *const struct { u128, u128, u8 }) f128 {
+            const sum = q[0] +% q[1];
+            return if (q[2] == 0) @bitCast(sum) else 1.5;
+        }
+        inline fn vector(q: *const struct { u128, u128, u8 }) @Vector(4, u32) {
+            const sum = q[0] +% q[1];
+            return if (q[2] == 0) @bitCast(sum) else .{ 1, 2, 3, 4 };
+        }
+    };
+    var q: struct { u128, u128, u8 } = .{ 0x3fff << 112, 1 << 111, 0 };
+    try testHolding(&q, S.float, @as(f128, 1.5));
+    try testHolding(&q, S.vector, @as(@Vector(4, u32), @bitCast(q[0] + q[1])));
+    q[2] = 1;
+    try testHolding(&q, S.float, @as(f128, 1.5));
+    try testHolding(&q, S.vector, @as(@Vector(4, u32), .{ 1, 2, 3, 4 }));
+}

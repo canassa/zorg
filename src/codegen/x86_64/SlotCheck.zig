@@ -1078,7 +1078,7 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
                 if (!is_read) continue;
                 try check.verifyReg(index, state, old_id orelse continue, new_id.?, switch (mnemonic) {
                     // These can leave their first operand as it was.
-                    .bsf, .bsr => 8,
+                    .bsf, .bsr => if (i == 0) 8 else regBytes(old_reg),
                     else => if (old_reg.class() == .gphi) 2 else regBytes(old_reg),
                 });
             },

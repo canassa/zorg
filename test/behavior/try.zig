@@ -209,3 +209,41 @@ test "try pointer expression alignment" {
     var x: anyerror!u32 = 10;
     try S.doTheTest(&x);
 }
+
+const Failure = error{ First, Second };
+
+noinline fn valueOrError(comptime T: type, fail: bool, value: T) Failure!T {
+    return if (fail) error.First else value;
+}
+
+noinline fn modifyPayload(comptime T: type, value: T, operand: T, results: *[5]T) Failure!T {
+    const result = valueOrError(T, false, value);
+    results[0] = (try result) +% operand;
+    results[1] = ~(try result);
+    results[2] = (try result) ^ operand;
+    results[3] = (try result) -% operand;
+    results[4] = (try result) << 3;
+    return result;
+}
+
+noinline fn modifyPayloadInLoop(comptime T: type, value: T, operand: T, n: usize) Failure!T {
+    const result = valueOrError(T, false, value);
+    var sum: T = 0;
+    for (0..n) |_| sum +%= (try result) ^ operand;
+    return sum;
+}
+
+test "modify the payload of an error union that is used again" {
+    inline for (.{ u8, u16, u32, u40, u64, i64, u128 }) |T| {
+        const value: T = @truncate(0x1234_5678_9abc_def0_1357);
+        const operand: T = @truncate(0x7f3f_1f0f_ffff_0f0f);
+        var results: [5]T = undefined;
+        try expect((try modifyPayload(T, value, operand, &results)) == value);
+        try expect(results[0] == value +% operand);
+        try expect(results[1] == ~value);
+        try expect(results[2] == value ^ operand);
+        try expect(results[3] == value -% operand);
+        try expect(results[4] == value << 3);
+        try expect((try modifyPayloadInLoop(T, value, operand, 3)) == (value ^ operand) *% 3);
+    }
+}

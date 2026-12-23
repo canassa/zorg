@@ -11475,9 +11475,30 @@ fn flushInputSection(elf: *Elf, isi: InputSection.Index) Error!void {
         path.fmtEscapeString(),
         fmtMemberString(ii.member(elf)),
     });
+    if (elf.getNodeShndx(isi.node(elf)) == elf.shndx.eh_frame) elf.fillEhFrame(isi.node(elf).slice(&elf.mf));
     // The input section should already be considered to have moved, because it is created as moved
     // and pending calls to `flushInputSection` always happen before pending calls to `flushMoved`.
     assert(isi.node(elf).hasMoved(&elf.mf));
+}
+
+/// An entry of length zero ends `.eh_frame`, so readers would miss everything after the zeroes at the
+/// end of an input section: its own end marker, or what its size lacks to a multiple of its alignment.
+/// Makes them part of the last entry, where they mean `std.dwarf.CFA.nop`.
+fn fillEhFrame(elf: *Elf, eh_frame: []u8) void {
+    const endian = elf.targetEndian();
+    var last: ?usize = null;
+    var end: usize = 0;
+    while (eh_frame.len - end >= 4) {
+        const len = std.mem.readInt(u32, eh_frame[end..][0..4], endian);
+        if (len == 0) break;
+        // This is the marker of a 64-bit length, or the section is invalid.
+        if (len > eh_frame.len - end - 4) return;
+        last = end;
+        end += 4 + len;
+    }
+    const last_offset = last orelse return;
+    if (!std.mem.allEqual(u8, eh_frame[end..], 0)) return;
+    std.mem.writeInt(u32, eh_frame[last_offset..][0..4], @intCast(eh_frame.len - last_offset - 4), endian);
 }
 
 fn flushElfOffset(elf: *Elf, ni: MappedFile.Node.Index) void {

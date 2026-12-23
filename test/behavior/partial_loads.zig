@@ -350,3 +350,260 @@ noinline fn temporary(x: u32, y: u32) u32 {
 test "elements of a temporary array" {
     try expectEqual(604 + 0, temporary(3, 1));
 }
+
+const Big = struct {
+    a: u64,
+    b: u32,
+    c: u8,
+    d: [3]u64,
+    e: f64,
+    f: Inner,
+
+    const Inner = struct { x: u32, y: u64 };
+
+    fn init(n: u32) Big {
+        return .{ .a = n, .b = n + 1, .c = @truncate(n + 2), .d = .{ n, n + 3, n + 4 }, .e = @floatFromInt(n + 5), .f = .{ .x = n + 6, .y = n + 7 } };
+    }
+};
+
+noinline fn loadBeforeLoop(items: []Big, n: u32) u64 {
+    const first = items[0];
+    var sum: u64 = 0;
+    for (0..n) |i| {
+        sum = sum *% 3 +% first.b +% first.d[i % 3];
+        items[0].b +%= 5;
+        items[0].d[i % 3] +%= 9;
+    }
+    return sum;
+}
+
+noinline fn loadInLoop(items: []Big, n: u32) u64 {
+    var previous: u64 = 0;
+    var sum: u64 = 0;
+    var i: usize = 0;
+    while (i < n) {
+        const v = items[i % items.len];
+        items[i % items.len] = .init(@intCast(i));
+        i += 1;
+        items[i % items.len].b += 1;
+        sum = sum *% 7 +% v.b +% previous;
+        if (v.b & 1 == 0) continue;
+        previous = v.a;
+    }
+    return sum;
+}
+
+test "fields of loads before and in loops that change the memory" {
+    const expected = comptime expected: {
+        var a = [_]Big{ .init(1), .init(2), .init(3) };
+        const before = loadBeforeLoop(&a, 7);
+        break :expected .{ before, loadInLoop(&a, 11) };
+    };
+    var a = [_]Big{ .init(1), .init(2), .init(3) };
+    try expectEqual(expected[0], loadBeforeLoop(&a, 7));
+    try expectEqual(expected[1], loadInLoop(&a, 11));
+}
+
+const Padded = extern struct { a: u8, b: u32, c: u8, d: u64, e: u16 };
+
+noinline fn copyAndField(dest: *Padded, src: *Padded) u64 {
+    const v = src.*;
+    src.d = 1;
+    src.a = 2;
+    dest.* = v;
+    return v.d + v.a;
+}
+
+noinline fn copyInBranch(dest: *Padded, src: *Padded, copy: bool) u64 {
+    const v = src.*;
+    src.* = .{ .a = 0, .b = 0, .c = 0, .d = 0, .e = 0 };
+    if (copy) dest.* = v;
+    return v.b;
+}
+
+test "values that are also copied keep all fields" {
+    const start: Padded = .{ .a = 3, .b = 4, .c = 5, .d = 6, .e = 7 };
+    var src = start;
+    var dest: Padded = .{ .a = 0, .b = 0, .c = 0, .d = 0, .e = 0 };
+    try expectEqual(9, copyAndField(&dest, &src));
+    try expectEqual(start, dest);
+    src = start;
+    dest.c = 100;
+    try expectEqual(4, copyInBranch(&dest, &src, false));
+    try expectEqual(100, dest.c);
+    src = start;
+    try expectEqual(4, copyInBranch(&dest, &src, true));
+    try expectEqual(start, dest);
+}
+
+noinline fn takeWhole(v: Padded) u64 {
+    return v.a + v.b + v.c + v.d + v.e;
+}
+
+noinline fn passAndField(src: *Padded) u64 {
+    const v = src.*;
+    src.d = 1000;
+    return takeWhole(v) * 100 + v.d;
+}
+
+noinline fn returnWhole(src: *Padded, seen: *u64) Padded {
+    const v = src.*;
+    seen.* = v.b;
+    src.b = 1;
+    return v;
+}
+
+test "values that are also passed or returned keep all fields" {
+    var src: Padded = .{ .a = 3, .b = 4, .c = 5, .d = 6, .e = 7 };
+    try expectEqual(2506, passAndField(&src));
+    var seen: u64 = 0;
+    const result = returnWhole(&src, &seen);
+    try expectEqual(Padded{ .a = 3, .b = 4, .c = 5, .d = 1000, .e = 7 }, result);
+    try expectEqual(4, seen);
+}
+
+const TagFirst = union(enum(u64)) { a: [3]u32, b: u8 = 0xffff_ffff_ffff, c: u16 };
+
+noinline fn onlyTag(items: []TagFirst) u64 {
+    var sum: u64 = 0;
+    for (items) |*p| {
+        const v = p.*;
+        p.* = .{ .a = .{ 1, 2, 3 } };
+        sum = sum *% 5 +% @backingInt(v);
+    }
+    return sum;
+}
+
+test "tag of a union with a large tag type" {
+    var items = [_]TagFirst{ .{ .b = 3 }, .{ .a = .{ 9, 9, 9 } }, .{ .c = 4 } };
+    const b: u64 = @backingInt(TagFirst.b);
+    try expectEqual((b *% 5 +% @backingInt(TagFirst.a)) *% 5 +% @backingInt(TagFirst.c), onlyTag(&items));
+}
+
+const TwoWords = packed struct(u128) { a: u3, b: u61, c: i7, d: bool, e: u56 };
+const WithBits = struct { x: u64, bits: TwoWords, small: packed struct(u16) { p: u5, q: u11 }, z: bool };
+
+noinline fn packedFields(p: *TwoWords, q: *WithBits) [6]i64 {
+    const v = p.*;
+    const w = q.*;
+    p.* = @bitCast(@as(u128, 0));
+    q.bits = @bitCast(~@as(u128, 0));
+    q.small = .{ .p = 1, .q = 2 };
+    return .{ v.a, v.c, @intFromBool(v.d), w.bits.c, w.small.q, @intCast(w.bits.e) };
+}
+
+test "fields of packed structs that are overwritten" {
+    var bits: TwoWords = .{ .a = 5, .b = 1 << 60, .c = -3, .d = true, .e = 12345 };
+    var with: WithBits = .{ .x = 1, .bits = .{ .a = 1, .b = 2, .c = -64, .d = false, .e = 54321 }, .small = .{ .p = 31, .q = 2047 }, .z = true };
+    try expectEqual([6]i64{ 5, -3, 1, -64, 2047, 54321 }, packedFields(&bits, &with));
+}
+
+noinline fn unaligned(p: *align(1) Big) [3]u64 {
+    const v = p.*;
+    p.a = 0;
+    p.d[2] = 0;
+    return .{ v.a, v.d[2], @trunc(v.e) };
+}
+
+const LowField = struct { x: u8, v: @Vector(4, f32) align(4), w: @Vector(4, u32) align(1), y: u64 };
+
+noinline fn lowFields(p: *LowField) [2]f32 {
+    const v = p.*;
+    p.v = @splat(0);
+    p.w = @splat(0);
+    const w: @Vector(4, f32) = @floatFromInt(v.w);
+    return .{ @reduce(.Add, v.v), @reduce(.Add, w) };
+}
+
+test "fields with less than the natural alignment" {
+    var bytes: [@sizeOf(Big) + 8]u8 align(8) = undefined;
+    inline for (.{ 0, 1, 3, 4 }) |offset| {
+        const p: *align(1) Big = @ptrCast(bytes[offset..][0..@sizeOf(Big)]);
+        p.* = .init(70);
+        try expectEqual([3]u64{ 70, 74, 75 }, unaligned(p));
+    }
+    var items: [3]LowField = @splat(.{ .x = 1, .v = .{ 1, 2, 3, 4 }, .w = .{ 5, 6, 7, 8 }, .y = 2 });
+    for (&items) |*p| try expectEqual([2]f32{ 10, 26 }, lowFields(p));
+}
+
+const Method = struct {
+    items: []const u32,
+    base: u64,
+    extra: [4]u64,
+
+    fn sum(m: *const Method) u64 {
+        var s = m.base;
+        for (m.items) |x| s += x;
+        return s + m.extra[1];
+    }
+};
+
+noinline fn throughLocal(p: *Method) u64 {
+    const copy = p.*;
+    const again = copy;
+    p.* = .{ .items = &.{}, .base = 0, .extra = @splat(0) };
+    return again.sum() * 10 + copy.items.len;
+}
+
+test "fields read through a copy of a copy" {
+    var m: Method = .{ .items = &.{ 1, 2, 3 }, .base = 10, .extra = .{ 0, 100, 0, 0 } };
+    try expectEqual(1163, throughLocal(&m));
+    try expectEqual(0, m.base);
+}
+
+const Choice = union(enum(u32)) { small: u8, vector: @Vector(4, u32), words: [3]u64 };
+
+noinline fn unalignedUnion(p: *align(1) Choice) u64 {
+    const v = p.*;
+    p.* = .{ .words = @splat(1) };
+    return switch (v) {
+        .small => |x| x,
+        .vector => |x| @reduce(.Add, x),
+        .words => |x| x[2],
+    };
+}
+
+test "tag and payload of a union with less than the natural alignment" {
+    var bytes: [@sizeOf(Choice) + 16]u8 align(16) = undefined;
+    inline for (.{ 0, 1, 2, 7, 8 }) |offset| {
+        const p: *align(1) Choice = @ptrCast(bytes[offset..][0..@sizeOf(Choice)]);
+        p.* = .{ .small = 200 };
+        try expectEqual(200, unalignedUnion(p));
+        p.* = .{ .vector = .{ 1, 2, 3, 4 } };
+        try expectEqual(10, unalignedUnion(p));
+        try expectEqual(1, unalignedUnion(p));
+    }
+}
+
+noinline fn mix(a: u64, b: u64) u64 {
+    return a *% 31 +% b;
+}
+
+noinline fn manyParts(p: *[8]Big) u64 {
+    const v0 = p[0];
+    const v1 = p[1];
+    const v2 = p[2];
+    const v3 = p[3];
+    const v4 = p[4];
+    const v5 = p[5];
+    for (p) |*x| x.* = .init(0);
+    var s = mix(v0.a, v1.b);
+    s = mix(s, v2.c);
+    if (s % 2 == 0) s = mix(s, v3.f.y);
+    s = mix(s, v4.a) + v5.b;
+    return mix(s, v0.b) + v1.a + v2.d[1] + v3.b + v4.f.x + @as(u64, @trunc(v5.e));
+}
+
+test "more parts than registers across calls" {
+    const init = comptime init: {
+        var a: [8]Big = undefined;
+        for (&a, 0..) |*x, i| x.* = .init(100 * i + 7);
+        break :init a;
+    };
+    const expected = comptime expected: {
+        var a = init;
+        break :expected manyParts(&a);
+    };
+    var a = init;
+    try expectEqual(expected, manyParts(&a));
+}

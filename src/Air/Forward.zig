@@ -12,17 +12,49 @@
 //!
 //! No access of any other memory moves, so it does not matter what is written in between. A local
 //! with a name for the debugger stays as it is.
+//!
+//! On the way, it loads only the needed parts of structs and unions. If all uses of a load read one
+//! field or the tag, also through a forwarded local, only these are loaded:
+//!
+//!     %1 = load(%0)                    %1 = struct_field_ptr(%0, 1)
+//!     ...                              %2 = load(%1)
+//!     %3 = agg_field_val(%1, 1)        ...
+//!
+//! They are loaded where the whole was loaded, so what is written before a use does not matter.
 
 const Forward = @This();
 
+pt: Zcu.PerThread,
 zcu: *Zcu,
 air: *const Air,
-/// For each instruction, the index in `locals` of the local that the pointer it returns points into.
+/// For each instruction, the index in `locals` of the local that the pointer it returns points into,
+/// or `load_bit` and the index in `loads` of the load that it is.
 roots: []u32,
 locals: std.ArrayList(Local) = .empty,
+loads: std.ArrayList(Load) = .empty,
+/// What is loaded for each part of each load that is split.
+part_values: std.ArrayList(Air.Inst.Ref) = .empty,
 next_scope_id: u32 = 0,
 
 const no_root = std.math.maxInt(u32);
+const load_bit = 1 << 31;
+
+/// Which fields of a struct or union are used, by index, and `tag_part`.
+const Parts = std.bit_set.Integer(64);
+const tag_part = 63;
+
+/// A load of a struct or union that is larger than a register.
+const Load = struct {
+    inst: Air.Inst.Index,
+    ptr: Air.Inst.Ref,
+    ty: Type,
+    parts: Parts = .empty,
+    /// There are uses of more than one part at a time.
+    whole: bool = false,
+    is_split: bool = false,
+    /// The index in `part_values` of the first part.
+    first_part: u32 = undefined,
+};
 
 const Local = struct {
     /// The `Scope.id` of the body with the store.
@@ -32,6 +64,9 @@ const Local = struct {
     value: Air.Inst.Ref = .none,
     has_load: bool = false,
     failed: bool = false,
+    /// What is read of `value` other than by loads of all of it, if it is one of `loads`.
+    parts: Parts = .empty,
+    whole: bool = false,
 
     fn canForward(local: Local) bool {
         return local.has_load and !local.failed;
@@ -53,22 +88,29 @@ const Scope = struct {
 
 const Error = Allocator.Error || error{Unsupported};
 
-pub fn run(zcu: *Zcu, air: *Air) Allocator.Error!void {
-    if (std.mem.findScalar(Air.Inst.Tag, air.instructions.items(.tag), .alloc) == null) return;
+pub fn run(pt: Zcu.PerThread, air: *Air) Allocator.Error!void {
+    for (air.instructions.items(.tag)) |tag| switch (tag) {
+        .alloc, .agg_field_val, .get_union_tag => break,
+        else => {},
+    } else return;
 
+    const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const roots = try gpa.alloc(u32, air.instructions.len);
     defer gpa.free(roots);
     @memset(roots, no_root);
-    var forward: Forward = .{ .zcu = zcu, .air = air, .roots = roots };
+    var forward: Forward = .{ .pt = pt, .zcu = zcu, .air = air, .roots = roots };
     defer forward.locals.deinit(gpa);
+    defer forward.loads.deinit(gpa);
+    defer forward.part_values.deinit(gpa);
     forward.analyzeBody(air.getMainBody(), null, 0) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.Unsupported => return,
     };
+    const has_split = try forward.splitLoads();
     for (forward.locals.items) |local| {
         if (local.canForward()) break;
-    } else return;
+    } else if (!has_split) return;
 
     var instructions: std.MultiArrayList(Air.Inst) = .empty;
     var extra: std.ArrayList(u32) = .empty;
@@ -114,12 +156,15 @@ fn analyzeInst(f: *Forward, inst: Air.Inst.Index, scope: *const Scope) Error!voi
             return f.locals.append(zcu.gpa, .{});
         },
         .store, .store_safe => {
-            f.escape(data.bin_op.rhs);
-            const local = f.rootOf(data.bin_op.lhs) orelse return;
+            const local = f.rootOf(data.bin_op.lhs) orelse return f.escape(data.bin_op.rhs);
+            // `splitLoads` decides about a stored load.
+            const stored_load = f.loadOf(data.bin_op.rhs);
+            if (stored_load == null) f.escape(data.bin_op.rhs);
             const value_ty = air.typeOf(data.bin_op.rhs, &zcu.intern_pool);
             if (local.value != .none or !f.isLocal(data.bin_op.lhs) or
                 value_ty.toIntern() != air.typeOf(data.bin_op.lhs, &zcu.intern_pool).childType(zcu).toIntern())
             {
+                if (stored_load) |load| load.whole = true;
                 local.failed = true;
                 return;
             }
@@ -131,12 +176,26 @@ fn analyzeInst(f: *Forward, inst: Air.Inst.Index, scope: *const Scope) Error!voi
             local.scope_id = scope.id;
             local.loop_depth = scope.loop_depth;
         },
-        .load, .unwrap_errunion_err_ptr => f.analyzeLoad(data.ty_op.operand, tag == .load, scope),
+        .load => {
+            try f.addLoad(inst, data.ty_op.ty, data.ty_op.operand);
+            f.analyzeLoad(data.ty_op.operand, inst, scope);
+        },
+        .slice_elem_val, .ptr_elem_val => {
+            f.escape(data.bin_op.lhs);
+            f.escape(data.bin_op.rhs);
+            try f.addLoad(inst, air.typeOf(data.bin_op.lhs, &zcu.intern_pool).childType(zcu), data.bin_op.lhs);
+        },
+        .agg_field_val => {
+            const field = air.extraData(Air.StructField, data.ty_pl.payload).data;
+            if (f.loadOf(field.struct_operand)) |load| load.parts.set(field.field_index);
+        },
+        .get_union_tag => if (f.loadOf(data.ty_op.operand)) |load| load.parts.set(tag_part),
+        .unwrap_errunion_err_ptr => f.analyzeLoad(data.ty_op.operand, null, scope),
         .is_null_ptr,
         .is_non_null_ptr,
         .is_err_ptr,
         .is_non_err_ptr,
-        => f.analyzeLoad(data.un_op, false, scope),
+        => f.analyzeLoad(data.un_op, null, scope),
         .ptr_cast,
         .struct_field_ptr_index_0,
         .struct_field_ptr_index_1,
@@ -162,8 +221,8 @@ fn analyzeInst(f: *Forward, inst: Air.Inst.Index, scope: *const Scope) Error!voi
     }
 }
 
-/// `whole`: the load reads all that `ptr` points to.
-fn analyzeLoad(f: *Forward, ptr: Air.Inst.Ref, whole: bool, scope: *const Scope) void {
+/// `load`: the instruction, if it reads all that `ptr` points to.
+fn analyzeLoad(f: *Forward, ptr: Air.Inst.Ref, load: ?Air.Inst.Index, scope: *const Scope) void {
     const zcu = f.zcu;
     const local = f.rootOf(ptr) orelse return;
     if (local.value == .none or !scope.isIn(local.scope_id)) {
@@ -171,7 +230,7 @@ fn analyzeLoad(f: *Forward, ptr: Air.Inst.Ref, whole: bool, scope: *const Scope)
         return;
     }
     const value_ty = f.air.typeOf(local.value, &zcu.intern_pool);
-    if (whole and f.isLocal(ptr)) {
+    if (load != null and f.isLocal(ptr)) {
         // A backend can keep a scalar local that a loop reads in a register for all of it.
         if (scope.loop_depth > local.loop_depth and isScalar(value_ty, zcu)) local.failed = true;
     } else {
@@ -179,6 +238,163 @@ fn analyzeLoad(f: *Forward, ptr: Air.Inst.Ref, whole: bool, scope: *const Scope)
         if (value_ty.abiSize(zcu) <= 8 or local.value.toInterned() != null) local.failed = true;
     }
     local.has_load = true;
+    if (f.loadOf(local.value) == null) return;
+    if (f.fieldOf(ptr)) |index| local.parts.set(index) else if (load == null or f.loadOf(load.?.toRef()) == null) local.whole = true;
+}
+
+/// The index of the outermost field of a local that `ptr` points into, null for all of it.
+fn fieldOf(f: *const Forward, ptr: Air.Inst.Ref) ?u32 {
+    const inst = ptr.toIndex().?;
+    const data = f.air.instructions.items(.data)[@backingInt(inst)];
+    const tag = f.air.instructions.items(.tag)[@backingInt(inst)];
+    const operand = switch (tag) {
+        .alloc => return null,
+        .struct_field_ptr => f.air.extraData(Air.StructField, data.ty_pl.payload).data.struct_operand,
+        .ptr_elem_ptr => f.air.extraData(Air.Bin, data.ty_pl.payload).data.lhs,
+        else => data.ty_op.operand,
+    };
+    return f.fieldOf(operand) orelse switch (tag) {
+        .struct_field_ptr => f.air.extraData(Air.StructField, data.ty_pl.payload).data.field_index,
+        .struct_field_ptr_index_0 => 0,
+        .struct_field_ptr_index_1 => 1,
+        .struct_field_ptr_index_2 => 2,
+        .struct_field_ptr_index_3 => 3,
+        else => null,
+    };
+}
+
+/// `inst` loads a `ty` from `ptr`, or from an element of it.
+fn addLoad(f: *Forward, inst: Air.Inst.Index, ty: Type, ptr: Air.Inst.Ref) Error!void {
+    const zcu = f.zcu;
+    const field_count = switch (ty.zigTypeTag(zcu)) {
+        .@"struct" => ty.structFieldCount(zcu),
+        .@"union" => zcu.typeToUnion(ty).?.field_types.len,
+        else => return,
+    };
+    if (field_count > tag_part or ty.abiSize(zcu) <= 8) return;
+    const ptr_info = f.air.typeOf(ptr, &zcu.intern_pool).ptrInfo(zcu);
+    if (ptr_info.flags.is_volatile or ptr_info.flags.vector_index != .none or ptr_info.packed_offset.host_size != 0 or
+        ptr_info.flags.address_space != .generic) return;
+    f.roots[@backingInt(inst)] = load_bit | @as(u32, @intCast(f.loads.items.len));
+    try f.loads.append(zcu.gpa, .{ .inst = inst, .ptr = ptr, .ty = ty });
+}
+
+/// Finds the loads of which only parts are needed. Returns whether there are any.
+fn splitLoads(f: *Forward) Allocator.Error!bool {
+    for (f.locals.items) |local| {
+        const load = f.loadOf(local.value) orelse continue;
+        load.parts.setUnion(local.parts);
+        if (local.whole or !local.canForward()) load.whole = true;
+    }
+    var any = false;
+    var i = f.loads.items.len;
+    // The uses of a load from a local are uses of the one that was stored there, which comes before it.
+    while (i > 0) {
+        i -= 1;
+        const load = &f.loads.items[i];
+        if (f.forwardedFrom(load)) |local| {
+            if (f.loadOf(local.value)) |stored| if (f.isLocal(load.ptr)) {
+                stored.parts.setUnion(load.parts);
+                if (load.whole) stored.whole = true;
+            };
+        } else if (!load.whole and load.parts.mask != 0 and f.isWorthSplitting(load)) {
+            load.is_split = true;
+            load.first_part = @intCast(f.part_values.items.len);
+            try f.part_values.appendNTimes(f.zcu.gpa, .none, load.parts.count());
+            any = true;
+        }
+    }
+    return any;
+}
+
+fn isWorthSplitting(f: *const Forward, load: *const Load) bool {
+    const zcu = f.zcu;
+    var size: u64 = 0;
+    var it = load.parts.iterator(.{});
+    while (it.next()) |part| {
+        if (load.ty.zigTypeTag(zcu) == .@"struct" and load.ty.structFieldIsComptime(part, zcu)) return false;
+        const part_ty = f.partType(load.ty, part);
+        if (!part_ty.hasRuntimeBits(zcu)) return false;
+        size += part_ty.abiSize(zcu);
+    }
+    // Fields of a union overlap, and each is loaded even if the tag says that another one is active.
+    return size <= load.ty.abiSize(zcu);
+}
+
+fn partType(f: *const Forward, ty: Type, part: usize) Type {
+    return if (part == tag_part) ty.unionTagTypeRuntime(f.zcu).? else ty.fieldType(part, f.zcu);
+}
+
+fn loadOf(f: *const Forward, ref: Air.Inst.Ref) ?*Load {
+    const inst = ref.toIndexAllowNone() orelse return null;
+    const root = f.roots[@backingInt(inst)];
+    return if (root == no_root or root & load_bit == 0) null else &f.loads.items[root & ~@as(u32, load_bit)];
+}
+
+/// The forwarded local that `load` reads.
+fn forwardedFrom(f: *const Forward, load: *const Load) ?*Local {
+    if (f.air.instructions.items(.tag)[@backingInt(load.inst)] != .load) return null;
+    const local = f.rootOf(load.ptr) orelse return null;
+    return if (local.canForward()) local else null;
+}
+
+/// The split load whose value `ref` is.
+fn splitLoadOf(f: *const Forward, ref: Air.Inst.Ref) ?*const Load {
+    var load = f.loadOf(ref) orelse return null;
+    while (f.forwardedFrom(load)) |local| {
+        if (!f.isLocal(load.ptr)) return null;
+        load = f.loadOf(local.value) orelse return null;
+    }
+    return if (load.is_split) load else null;
+}
+
+fn partValue(f: *const Forward, load: *const Load, part: u32) *Air.Inst.Ref {
+    const before = load.parts.mask & ((@as(u64, 1) << @intCast(part)) - 1);
+    return &f.part_values.items[load.first_part + @popCount(before)];
+}
+
+/// Adds the loads of the parts of `load`.
+fn addParts(f: *Forward, c: *Copier, load: *const Load) Copier.CopyError!void {
+    const pt = f.pt;
+    const zcu = f.zcu;
+    const ip = &zcu.intern_pool;
+    const data = f.air.instructions.items(.data)[@backingInt(load.inst)];
+    var ptr = try c.ref(load.ptr);
+    var ptr_ty = f.air.typeOf(load.ptr, ip);
+    const tag = f.air.instructions.items(.tag)[@backingInt(load.inst)];
+    if (tag != .load) {
+        ptr_ty = try ptr_ty.elemPtrType(null, pt);
+        ptr = try addBin(c, if (tag == .slice_elem_val) .slice_elem_ptr else .ptr_elem_ptr, ptr_ty, ptr, try c.ref(data.bin_op.rhs));
+    }
+    var it = load.parts.iterator(.{});
+    while (it.next()) |part| {
+        const part_ty = f.partType(load.ty, part);
+        const part_ptr = if (part == tag_part) tag_ptr: {
+            const offset = load.ty.unionGetLayout(zcu).tagOffset();
+            const ptr_align = ptr_ty.ptrInfo(zcu).flags.alignment;
+            const tag_ptr_ty = try pt.ptrType(.{ .child = part_ty.toIntern(), .flags = .{
+                .alignment = if (ptr_align == .none) .none else ptr_align.minStrict(part_ty.abiAlignment(zcu)),
+                .is_const = true,
+            } });
+            const start = if (offset == 0) ptr else start: {
+                const bytes = try add(c, .{ .tag = .ptr_cast, .data = .{ .ty_op = .{ .ty = .manyptr_const_u8, .operand = ptr } } });
+                break :start try addBin(c, .ptr_add, .manyptr_const_u8, bytes, .fromValue(try pt.intValue(.usize, offset)));
+            };
+            break :tag_ptr try add(c, .{ .tag = .ptr_cast, .data = .{ .ty_op = .{ .ty = tag_ptr_ty, .operand = start } } });
+        } else field_ptr: {
+            const payload: u32 = @intCast(c.extra.items.len);
+            try c.extra.appendSlice(c.gpa, &.{ @backingInt(ptr), @intCast(part) });
+            const field_ptr_ty = try ptr_ty.fieldPtrType(@intCast(part), pt);
+            break :field_ptr try add(c, .{ .tag = .struct_field_ptr, .data = .{ .ty_pl = .{ .ty = field_ptr_ty, .payload = payload } } });
+        };
+        f.partValue(load, @intCast(part)).* = try add(c, .{ .tag = .load, .data = .{ .ty_op = .{ .ty = part_ty, .operand = part_ptr } } });
+    }
+}
+
+fn addBin(c: *Copier, tag: Air.Inst.Tag, ty: Type, lhs: Air.Inst.Ref, rhs: Air.Inst.Ref) Copier.CopyError!Air.Inst.Ref {
+    const payload: u32 = @intCast(c.extra.items.len);
+    try c.extra.appendSlice(c.gpa, &.{ @backingInt(lhs), @backingInt(rhs) });
+    return add(c, .{ .tag = tag, .data = .{ .ty_pl = .{ .ty = ty, .payload = payload } } });
 }
 
 /// `inst` returns a pointer to `ptr_ty`'s child, a part of what `ptr` points to, or all of it if `same`.
@@ -216,13 +432,13 @@ fn isScalar(ty: Type, zcu: *const Zcu) bool {
 
 /// Any use but those above.
 fn escape(f: *Forward, ref: Air.Inst.Ref) void {
-    if (f.rootOf(ref)) |local| local.failed = true;
+    if (f.rootOf(ref)) |local| local.failed = true else if (f.loadOf(ref)) |load| load.whole = true;
 }
 
-fn rootOf(f: *Forward, ref: Air.Inst.Ref) ?*Local {
+fn rootOf(f: *const Forward, ref: Air.Inst.Ref) ?*Local {
     const inst = ref.toIndexAllowNone() orelse return null;
     const root = f.roots[@backingInt(inst)];
-    return if (root == no_root) null else &f.locals.items[root];
+    return if (root & load_bit != 0) null else &f.locals.items[root];
 }
 
 /// Whether `ref`, which has a root, points to all of it.
@@ -340,7 +556,7 @@ pub fn ownShape(tag: Air.Inst.Tag) ?Inline.Shape {
     };
 }
 
-/// Called for each instruction that `c` copies. Returns whether it is part of a forwarded local.
+/// Called for each instruction that `c` copies. Returns whether it is part of a forwarded local or a split load.
 pub fn replace(f: *Forward, c: *Copier, inst: Air.Inst.Index) Copier.CopyError!bool {
     const data = f.air.instructions.items(.data)[@backingInt(inst)];
     const ptr: Air.Inst.Ref, const result: union(enum) { all, un_op: Air.Inst.Tag, ty_op: Air.Inst.Tag } =
@@ -349,7 +565,29 @@ pub fn replace(f: *Forward, c: *Copier, inst: Air.Inst.Index) Copier.CopyError!b
                 const local = f.rootOf(data.bin_op.lhs) orelse return false;
                 return local.canForward();
             },
-            .load => .{ data.ty_op.operand, .all },
+            .load => load: {
+                if (f.splitLoadOf(inst.toRef())) |load| {
+                    if (load.inst == inst) try f.addParts(c, load);
+                    return true;
+                }
+                break :load .{ data.ty_op.operand, .all };
+            },
+            .slice_elem_val, .ptr_elem_val => {
+                const load = f.splitLoadOf(inst.toRef()) orelse return false;
+                try f.addParts(c, load);
+                return true;
+            },
+            .agg_field_val => {
+                const field = f.air.extraData(Air.StructField, data.ty_pl.payload).data;
+                const load = f.splitLoadOf(field.struct_operand) orelse return false;
+                c.map[@backingInt(inst)] = f.partValue(load, field.field_index).*;
+                return true;
+            },
+            .get_union_tag => {
+                const load = f.splitLoadOf(data.ty_op.operand) orelse return false;
+                c.map[@backingInt(inst)] = f.partValue(load, tag_part).*;
+                return true;
+            },
             .unwrap_errunion_err_ptr => .{ data.ty_op.operand, .{ .ty_op = .unwrap_errunion_err } },
             .is_null_ptr => .{ data.un_op, .{ .un_op = .is_null } },
             .is_non_null_ptr => .{ data.un_op, .{ .un_op = .is_non_null } },
@@ -381,13 +619,13 @@ fn valueAt(f: *Forward, c: *Copier, local: *const Local, ptr: Air.Inst.Ref) Copi
         .ptr_cast => return f.valueAt(c, local, data.ty_op.operand),
         .struct_field_ptr => {
             const field = f.air.extraData(Air.StructField, data.ty_pl.payload).data;
-            return addField(c, try f.valueAt(c, local, field.struct_operand), field.field_index, data.ty_pl.ty.childType(f.zcu));
+            return f.fieldAt(c, local, field.struct_operand, field.field_index, data.ty_pl.ty.childType(f.zcu));
         },
         .struct_field_ptr_index_0,
         .struct_field_ptr_index_1,
         .struct_field_ptr_index_2,
         .struct_field_ptr_index_3,
-        => return addField(c, try f.valueAt(c, local, data.ty_op.operand), switch (tag) {
+        => return f.fieldAt(c, local, data.ty_op.operand, switch (tag) {
             .struct_field_ptr_index_0 => 0,
             .struct_field_ptr_index_1 => 1,
             .struct_field_ptr_index_2 => 2,
@@ -417,7 +655,10 @@ fn valueAt(f: *Forward, c: *Copier, local: *const Local, ptr: Air.Inst.Ref) Copi
     }
 }
 
-fn addField(c: *Copier, operand: Air.Inst.Ref, index: u32, ty: Type) Copier.CopyError!Air.Inst.Ref {
+/// The value of the field `index` of what `ptr` points to.
+fn fieldAt(f: *Forward, c: *Copier, local: *const Local, ptr: Air.Inst.Ref, index: u32, ty: Type) Copier.CopyError!Air.Inst.Ref {
+    if (f.isLocal(ptr)) if (f.splitLoadOf(local.value)) |load| return f.partValue(load, index).*;
+    const operand = try f.valueAt(c, local, ptr);
     const payload: u32 = @intCast(c.extra.items.len);
     comptime std.debug.assert(std.mem.eql(u8, @typeInfo(Air.StructField).@"struct".field_names[0], "struct_operand"));
     try c.extra.appendSlice(c.gpa, &.{ @backingInt(operand), index });

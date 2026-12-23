@@ -43547,6 +43547,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const bin_op = cg.air.extraData(Air.Bin, ty_pl.payload).data;
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 try ops[0].toSlicePtr(cg);
+                try ops[1].toEncodableIndex(ty_pl.ty.childType(zcu).abiSize(zcu), cg);
                 var res: [1]Temp = undefined;
                 if (!hack_around_sema_opv_bugs or ty_pl.ty.childType(zcu).hasRuntimeBits(zcu)) cg.select(&res, &.{ty_pl.ty}, &ops, comptime &.{ .{
                     .patterns = &.{
@@ -43661,6 +43662,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const bin_op = cg.air.extraData(Air.Bin, ty_pl.payload).data;
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 try ops[0].toSlicePtr(cg);
+                try ops[1].toEncodableIndex(ty_pl.ty.childType(zcu).abiSize(zcu), cg);
                 var res: [1]Temp = undefined;
                 if (!hack_around_sema_opv_bugs or ty_pl.ty.childType(zcu).hasRuntimeBits(zcu)) cg.select(&res, &.{ty_pl.ty}, &ops, comptime &.{ .{
                     .patterns = &.{
@@ -104373,6 +104375,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const array_ty = cg.typeOf(bin_op.lhs);
                 const res_ty = array_ty.childType(zcu);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
+                try ops[1].toEncodableIndex(res_ty.abiSize(zcu), cg);
                 var res: [1]Temp = undefined;
                 if (try cg.elemOfVectorRegister(&ops[0], bin_op.rhs)) |elem| {
                     res[0] = elem;
@@ -104588,6 +104591,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const res_ty = cg.typeOf(bin_op.lhs).indexableElem(zcu);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
                 try ops[0].toSlicePtr(cg);
+                try ops[1].toEncodableIndex(res_ty.abiSize(zcu), cg);
                 var res: [1]Temp = undefined;
                 if (!hack_around_sema_opv_bugs or res_ty.hasRuntimeBits(zcu)) cg.select(&res, &.{res_ty}, &ops, comptime &.{ .{
                     .dst_constraints = .{ .{ .int = .byte }, .any },
@@ -184646,9 +184650,16 @@ const Temp = struct {
         const mcv = index.tracking(cg).short;
         if (mcv != .immediate) return null;
         const offset = std.math.mul(u64, mcv.immediate, elem_size) catch return null;
-        // Split loads can add offsets within the element to this displacement.
-        if (offset > std.math.maxInt(i32) or elem_size > std.math.maxInt(i32) - offset) return null;
+        // Split loads and the offset of a stack frame can still be added to this displacement.
+        if (offset > 1 << 30 or elem_size > 1 << 30) return null;
         return @intCast(offset);
+    }
+
+    /// `Select` scales a constant index into a displacement. Moves the index to a register if that
+    /// does not fit, for a far element or for an invalid index in dead code of an inlined function.
+    fn toEncodableIndex(index: *Temp, elem_size: u64, cg: *CodeGen) InnerError!void {
+        if (index.tracking(cg).short != .immediate or index.elemDisplacement(elem_size, cg) != null) return;
+        while (try index.toRegClass(true, .general_purpose, cg)) {}
     }
 
     fn getOffset(temp: Temp, off: i32, cg: *CodeGen) InnerError!Temp {

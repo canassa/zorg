@@ -126,3 +126,36 @@ test "element pointers from several places" {
     try expectEqual(comptime localArray(2, 5), localArray(2, 5));
     try expectEqual(comptime localArray(3, 3), localArray(3, 3));
 }
+
+test "constant indices far beyond the base" {
+    if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
+
+    const base = 1 << 40;
+    inline for (.{ u8, u16, u32, u64, u128, [3]u64 }) |T| {
+        var ptr: [*]T = @ptrFromInt(base);
+        _ = &ptr;
+        inline for (.{ 1 << 27, 1 << 28, (1 << 29) - 1, 1 << 29, (1 << 31) - 1, 1 << 31, 1 << 32 }) |index| {
+            try expectEqual(base + index * @sizeOf(T), @intFromPtr(ptr + index));
+            try expectEqual(base - index * @sizeOf(T), @intFromPtr(ptr - index));
+            try expectEqual(base + index * @sizeOf(T), @intFromPtr(&ptr[index]));
+        }
+    }
+}
+
+fn elementOr(comptime T: type, array: [5]T, index: usize, default: T) T {
+    @setRuntimeSafety(false);
+    if (index >= array.len) return default;
+    return array[index];
+}
+
+test "constant index out of bounds in dead code" {
+    if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
+
+    inline for (.{ u8, u16, u32, u64 }) |T| {
+        var array: [5]T = .{ 1, 2, 3, 4, 5 };
+        _ = &array;
+        inline for (.{ 5, 1 << 29, (1 << 31) - 1, 1 << 31, 1 << 62, (1 << 64) - 1 }) |index|
+            try expectEqual(9, elementOr(T, array, index, 9));
+        try expectEqual(5, elementOr(T, array, 4, 9));
+    }
+}

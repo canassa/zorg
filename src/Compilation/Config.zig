@@ -154,6 +154,8 @@ pub const ResolveError = error{
     DllExportFnsRequiresWindows,
     NewLinkerIncompatibleWithLld,
     NewLinkerIncompatibleObjectFormat,
+    NewLinkerIncompatibleWithSelfHostedBackend,
+    IncrementalMachOWithLlvm,
 };
 
 pub fn resolve(options: Options) ResolveError!Config {
@@ -349,7 +351,11 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b true;
         }
 
-        if (options.use_llvm) |x| break :b x;
+        if (options.use_llvm) |x| {
+            if (x and options.incremental and options.have_zcu and target.ofmt == .macho)
+                return error.IncrementalMachOWithLlvm;
+            break :b x;
+        }
 
         // If we cannot use LLVM libraries, then our own backends will be a
         // better default since the LLVM backend can only produce bitcode
@@ -456,11 +462,15 @@ pub fn resolve(options: Options) ResolveError!Config {
             break :b false;
         }
 
-        if (options.use_new_linker) |x| break :b x;
+        if (options.use_new_linker) |x| {
+            // MachO2 does not accept Zig code yet.
+            if (x and options.have_zcu and !use_llvm and target.ofmt == .macho)
+                return error.NewLinkerIncompatibleWithSelfHostedBackend;
+            break :b x;
+        }
 
         if (target_util.preferNewLinkerOverLld(target)) break :b true;
 
-        // MachO2 does not accept Zig code yet.
         break :b options.incremental and target.ofmt != .macho;
     };
 

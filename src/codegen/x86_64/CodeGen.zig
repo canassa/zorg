@@ -954,7 +954,8 @@ const FrameAlloc = struct {
     spill_pad: u3,
     abi_align: InternPool.Alignment,
     ref_count: u16,
-    /// Holds a value that debug info locates here (`valueHome`), so it is never written again.
+    /// Holds a value that debug info locates here (`valueHome`), or that is also part of another value
+    /// (`genTry`), so it is never written again.
     is_home: bool = false,
 
     fn init(alloc_abi: struct { size: u64, pad: u3 = 0, alignment: InternPool.Alignment }) FrameAlloc {
@@ -177682,6 +177683,12 @@ fn genTry(
         try self.genUnwrapErrUnionPayloadPtrMir(inst, operand_ty, operand_mcv)
     else
         try self.genUnwrapErrUnionPayloadMir(inst, operand_ty, operand_mcv);
+
+    // The payload is in the slot of the error union. If that is used again, neither may be modified in place.
+    if (result == .load_frame) if (operand.toIndex()) |operand_inst| {
+        if (self.inst_tracking.get(operand_inst).?.short != .dead)
+            self.frame_allocs.items(.is_home)[@backingInt(result.load_frame.index)] = true;
+    };
     return result;
 }
 

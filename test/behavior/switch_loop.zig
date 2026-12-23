@@ -811,3 +811,39 @@ test "switch loop on signed and wide integers" {
     try expectSwitchLoop(u128, (1 << 64) - 2);
     try expectSwitchLoop(i200, -1);
 }
+
+test "switch loop on the results of operations on wide integers" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        noinline fn few(comptime T: type, x: T, mask: T) T {
+            return sw: switch (x & mask) {
+                5 => continue :sw (x | mask) & 6,
+                6 => |y| y + 1,
+                1000 => 1,
+                7 => continue :sw 5,
+                else => |y| continue :sw (y & 1) + 5,
+            };
+        }
+        noinline fn many(comptime T: type, x: T, mask: T) T {
+            return sw: switch (x & mask) {
+                3 => 2,
+                4 => continue :sw 9,
+                5 => continue :sw (x | mask) & 6,
+                6 => |y| y + 1,
+                7 => continue :sw 5,
+                8 => 0,
+                9 => 77,
+                else => |y| continue :sw (y & 1) + 5,
+            };
+        }
+    };
+    inline for (.{ u65, i65, u96, u128, i128, u256 }) |T| {
+        for ([_]T{ 7, 7, 7, 2, 77, 7, 7, 7, 0, 77, 7, 7 }, 0..) |r, i| {
+            try expect(S.few(T, @intCast(i), 15) == 7);
+            try expect(S.many(T, @intCast(i), 15) == r);
+        }
+    }
+}

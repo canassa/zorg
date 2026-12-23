@@ -1145,6 +1145,12 @@ fn generateInner(
         var it = function.promotion.registers.valueIterator();
         while (it.next()) |reg| function.register_manager.reserveReg(reg.*);
     }
+    if (zcu.comp.debug_registers) |options| if (fn_info.cc != .naked) function.register_manager.enableStress(
+        options,
+        ip.getNav(func.owner_nav).fqn.toSlice(ip),
+        abi.RegisterClass.gp,
+        abi.RegisterClass.sse,
+    );
 
     function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
         error.OutOfRegisters => return if (function.promotion.registers.count() > 0)

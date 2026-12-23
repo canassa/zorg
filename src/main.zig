@@ -24,6 +24,7 @@ const stringToEnum = std.meta.stringToEnum;
 
 pub const tracy = @import("tracy.zig");
 const Compilation = @import("Compilation.zig");
+const RegisterStress = @import("RegisterStress.zig");
 const link = @import("link.zig");
 const build_options = @import("build_options");
 const wasi_libc = @import("libs/wasi_libc.zig");
@@ -819,6 +820,9 @@ const compile_usage =
     \\                               'off', in every optimization mode
     \\  --debug-slots=[mode]         Use registers instead of stack slots with the same value in the
     \\                               x86_64 backend: on, off, or verify to check each function
+    \\  --debug-registers=[g,v,s,r]  Leave the register allocator of the x86_64 backend [g] general
+    \\                               purpose and [v] vector registers (0 for all), chosen with the
+    \\                               seed [s], in functions with a hash in the range [r] (0-ffff)
     \\  --debug-inline-stats         Print what the automatic inliner did with each function
     \\
 ;
@@ -951,6 +955,7 @@ fn buildOutputType(
     var auto_inline: ?Air.Inline.Override = null;
     var debug_inline_stats = false;
     var debug_slots: @FieldType(Compilation.CreateOptions, "debug_slots") = .on;
+    var debug_registers: ?RegisterStress = null;
     var verbose_link = (native_os != .wasi or builtin.link_libc) and
         EnvVar.ZIG_VERBOSE_LINK.isSet(environ_map);
     var verbose_cc = (native_os != .wasi or builtin.link_libc) and
@@ -1517,6 +1522,13 @@ fn buildOutputType(
                                 fatal("expected 'on', 'off' or 'verify' after --debug-slots=, found '{s}'", .{rest});
                         } else {
                             warn("Zig was compiled without debug extensions. --debug-slots has no effect.", .{});
+                        }
+                    } else if (mem.cutPrefix(u8, arg, "--debug-registers=")) |rest| {
+                        if (build_options.enable_debug_extensions) {
+                            debug_registers = RegisterStress.parse(rest) orelse
+                                fatal("expected 'gp,vector[,seed[,first-last]]' after --debug-registers=, found '{s}'", .{rest});
+                        } else {
+                            warn("Zig was compiled without debug extensions. --debug-registers has no effect.", .{});
                         }
                     } else if (mem.eql(u8, arg, "--debug-inline-stats")) {
                         if (build_options.enable_debug_extensions) {
@@ -3793,6 +3805,7 @@ fn buildOutputType(
         .auto_inline = auto_inline,
         .debug_inline_stats = debug_inline_stats,
         .debug_slots = debug_slots,
+        .debug_registers = debug_registers,
         .enable_link_snapshots = enable_link_snapshots,
         .install_name = install_name,
         .entitlements = if (entitlements) |p| .initCwd(p) else null,

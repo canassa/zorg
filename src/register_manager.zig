@@ -11,6 +11,7 @@ const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualSlices = std.testing.expectEqualSlices;
 const link = @import("link.zig");
+const RegisterStress = @import("RegisterStress.zig");
 
 const log = std.log.scoped(.register_manager);
 
@@ -42,12 +43,29 @@ pub fn RegisterManager(
         locked_registers: RegisterBitSet = .empty,
         /// Tracks registers that the function keeps for itself: never allocated
         reserved_registers: RegisterBitSet = .empty,
+        /// Only for `--debug-registers`
+        stress: if (has_stress) ?Stress else void = if (has_stress) null else {},
 
         const Self = @This();
 
         pub const TrackedRegisters = [tracked_registers.len]Air.Inst.Index;
         pub const TrackedIndex = std.math.IntFittingRange(0, tracked_registers.len - 1);
         pub const RegisterBitSet = StaticBitSet(tracked_registers.len);
+
+        const has_stress = @import("build_options").enable_debug_extensions;
+        const Stress = RegisterStress.Function(RegisterBitSet);
+
+        fn stressOf(self: *Self, register_class: RegisterBitSet) ?*Stress {
+            if (!has_stress) return null;
+            const stress = if (self.stress) |*stress| stress else return null;
+            return if (stress.classes.supersetOf(register_class)) stress else null;
+        }
+
+        /// Call this after `reserveReg`.
+        pub fn enableStress(self: *Self, options: RegisterStress, name: []const u8, gp: RegisterBitSet, vector: RegisterBitSet) void {
+            if (!has_stress) return;
+            self.stress = .init(options, name, gp, vector, self.reserved_registers);
+        }
 
         fn getFunction(self: *Self) *Function {
             return @alignCast(@fieldParentPtr("register_manager", self));
@@ -238,6 +256,9 @@ pub fn RegisterManager(
             free_and_unlocked_registers.toggleAll();
             free_and_unlocked_registers.setIntersection(self.free_registers);
             free_and_unlocked_registers.setIntersection(register_class);
+            if (self.stressOf(register_class)) |stress| {
+                free_and_unlocked_registers = stress.chooseFree(free_and_unlocked_registers, count) orelse return null;
+            }
 
             var regs: [count]Register = undefined;
             var i: usize = 0;
@@ -248,6 +269,7 @@ pub fn RegisterManager(
                 if (i >= count) break;
             }
             if (i < count) return null;
+            if (self.stressOf(register_class)) |stress| stress.shuffle(&regs);
 
             for (regs, insts) |reg, inst| {
                 log.debug("tryAllocReg {} for inst {?f}", .{ reg, inst });
@@ -286,6 +308,11 @@ pub fn RegisterManager(
                 var unlocked_registers = self.locked_registers.unionWith(self.reserved_registers);
                 unlocked_registers.toggleAll();
                 unlocked_registers.setIntersection(register_class);
+                if (self.stressOf(register_class)) |stress| {
+                    for (0..tracked_registers.len) |index| if (!self.isRegIndexFree(@intCast(index)) and
+                        self.registers[index].unwrap() == .target) unlocked_registers.unset(index);
+                    unlocked_registers = stress.chooseVictims(unlocked_registers, self.free_registers, count);
+                }
 
                 // We'll take over the first count registers. Spill
                 // the instructions that were previously there to a

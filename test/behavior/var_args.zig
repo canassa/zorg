@@ -430,3 +430,18 @@ test "vector register count of variadic functions on x86_64" {
     try expect(S.resultInMemory(&S.sumBig, 20));
     inline for (0..16) |i| try expect(S.throughPointer(&S.LargeFrame(200000 + 16 * i).sum) == 7);
 }
+
+test "large variable arguments on x86_64" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const S = struct {
+        fn quad(_: c_int, x: f128, y: f128) callconv(.c) f128 {
+            return x * 10 + y;
+        }
+    };
+    var quad: *const fn (c_int, ...) callconv(.c) f128 = @ptrCast(&S.quad);
+    _ = &quad;
+    var float: f128 = 1;
+    _ = &float;
+    try expect(quad(0, float, float + 1) == 12);
+}

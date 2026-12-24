@@ -184504,10 +184504,8 @@ fn promoteVarArg(self: *CodeGen, ty: Type) Type {
     if (!ty.isRuntimeFloat()) return self.promoteInt(ty);
     switch (ty.floatBits(self.target)) {
         32, 64 => return .f64,
-        else => |float_bits| {
-            assert(float_bits == self.target.cTypeBitSize(.longdouble));
-            return .c_longdouble;
-        },
+        // An f128 is `__float128` where `long double` is another type.
+        else => |float_bits| return if (float_bits == self.target.cTypeBitSize(.longdouble)) .c_longdouble else ty,
     }
 }
 

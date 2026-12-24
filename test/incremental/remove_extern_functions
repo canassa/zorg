@@ -1,0 +1,152 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern "c" fn toupper(c: c_int) c_int;
+extern "c" fn tolower(c: c_int) c_int;
+extern "c" fn isalpha(c: c_int) c_int;
+extern "c" fn isdigit(c: c_int) c_int;
+
+/// Follows the pointers to the functions in the image, so it starts where they ended before.
+threadlocal var zero: [8]u64 = @splat(0);
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{toupper('a') != 0});
+    try stdout.interface.print("{}\n", .{tolower('a') != 0});
+    try stdout.interface.print("{}\n", .{isalpha('a') != 0});
+    try stdout.interface.print("{}\n", .{isdigit('a') != 0});
+    const ptr: *const volatile [8]u64 = &zero;
+    try stdout.interface.print("{any}\n", .{ptr.*});
+}
+#}
+#update
+#check stdout {
+true
+true
+true
+false
+{ 0, 0, 0, 0, 0, 0, 0, 0 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern "c" fn toupper(c: c_int) c_int;
+extern "c" fn tolower(c: c_int) c_int;
+extern "c" fn isalpha(c: c_int) c_int;
+extern "c" fn isdigit(c: c_int) c_int;
+
+/// Follows the pointers to the functions in the image, so it starts where they ended before.
+threadlocal var zero: [8]u64 = @splat(0);
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const ptr: *const volatile [8]u64 = &zero;
+    try stdout.interface.print("{any}\n", .{ptr.*});
+}
+#}
+#update {
+remove all calls#}
+#check stdout {
+{ 0, 0, 0, 0, 0, 0, 0, 0 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern "c" fn toupper(c: c_int) c_int;
+extern "c" fn tolower(c: c_int) c_int;
+extern "c" fn isalpha(c: c_int) c_int;
+extern "c" fn isdigit(c: c_int) c_int;
+
+/// Follows the pointers to the functions in the image, so it starts where they ended before.
+threadlocal var zero: [8]u64 = @splat(0);
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{toupper('a') != 0});
+    try stdout.interface.print("{}\n", .{tolower('a') != 0});
+    try stdout.interface.print("{}\n", .{isalpha('a') != 0});
+    try stdout.interface.print("{}\n", .{isdigit('a') != 0});
+    const ptr: *const volatile [8]u64 = &zero;
+    try stdout.interface.print("{any}\n", .{ptr.*});
+}
+#}
+#update {
+add them again#}
+#check stdout {
+true
+true
+true
+false
+{ 0, 0, 0, 0, 0, 0, 0, 0 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern "c" fn toupper(c: c_int) c_int;
+extern "c" fn tolower(c: c_int) c_int;
+extern "c" fn isalpha(c: c_int) c_int;
+extern "c" fn isdigit(c: c_int) c_int;
+
+/// Follows the pointers to the functions in the image, so it starts where they ended before.
+threadlocal var zero: [8]u64 = @splat(0);
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{toupper('a') != 0});
+    try stdout.interface.print("{}\n", .{tolower('a') != 0});
+    try stdout.interface.print("{}\n", .{isalpha('a') != 0});
+    const ptr: *const volatile [8]u64 = &zero;
+    try stdout.interface.print("{any}\n", .{ptr.*});
+}
+#}
+#update {
+remove one call#}
+#check stdout {
+true
+true
+true
+{ 0, 0, 0, 0, 0, 0, 0, 0 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern "c" fn toupper(c: c_int) c_int;
+extern "c" fn tolower(c: c_int) c_int;
+extern "c" fn isalpha(c: c_int) c_int;
+extern "c" fn isdigit(c: c_int) c_int;
+
+/// Follows the pointers to the functions in the image, so it starts where they ended before.
+threadlocal var zero: [8]u64 = @splat(0);
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{toupper('a') != 0});
+    const ptr: *const volatile [8]u64 = &zero;
+    try stdout.interface.print("{any}\n", .{ptr.*});
+}
+#}
+#update {
+remove two more#}
+#check stdout {
+true
+{ 0, 0, 0, 0, 0, 0, 0, 0 }
+#}

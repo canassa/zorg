@@ -522,7 +522,8 @@ pub fn flush(
     // --verbose-link
     if (comp.verbose_link) try self.dumpArgv(comp);
 
-    if (self.linked_once) self.resetLinkState();
+    const is_relink = self.linked_once;
+    if (is_relink) self.resetLinkState();
     self.linked_once = true;
 
     if (self.getZigObject()) |zo| try zo.flush(self, tid);
@@ -674,6 +675,8 @@ pub fn flush(
         error.OutOfMemory, error.AlreadyReported => |e| return e,
     };
     try self.writeHeader(ncmds, sizeofcmds);
+    // The UUID and the code signature cover these bytes too. In the first link they are zero already.
+    if (is_relink) try self.clearUnusedRanges(sizeofcmds);
     self.writeUuid(uuid_cmd_offset, self.requiresCodeSig()) catch |err| switch (err) {
         error.OutOfMemory, error.AlreadyReported => |e| return e,
         else => |e| return diags.fail("failed to calculate and write uuid: {s}", .{@errorName(e)}),
@@ -2766,6 +2769,59 @@ fn writeSectionsToFile(self: *MachO) !void {
     }
 }
 
+/// Zeroes what the last link left in the pages of the segments outside of their contents: after
+/// the load commands, between sections, and up to the end of the last page. The kernel maps
+/// whole pages, so the bytes after the last section with contents are the start of the zerofill
+/// sections of the segment (`__thread_bss`, `__bss`).
+fn clearUnusedRanges(self: *MachO, sizeofcmds: usize) !void {
+    const tracy = trace(@src());
+    defer tracy.end();
+
+    const slice = self.sections.slice();
+    for (self.segments.items, 0..) |seg, seg_index| {
+        const seg_id: u8 = @intCast(seg_index);
+        if (seg.filesize == 0 or seg_id == self.linkedit_seg_index) continue;
+
+        var pos = seg.fileoff;
+        if (seg_id == self.text_seg_index) pos += @sizeOf(macho.mach_header_64) + sizeofcmds;
+        for (slice.items(.header), slice.items(.segment_id)) |header, sect_seg_id| {
+            if (sect_seg_id != seg_id or header.isZerofill() or header.size == 0) continue;
+            try self.clearRange(pos, header.offset);
+            pos = header.offset + header.size;
+        }
+
+        var end = mem.alignForward(u64, seg.fileoff + seg.filesize, self.getPageSize());
+        for (self.segments.items) |other| {
+            if (other.filesize != 0 and other.fileoff > seg.fileoff) end = @min(end, other.fileoff);
+        }
+        try self.clearRange(pos, end);
+    }
+
+    const seg = self.getLinkeditSegment();
+    var pos = seg.fileoff;
+    for ([_][2]u64{
+        .{ self.dyld_info_cmd.rebase_off, self.dyld_info_cmd.export_off + self.dyld_info_cmd.export_size },
+        .{ self.data_in_code_cmd.dataoff, self.data_in_code_cmd.dataoff + self.data_in_code_cmd.datasize },
+        .{ self.symtab_cmd.symoff, self.symtab_cmd.symoff + self.symtab_cmd.nsyms * @sizeOf(macho.nlist_64) },
+        .{ self.dysymtab_cmd.indirectsymoff, self.dysymtab_cmd.indirectsymoff + self.dysymtab_cmd.nindirectsyms * @sizeOf(u32) },
+        .{ self.symtab_cmd.stroff, self.symtab_cmd.stroff + self.symtab_cmd.strsize },
+    }) |range| {
+        try self.clearRange(pos, range[0]);
+        pos = range[1];
+    }
+    try self.clearRange(pos, if (self.requiresCodeSig()) self.codesig_cmd.dataoff else seg.fileoff + seg.filesize);
+}
+
+fn clearRange(self: *MachO, start: u64, end: u64) !void {
+    const zeroes: [4096]u8 = @splat(0);
+    var pos = start;
+    while (pos < end) {
+        const len: usize = @intCast(@min(end - pos, zeroes.len));
+        try self.pwriteAll(zeroes[0..len], pos);
+        pos += len;
+    }
+}
+
 fn writeLinkeditSectionsToFile(self: *MachO) !void {
     const tracy = trace(@src());
     defer tracy.end();
@@ -3167,6 +3223,8 @@ pub fn writeCodeSignature(self: *MachO, code_sig: *CodeSignature) !void {
         else => |e| return e,
     };
     assert(buffer.written().len == code_sig.size());
+    // The space is an estimate, and in an incremental update the rest of it is not empty.
+    buffer.writer.splatByteAll(0, self.codesig_cmd.datasize - buffer.written().len) catch return error.OutOfMemory;
 
     log.debug("writing code signature from 0x{x} to 0x{x}", .{
         offset,

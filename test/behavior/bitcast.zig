@@ -780,3 +780,64 @@ test "@bitCast of an integer in two registers keeps the low part" {
     try S.check(127);
     try S.check(128);
 }
+
+test "@bitCast of an integer with padding keeps the result of a comparison" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        noinline fn compareSource(comptime bits: u16, a: *const @Int(.unsigned, bits), b: *const @Int(.unsigned, bits), out: *@Int(.signed, bits)) bool {
+            const less = a.* < b.*;
+            out.* = @bitCast(a.*);
+            return less;
+        }
+        noinline fn compareOther(comptime bits: u16, x: *const @Int(.unsigned, bits), a: u32, b: u32, out: *@Int(.signed, bits)) bool {
+            const less = a < b;
+            out.* = @bitCast(x.*);
+            return less;
+        }
+        noinline fn toUnsigned(comptime bits: u16, x: *const @Int(.signed, bits), a: u32, b: u32, out: *@Int(.unsigned, bits)) bool {
+            const less = a < b;
+            out.* = @bitCast(x.*);
+            return less;
+        }
+        noinline fn overflow(comptime bits: u16, x: *const @Int(.unsigned, bits), a: u32, b: u32, out: *@Int(.signed, bits)) struct { u32, u1 } {
+            const sum = @addWithOverflow(a, b);
+            out.* = @bitCast(x.*);
+            return sum;
+        }
+        fn check(comptime bits: u16) !void {
+            const U = @Int(.unsigned, bits);
+            const I = @Int(.signed, bits);
+            // The second highest bit is the one that the sign extension shifts out last.
+            const low: U = 5 << (bits - 64);
+            const middle: U = 1 << (bits - 3);
+            const high: U = 1 << (bits - 2);
+            const minus_one: U = std.math.maxInt(U);
+            var out: I = undefined;
+            for ([_]U{ low, middle, high, minus_one }, [_]I{ 5 << (bits - 64), 1 << (bits - 3), 1 << (bits - 2), -1 }) |x, signed| {
+                try expect(compareSource(bits, &x, &middle, &out) == (x == low));
+                try expect(out == signed);
+                try expect(compareOther(bits, &x, 1, 2, &out));
+                try expect(out == signed);
+                try expect(!compareOther(bits, &x, 2, 1, &out));
+                try expect(out == signed);
+                try expect(overflow(bits, &x, 0xffffffff, 2, &out)[1] == 1);
+                try expect(overflow(bits, &x, 0xffffffff, 0, &out)[1] == 0);
+                try expect(out == signed);
+                var unsigned: U = undefined;
+                try expect(toUnsigned(bits, &signed, 1, 2, &unsigned));
+                try expect(unsigned == x);
+                try expect(!toUnsigned(bits, &signed, 2, 1, &unsigned));
+                try expect(unsigned == x);
+            }
+        }
+    };
+    try S.check(127);
+    try S.check(128);
+    try S.check(191);
+    try S.check(192);
+    try S.check(193);
+    try S.check(256);
+    try S.check(320);
+    try S.check(448);
+}

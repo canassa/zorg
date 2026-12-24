@@ -181812,6 +181812,8 @@ fn airBitCast(self: *CodeGen, inst: Air.Inst.Index) !void {
                 .unsigned;
             const ext_mcv: MCValue = ext_mcv: switch (dst_signedness) {
                 .signed => {
+                    // `truncateRegister` does nothing if the bits fill the highest limb.
+                    try self.spillEflagsIfOccupied();
                     try self.asmRegisterImmediate(.{ ._r, .sa }, high_reg, .u(63));
                     break :ext_mcv .{ .register = high_reg };
                 },

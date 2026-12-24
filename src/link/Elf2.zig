@@ -10580,8 +10580,9 @@ fn updateFuncInner(
             const mod = zcu.fileByIndex(nav.srcInst(ip).resolveFile(ip)).mod.?;
             if (mod.strip and mod.unwind_tables == .none) break :debug_output .{ .none, undefined };
 
-            try elf.nodes.ensureUnusedCapacity(gpa, 4);
             const dwarf_fi = try dwarf.getFunc(func.owner_nav);
+            // After `getFunc`, which can add a node too: frame, CIE, FDE and line info.
+            try elf.nodes.ensureUnusedCapacity(gpa, 4);
 
             const wip_func = &debug_output_buf.wip_func;
             wip_func.* = .{

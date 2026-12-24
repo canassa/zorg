@@ -184325,6 +184325,8 @@ fn truncateRegister(self: *CodeGen, ty: Type, reg: Register) !void {
     };
     const shift = std.math.cast(u6, 64 - int_info.bits % 64) orelse return;
     try self.spillEflagsIfOccupied();
+    const reg_lock = self.register_manager.lockReg(reg);
+    defer if (reg_lock) |lock| self.register_manager.unlockReg(lock);
     switch (int_info.signedness) {
         .signed => {
             try self.genShiftBinOpMir(.{ ._l, .sa }, .isize, .{ .register = reg }, .u8, .{ .immediate = shift });

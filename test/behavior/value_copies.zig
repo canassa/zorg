@@ -516,3 +516,51 @@ test "copies and fills without a free register" {
         try expect(tag != null);
     }
 }
+
+test "payload of an error union in a register keeps its value when its padding is cleared" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn payload(p: *const [16]u64, x: *const (anyerror![3]u16), out: *[15]u64) anyerror![3]u16 {
+            const v0 = p[0] *% 3;
+            const v1 = p[1] *% 3;
+            const v2 = p[2] *% 3;
+            const v3 = p[3] *% 3;
+            const v4 = p[4] *% 3;
+            const v5 = p[5] *% 3;
+            const v6 = p[6] *% 3;
+            const v7 = p[7] *% 3;
+            const v8 = p[8] *% 3;
+            const v9 = p[9] *% 3;
+            const v10 = p[10] *% 3;
+            const v11 = p[11] *% 3;
+            const v12 = p[12] *% 3;
+            const v13 = p[13] *% 3;
+            const v14 = p[14] *% 3;
+            // Frees one register, all others are in use.
+            out[12] = v12;
+            const value = try x.*;
+            out[0] = v0;
+            out[1] = v1;
+            out[2] = v2;
+            out[3] = v3;
+            out[4] = v4;
+            out[5] = v5;
+            out[6] = v6;
+            out[7] = v7;
+            out[8] = v8;
+            out[9] = v9;
+            out[10] = v10;
+            out[11] = v11;
+            out[13] = v13;
+            out[14] = v14;
+            return value;
+        }
+    };
+    var in: [16]u64 = undefined;
+    for (&in, 0..) |*x, i| x.* = i;
+    var out: [15]u64 = undefined;
+    const value: anyerror![3]u16 = .{ 4, 5, 6 };
+    try std.testing.expectEqual([3]u16{ 4, 5, 6 }, try S.payload(&in, &value, &out));
+    for (out, 0..) |x, i| try std.testing.expectEqual(i * 3, x);
+}

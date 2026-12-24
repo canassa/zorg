@@ -205,6 +205,9 @@
         .elf2 = .{
             .path = "elf2",
         },
+        .extern_thread_local = .{
+            .path = "extern_thread_local",
+        },
         .run_args = .{
             .path = "run_args",
         },

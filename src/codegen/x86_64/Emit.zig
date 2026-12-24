@@ -295,8 +295,9 @@ pub fn emitMir(emit: *Emit) Error!void {
                     // These are the only instructions which write registers that MIR does not name.
                     // `Slots.usesThreadLocal` and `SlotCheck.isThreadLocal` know about them.
                     if (emit.bin_file.cast(.elf) != null or emit.bin_file.cast(.elf2) != null) {
-                        // TODO handle extern TLS vars, i.e., emit GD model
-                        if (emit.pic) switch (lowered_inst.encoding.mnemonic) {
+                        if (target.is_extern) {
+                            try emit.encodeExternTls(lowered_inst, reloc.off, target.symbol);
+                        } else if (emit.pic) switch (lowered_inst.encoding.mnemonic) {
                             .lea, .mov => {
                                 // Here, we currently assume local dynamic TLS vars, and so
                                 // we emit LD model.
@@ -305,7 +306,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                                     .{ .mem = .initRip(.none, 0) },
                                 }, emit.lower.target), &.{.{
                                     .op_index = 1,
-                                    .target = .{ .tls = target.symbol },
+                                    .target = .{ .tls = .{ .symbol = target.symbol, .model = .TLSLD } },
                                 }});
                                 try emit.encodeInst(try .new(.none, .call, &.{
                                     .{ .imm = .s(0) },
@@ -767,7 +768,10 @@ const RelocInfo = struct {
         branch: Symbol,
         symbol: Symbol,
         tlv: Symbol,
-        tls: link.File.SymbolId,
+        tls: struct {
+            symbol: link.File.SymbolId,
+            model: enum { TLSLD, TLSGD, GOTTPOFF },
+        },
 
         const Symbol = struct {
             symbol: link.File.SymbolId,
@@ -907,21 +911,25 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
         ) else return emit.fail("TODO implement {s} reloc for {s}", .{
             @tagName(reloc.target), @tagName(emit.bin_file.tag),
         }),
-        .tls => |target_symbol| if (emit.bin_file.cast(.elf)) |elf_file| {
+        .tls => |target| if (emit.bin_file.cast(.elf)) |elf_file| {
             const zo = elf_file.zigObjectPtr().?;
             const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;
-            const r_type: std.elf.R_X86_64 = if (emit.pic) .TLSLD else unreachable;
+            const r_type: std.elf.R_X86_64 = switch (target.model) {
+                inline else => |model| @field(std.elf.R_X86_64, @tagName(model)),
+            };
             try atom.addReloc(gpa, .{
                 .r_offset = end_offset - 4,
-                .r_info = @as(u64, @backingInt(target_symbol)) << 32 | @backingInt(r_type),
+                .r_info = @as(u64, @backingInt(target.symbol)) << 32 | @backingInt(r_type),
                 .r_addend = reloc.off - 4,
             }, zo);
         } else if (emit.bin_file.cast(.elf2)) |elf| try elf.addReloc(
             emit.atom_id,
             end_offset - 4,
-            target_symbol,
+            target.symbol,
             reloc.off - 4,
-            .{ .X86_64 = if (emit.pic) .TLSLD else unreachable },
+            .{ .X86_64 = switch (target.model) {
+                inline else => |model| @field(std.elf.R_X86_64, @tagName(model)),
+            } },
         ) else return emit.fail("TODO implement {s} reloc for {s}", .{
             @tagName(reloc.target), @tagName(emit.bin_file.tag),
         }),
@@ -966,6 +974,68 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
             @tagName(reloc.target), @tagName(emit.bin_file.tag),
         }),
     };
+}
+
+/// Loads or takes the address of a thread local variable that another module can define, for ELF.
+/// Its place in the thread local storage is only known at run time, so it comes from the GOT.
+/// Writes the same registers as the code for the variables of this module.
+fn encodeExternTls(emit: *Emit, lowered_inst: Instruction, off: i32, symbol: link.File.SymbolId) Error!void {
+    const comp = emit.bin_file.comp;
+    const address: Instruction.Memory = if (emit.pic and comp.config.output_mode != .Exe) address: {
+        // General dynamic. A linker that knows the variable replaces all 16 bytes, prefixes included.
+        try emit.w.writeAll("\x66");
+        try emit.encodeInst(try .new(.none, .lea, &.{
+            .{ .reg = .rdi },
+            .{ .mem = .initRip(.none, 0) },
+        }, emit.lower.target), &.{.{
+            .op_index = 1,
+            .target = .{ .tls = .{ .symbol = symbol, .model = .TLSGD } },
+        }});
+        try emit.w.writeAll("\x66\x66\x48");
+        const lib_name: ?[]const u8 = if (comp.config.link_libc) "c" else null;
+        try emit.encodeInst(try .new(.none, .call, &.{
+            .{ .imm = .s(0) },
+        }, emit.lower.target), &.{.{
+            .op_index = 0,
+            .target = .{ .branch = .{
+                .symbol = if (emit.bin_file.cast(.elf)) |elf_file|
+                    @fromBackingInt(@intCast(try elf_file.getGlobalSymbol("__tls_get_addr", lib_name)))
+                else
+                    try emit.bin_file.cast(.elf2).?.externSymbol(.{
+                        .name = "__tls_get_addr",
+                        .lib_name = lib_name,
+                        .type = .FUNC,
+                    }),
+                .is_extern = true,
+            } },
+        }});
+        break :address .initSib(.none, .{ .base = .{ .reg = .rax }, .disp = off });
+    } else address: {
+        // Initial exec. The library of the variable is loaded together with the program.
+        try emit.encodeInst(try .new(.none, .mov, &.{
+            .{ .reg = .rax },
+            .{ .mem = .initRip(.qword, 0) },
+        }, emit.lower.target), &.{.{
+            .op_index = 1,
+            .target = .{ .tls = .{ .symbol = symbol, .model = .GOTTPOFF } },
+        }});
+        try emit.encodeInst(try .new(.none, .mov, &.{
+            .{ .reg = .rdi },
+            .{ .mem = .initSib(.qword, .{ .base = .{ .reg = .fs } }) },
+        }, emit.lower.target), &.{});
+        break :address .initSib(.none, .{
+            .base = .{ .reg = .rax },
+            .scale_index = .{ .index = .rdi, .scale = 1 },
+            .disp = off,
+        });
+    };
+    switch (lowered_inst.encoding.mnemonic) {
+        .lea, .mov => |mnemonic| try emit.encodeInst(try .new(.none, mnemonic, &.{
+            lowered_inst.ops[0],
+            .{ .mem = address },
+        }, emit.lower.target), &.{}),
+        else => unreachable,
+    }
 }
 
 fn alignLoop(emit: *Emit) std.Io.Writer.Error!void {

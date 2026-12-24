@@ -1593,7 +1593,15 @@ pub fn updateFunc(
 
     // Exports will be updated by `Zcu.processExports` after the update.
 
-    if (old_rva != new_rva and old_rva > 0) {
+    if (elf_file.base.child_pid == null) {
+        // `flush` resolves all references again. A trampoline would not survive, because the old
+        // slot of a function is free for other functions.
+        const target_sym = self.symbol(sym_index);
+        if (target_sym.flags.has_trampoline) {
+            self.symbol(target_sym.extra(elf_file).trampoline).atom(elf_file).?.alive = false;
+            target_sym.flags.has_trampoline = false;
+        }
+    } else if (old_rva != new_rva and old_rva > 0) {
         // If we had to reallocate the function, we re-use the existing slot for a trampoline.
         // In the rare case that the function has been further overaligned we skip creating a
         // trampoline and update all symbols referring this function.

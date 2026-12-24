@@ -1,0 +1,30 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig main.0.zig
+#update
+#check stdout {
+4999996
+#}
+
+#write main.zig main.1.zig
+#update {
+shrink all functions#}
+#check stdout {
+1093
+#}
+
+#write main.zig main.2.zig
+#update {
+grow all functions#}
+#check stdout {
+39061
+#}
+
+#write main.zig main.3.zig
+#update {
+grow all functions into the old places of others#}
+#check stdout {
+52706746
+#}

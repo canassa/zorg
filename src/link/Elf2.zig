@@ -9062,8 +9062,9 @@ fn prepareDynamic(elf: *Elf) Error!void {
         @as(usize, @intFromBool(use_plt)) * 4 +
         @as(usize, @intFromBool(elf.verneed.count() > 0)) * 2 +
         @as(usize, @intFromBool(elf.verdef.count() > 0)) * 2 +
+        @intFromBool(elf.verneed.count() > 0 or elf.verdef.count() > 0) +
         @intFromBool(comp.config.output_mode == .Exe) +
-        @intFromBool(elf.textrel_count > 0) + 10;
+        @intFromBool(elf.textrel_count > 0) + 9;
 
     const dynamic_size = dynamic_len * 2 * elf.targetPtrSize();
 
@@ -9179,8 +9180,13 @@ fn flushDynamic(elf: *Elf) void {
                 };
                 dynamic_index += 2;
             }
+            // Without one of the two tables above, glibc's loader crashes on this entry.
+            if (elf.verneed.count() > 0 or elf.verdef.count() > 0) {
+                dynamic_entries[dynamic_index] = .{ std.elf.DT_VERSYM, @intCast(elf.shndx.gnu_version.vaddr(elf)) };
+                dynamic_index += 1;
+            }
 
-            dynamic_entries[dynamic_index..][0..10].* = .{
+            dynamic_entries[dynamic_index..][0..9].* = .{
                 .{ std.elf.DT_RELA, @intCast(elf.shndx.rela_dyn.vaddr(elf)) },
                 .{ std.elf.DT_RELASZ, @intCast(elf.shndx.rela_dyn.size(elf)) },
                 .{ std.elf.DT_RELAENT, @sizeOf(ElfN.Rela) },
@@ -9188,11 +9194,10 @@ fn flushDynamic(elf: *Elf) void {
                 .{ std.elf.DT_SYMENT, @sizeOf(ElfN.Sym) },
                 .{ std.elf.DT_STRTAB, @intCast(elf.shndx.dynstr.vaddr(elf)) },
                 .{ std.elf.DT_STRSZ, @intCast(elf.shndx.dynstr.size(elf)) },
-                .{ std.elf.DT_VERSYM, @intCast(elf.shndx.gnu_version.vaddr(elf)) },
                 .{ std.elf.DT_HASH, @intCast(elf.shndx.hash.vaddr(elf)) },
                 .{ std.elf.DT_NULL, 0 },
             };
-            dynamic_index += 10;
+            dynamic_index += 9;
 
             assert(dynamic_index == dynamic_entries.len);
             if (elf.targetEndian() != std.lang.Endian.native) for (dynamic_entries) |*dynamic_entry|

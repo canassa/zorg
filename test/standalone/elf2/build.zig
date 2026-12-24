@@ -9,6 +9,8 @@ pub fn build(b: *Build) void {
         addOne(b, test_step, b.graph.host, false, .dynamic, true, false, "elf2-hello-native-selfhosted-dynamic-pie");
         addOne(b, test_step, b.graph.host, true, .static, false, false, "elf2-hello-native-llvm-static");
         addOne(b, test_step, b.graph.host, true, .dynamic, false, false, "elf2-hello-native-llvm-dynamic");
+        addShared(b, test_step, b.graph.host, false);
+        addShared(b, test_step, b.graph.host, true);
     }
 
     const x86_64_linux_target: Build.ResolvedTarget = b.resolveTargetQuery(.{
@@ -21,6 +23,40 @@ pub fn build(b: *Build) void {
     addOne(b, test_step, x86_64_linux_target, false, .static, false, true, "elf2-hello-selfhosted-static-libc");
     addOne(b, test_step, x86_64_linux_target, false, .static, true, true, "elf2-hello-selfhosted-static-libc-pie");
     addOne(b, test_step, x86_64_linux_target, true, .static, false, true, "elf2-hello-llvm-static-libc");
+}
+
+/// Without libc, the library has no dependency and no symbol versions.
+fn addShared(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget, lib_link_libc: bool) void {
+    const lib = b.addLibrary(.{
+        .name = if (lib_link_libc) "elf2-add-libc" else "elf2-add",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("add.zig"),
+            .target = target,
+            .optimize = .debug,
+            .link_libc = lib_link_libc,
+        }),
+    });
+    lib.use_new_linker = true;
+    lib.use_llvm = false;
+
+    const exe = b.addExecutable(.{
+        .name = if (lib_link_libc) "elf2-use-shared-libc" else "elf2-use-shared",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("use_shared.zig"),
+            .target = target,
+            .optimize = .debug,
+            .link_libc = true,
+        }),
+    });
+    exe.use_new_linker = true;
+    exe.use_llvm = false;
+    exe.root_module.linkLibrary(lib);
+
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    run.skip_foreign_checks = true;
+    test_step.dependOn(&run.step);
 }
 
 fn addOne(

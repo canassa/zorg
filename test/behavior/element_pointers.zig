@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const expectEqual = std.testing.expectEqual;
 
 const Table = struct {
@@ -157,5 +158,27 @@ test "constant index out of bounds in dead code" {
         inline for (.{ 5, 1 << 29, (1 << 31) - 1, 1 << 31, 1 << 62, (1 << 64) - 1 }) |index|
             try expectEqual(9, elementOr(T, array, index, 9));
         try expectEqual(5, elementOr(T, array, 4, 9));
+    }
+}
+
+test "fields far from the start of a struct" {
+    if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: wrong addresses for offsets of 1 GiB or more
+
+    const base = 1 << 40;
+    inline for (.{ 1 << 30, (1 << 31) - 8, 1 << 31, (1 << 32) - 64 }) |size| {
+        const Large = extern struct { bytes: [size]u8, first: u64, last: [4]u32 };
+        const S = struct {
+            noinline fn last(large: *Large) *[4]u32 {
+                return &large.last;
+            }
+            noinline fn parent(field: *[4]u32) *Large {
+                return @alignCast(@fieldParentPtr("last", field));
+            }
+        };
+        const large: *Large = @ptrFromInt(base);
+        try expectEqual(base + size + 8, @intFromPtr(S.last(large)));
+        try expectEqual(base, @intFromPtr(S.parent(S.last(large))));
+        try expectEqual(base + size + 12, @intFromPtr(&S.last(large)[1]));
     }
 }

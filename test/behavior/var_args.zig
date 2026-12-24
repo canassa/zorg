@@ -435,10 +435,22 @@ test "large variable arguments on x86_64" {
     if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
 
     const S = struct {
+        // Variable arguments that are vectors of more than 16 bytes go in memory, like this struct.
+        const Memory = extern struct { a: [8]f32 };
+        fn memory(_: c_int, x: Memory, y: Memory, z: Memory) callconv(.c) f32 {
+            return x.a[0] + y.a[1] * 10 + z.a[7] * 100;
+        }
         fn quad(_: c_int, x: f128, y: f128) callconv(.c) f128 {
             return x * 10 + y;
         }
     };
+    var memory: *const fn (c_int, ...) callconv(.c) f32 = @ptrCast(&S.memory);
+    _ = &memory;
+    var vector: @Vector(8, f32) = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    _ = &vector;
+    // TODO: without AVX, the LLVM backend passes the vector in two registers.
+    if (builtin.zig_backend != .stage2_llvm or builtin.cpu.has(.x86, .avx))
+        try expect(memory(0, vector, -vector, vector + vector) == 1581);
     var quad: *const fn (c_int, ...) callconv(.c) f128 = @ptrCast(&S.quad);
     _ = &quad;
     var float: f128 = 1;

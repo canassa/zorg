@@ -183923,7 +183923,11 @@ fn resolveCallingConventionValues(
                 const classes = classes: switch (cc) {
                     else => unreachable,
                     .x86_64_sysv => {
-                        classes_buf = abi.classifySystemV(ty, zcu, cg.target, .arg);
+                        // "Only named __m256 and __m512 arguments may be passed in registers"
+                        classes_buf = if (param_index >= fn_info.param_types.len and ty.isVector(zcu) and ty.abiSize(zcu) > 16)
+                            abi.Class.stack
+                        else
+                            abi.classifySystemV(ty, zcu, cg.target, .arg);
                         break :classes &classes_buf;
                     },
                     .x86_64_win => {

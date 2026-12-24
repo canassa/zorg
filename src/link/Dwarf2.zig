@@ -1843,10 +1843,20 @@ pub fn genDebugFrameCie(
             .@"64" => try df_w.writeInt(u64, std.math.maxInt(u64), dwarf.endian),
         },
     }
-    try df_w.writeByte(if (arch) |_| switch (format) {
+    try df_w.writeByte(if (arch != null) switch (format) {
         .eh_frame => 1,
         .debug_frame => 4,
-    } else 0);
+    } else switch (format) {
+        // Other linkers visit every record of this section and reject an unknown version.
+        .eh_frame => {
+            try df_w.writeAll("\x01\x00"); // version, no augmentation
+            try df_w.writeUleb128(1); // code alignment factor
+            try df_w.writeSleb128(-1); // data alignment factor
+            try df_w.writeByte(0); // return address register
+            return @memset(df_w.unusedCapacitySlice(), DW.CFA.nop);
+        },
+        .debug_frame => 0,
+    });
     switch (arch orelse return) {
         else => unreachable,
         .x86_64 => {

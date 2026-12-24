@@ -12423,8 +12423,11 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                 },
                 .unit_padding => {
                     elf.dwarf.updateUnitLength(slice, slice.len);
-                    if (elf.getNodeShndx(ni) == elf.shndx.debug_info)
-                        elf.dwarf.finishDebugInfoUnitPadding(&fw) catch unreachable;
+                    const shndx = elf.getNodeShndx(ni);
+                    if (shndx == elf.shndx.debug_info)
+                        elf.dwarf.finishDebugInfoUnitPadding(&fw) catch unreachable
+                    else if (shndx == elf.shndx.eh_frame)
+                        @memset(fw.buffer, std.dwarf.CFA.nop);
                 },
                 .unit_frame_cie, .func_frame_fde => {
                     elf.dwarf.updateUnitLength(slice, slice.len);

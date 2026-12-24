@@ -36,4 +36,32 @@ pub fn build(b: *std.Build) void {
         run.expectExitCode(0);
         test_step.dependOn(&run.step);
     }
+
+    // LLD reads every record in the unwind information of an object of the new linker.
+    const obj = b.addObject(.{
+        .name = "obj",
+        .use_llvm = false,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("frame.zig"),
+            .optimize = .debug,
+            .target = target,
+        }),
+    });
+    obj.use_new_linker = true;
+
+    const exe = b.addExecutable(.{
+        .name = "main",
+        .use_llvm = true,
+        .use_lld = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("main.zig"),
+            .optimize = .debug,
+            .target = target,
+        }),
+    });
+    exe.root_module.addObject(obj);
+
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    test_step.dependOn(&run.step);
 }

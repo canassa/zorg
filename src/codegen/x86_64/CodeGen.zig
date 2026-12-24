@@ -180283,6 +180283,9 @@ fn genSetReg(
     const zcu = pt.zcu;
     const abi_size: u32 = @intCast(ty.abiSize(zcu));
     const dst_alias = registerAlias(dst_reg, @intCast(cg.unalignedSize(ty)));
+    // The caller has not told the register allocator that `dst_reg` is in use.
+    const dst_lock = cg.register_manager.lockReg(dst_reg);
+    defer if (dst_lock) |lock| cg.register_manager.unlockReg(lock);
     {
         const ty_bit_size = if (ty.hasBitRepresentation(zcu)) ty.bitSize(zcu) else 8 * abi_size;
         if (ty_bit_size > dst_alias.size().bitSize(cg.target))
@@ -180336,8 +180339,6 @@ fn genSetReg(
         .eflags => |cc| switch (cc) {
             else => try cg.asmSetccRegister(cc, dst_reg.to8(), .none),
             .z_and_np, .nz_or_p => {
-                const dst_lock = cg.register_manager.lockReg(dst_reg);
-                defer if (dst_lock) |lock| cg.register_manager.unlockReg(lock);
                 const tmp_reg = try cg.register_manager.allocReg(null, abi.RegisterClass.gp);
 
                 try cg.asmSetccRegister(cc, dst_reg.to8(), tmp_reg.to8());
@@ -180492,8 +180493,6 @@ fn genSetReg(
                     dst_alias,
                     registerAlias(src_reg, @intCast(cg.unalignedSize(ty))),
                 ) else {
-                    const dst_lock = cg.register_manager.lockReg(dst_reg);
-                    defer if (dst_lock) |lock| cg.register_manager.unlockReg(lock);
                     const tmp_reg = try cg.register_manager.allocReg(null, abi.RegisterClass.gphi);
 
                     try cg.asmRegisterRegister(.{ ._, .mov }, tmp_reg.to8(), src_reg.to8());
@@ -180697,8 +180696,6 @@ fn genSetReg(
                         try cg.asmRegisterRegister(.{ ._q, .mov }, dst_reg.to128(), src_regs[0].to64());
                         try cg.asmRegisterRegisterImmediate(.{ .p_q, .insr }, dst_reg.to128(), src_regs[1].to64(), .u(1));
                     } else if (cg.hasFeature(.sse2)) {
-                        const dst_lock = cg.register_manager.lockReg(dst_reg);
-                        defer if (dst_lock) |lock| cg.register_manager.unlockReg(lock);
                         const tmp_reg = try cg.register_manager.allocReg(null, abi.RegisterClass.sse);
                         const tmp_lock = cg.register_manager.lockRegAssumeUnused(tmp_reg);
                         defer cg.register_manager.unlockReg(tmp_lock);
@@ -185016,6 +185013,8 @@ const Temp = struct {
         const new_temp_index = cg.next_temp_index;
         cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(new_temp_index) + 1));
         try cg.register_manager.getReg(new_reg, new_temp_index.toIndex());
+        const new_lock = cg.register_manager.lockReg(new_reg);
+        defer if (new_lock) |lock| cg.register_manager.unlockReg(lock);
         cg.temp_type[@backingInt(new_temp_index)] = ty;
         new_temp_index.tracking(cg).* = .init(.{ .register = new_reg });
         const val = temp.tracking(cg).short;
@@ -185049,6 +185048,8 @@ const Temp = struct {
         const new_temp_index = cg.next_temp_index;
         cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(new_temp_index) + 1));
         for (new_regs) |new_reg| try cg.register_manager.getReg(new_reg, new_temp_index.toIndex());
+        const new_locks = cg.register_manager.lockRegs(2, new_regs);
+        defer for (new_locks) |new_lock| if (new_lock) |lock| cg.register_manager.unlockReg(lock);
         cg.temp_type[@backingInt(new_temp_index)] = ty;
         new_temp_index.tracking(cg).* = .init(.{ .register_pair = new_regs });
         const val = temp.tracking(cg).short;

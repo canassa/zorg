@@ -180113,8 +180113,9 @@ const CopyOptions = struct {
 fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: CopyOptions) InnerError!void {
     const zcu = self.pt.zcu;
 
-    const src_lock = if (src_mcv.getReg()) |reg| self.register_manager.lockReg(reg) else null;
-    defer if (src_lock) |lock| self.register_manager.unlockReg(lock);
+    var src_locks: [4]?RegisterLock = @splat(null);
+    for (src_mcv.getRegs(), src_locks[0..src_mcv.getRegs().len]) |reg, *lock| lock.* = self.register_manager.lockReg(reg);
+    defer for (src_locks) |opt_lock| if (opt_lock) |lock| self.register_manager.unlockReg(lock);
 
     switch (dst_mcv) {
         .none,

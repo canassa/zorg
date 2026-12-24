@@ -11209,6 +11209,10 @@ fn asmConstraintAlternative(constraint: []const u8) []const u8 {
 
 pub fn tlsNavAddress(isel: *Select, dst_ra: Register.Alias, nav_index: InternPool.Nav.Index, addend: u64) !void {
     const zcu = isel.pt.zcu;
+    const nav = zcu.intern_pool.getNav(nav_index);
+    // A variable without runtime bits has no symbol. The address is the same as in `codegen.lowerValue`.
+    if (nav.getExtern(&zcu.intern_pool) == null and !ZigType.fromInterned(nav.resolved.?.type).isRuntimeFnOrHasRuntimeBits(zcu))
+        return isel.movImmediate(dst_ra.x(), zcu.navAlignment(nav_index).forward(0xaaaaaaaaaaaaaaaa) +% addend);
     if (isel.target.os.tag.isDarwin() and isel.target.ofmt == .macho) return isel.tlvNavAddress(dst_ra, nav_index, addend);
     if (isel.target.os.tag != .linux or isel.target.ofmt != .elf)
         return isel.fail("thread-local addresses on {t} {t}", .{ isel.target.os.tag, isel.target.ofmt });

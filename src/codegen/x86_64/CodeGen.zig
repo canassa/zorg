@@ -181717,6 +181717,11 @@ fn airBitCast(self: *CodeGen, inst: Air.Inst.Index) !void {
             .register_pair => |dst_regs| .{ .register = dst_regs[1] },
             else => dst_mcv.address().offset((dst_limbs_len - 1) * 8).deref(),
         };
+        const low_lock = switch (dst_mcv) {
+            .register_pair => |dst_regs| self.register_manager.lockReg(dst_regs[0]),
+            else => null,
+        };
+        defer if (low_lock) |lock| self.register_manager.unlockReg(lock);
         const high_reg = if (high_mcv.isRegister())
             high_mcv.getReg().?
         else

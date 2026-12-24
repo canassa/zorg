@@ -751,3 +751,32 @@ test "@bitCast to vectors of f80 and f128" {
     try static.doTheTest();
     try comptime static.doTheTest();
 }
+
+test "@bitCast of an integer in two registers keeps the low part" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        noinline fn get(comptime T: type, x: T) ?T {
+            return x;
+        }
+        noinline fn toUnsigned(comptime bits: u16, x: *const [2]@Int(.signed, bits)) @Int(.unsigned, bits) {
+            const sum = x[0] +% x[1];
+            return @bitCast(sum);
+        }
+        noinline fn ofOptional(comptime bits: u16, x: ?@Int(.signed, bits)) @Int(.unsigned, bits) {
+            const y: @Int(.unsigned, bits) = if (x) |payload| @bitCast(payload) else 7;
+            return y;
+        }
+        fn check(comptime bits: u16) !void {
+            const T = @Int(.signed, bits);
+            const expected: @Int(.unsigned, bits) = (1 << bits) - 0x123456789abcdef0;
+            try expect(toUnsigned(bits, &.{ -0x123456789abcdef1, 1 }) == expected);
+            try expect(ofOptional(bits, get(T, -0x123456789abcdef0)) == expected);
+        }
+    };
+    try S.check(65);
+    try S.check(95);
+    try S.check(97);
+    try S.check(127);
+    try S.check(128);
+}

@@ -182311,6 +182311,8 @@ fn airMemset(self: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
     result: {
         if (!safety and (try self.resolveInst(bin_op.rhs)) == .undef) break :result;
 
+        // The element can be in the flags, and the test of the length changes them.
+        try self.spillEflagsIfOccupied();
         try self.spillRegisters(&.{ .rax, .rdi, .rsi, .rcx });
         const reg_locks = self.register_manager.lockRegsAssumeUnused(4, .{ .rax, .rdi, .rsi, .rcx });
         defer for (reg_locks) |lock| self.register_manager.unlockReg(lock);

@@ -422,6 +422,30 @@ test "@memset an array to a slice value with every register in use" {
     }
 }
 
+test "@memset a slice to the result of an overflow builtin" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        const Unsigned = struct { u64, u1 };
+        const Signed = struct { i64, u1 };
+
+        noinline fn add(slice: []Unsigned, a: u64, b: u64) void {
+            @memset(slice, @addWithOverflow(a, b));
+        }
+        noinline fn sub(slice: []Signed, a: i64, b: i64) void {
+            @memset(slice, @subWithOverflow(a, b));
+        }
+    };
+    var unsigned: [3]S.Unsigned = undefined;
+    S.add(&unsigned, std.math.maxInt(u64), 5);
+    for (unsigned) |e| try expect(e[0] == 4 and e[1] == 1);
+    S.add(&unsigned, 1, 5);
+    for (unsigned) |e| try expect(e[0] == 6 and e[1] == 0);
+    var signed: [3]S.Signed = undefined;
+    S.sub(&signed, std.math.minInt(i64), 5);
+    for (signed) |e| try expect(e[0] == std.math.maxInt(i64) - 4 and e[1] == 1);
+}
+
 test "@memset of an empty slice keeps the values around it" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;

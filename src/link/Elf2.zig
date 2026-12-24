@@ -3524,6 +3524,8 @@ fn setGlobalSymbolValue(elf: *Elf, gsi: Symbol.Global.Index, new: struct {
 
     const old_head: Symbol.Global.Index.Optional = old_head: {
         const new_node = new.node.unwrap() orelse break :old_head .none;
+        // Here and not only in the callers, so that none of them can forget it.
+        try elf.node_global_symbols.ensureUnusedCapacity(elf.base.comp.gpa, 1);
         const gop = elf.node_global_symbols.getOrPutAssumeCapacity(new_node);
         const old_head: Symbol.Global.Index.Optional = if (gop.found_existing) .wrap(gop.value_ptr.*) else .none;
         gop.value_ptr.* = gsi;

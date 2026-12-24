@@ -26,6 +26,7 @@ pub fn build(b: *Build) void {
     addOne(b, test_step, x86_64_linux_target, false, .static, true, true, "elf2-hello-selfhosted-static-libc-pie");
     addOne(b, test_step, x86_64_linux_target, true, .static, false, true, "elf2-hello-llvm-static-libc");
     addImageBase(b, test_step, x86_64_linux_target);
+    addInitArray(b, test_step, x86_64_linux_target);
     addThreadLocalPointer(b, test_step, x86_64_linux_target, .static, false);
     addThreadLocalPointer(b, test_step, x86_64_linux_target, .static, true);
 }
@@ -62,6 +63,54 @@ fn addShared(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget, li
     run.expectExitCode(0);
     run.skip_foreign_checks = true;
     test_step.dependOn(&run.step);
+}
+
+/// An object with only definitions, then one which makes the linker create `.init_array`. That used
+/// one more place in the list of nodes with global symbols than was reserved, which failed only if
+/// the list was full, as it was with 29 functions.
+fn addInitArray(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {
+    const start = addInitArrayObject(b, target, b.path("init_array.c"), &.{"-DSTART"});
+    const constructor = addInitArrayObject(b, target, b.path("init_array.c"), &.{"-DCONSTRUCTOR"});
+    for (25..33) |functions_len| {
+        var source: std.Io.Writer.Allocating = .init(b.allocator);
+        for (0..functions_len) |i| source.writer.print("void f{d}(void) {{}}\n", .{i}) catch @panic("OOM");
+        const functions = addInitArrayObject(
+            b,
+            target,
+            b.addWriteFiles().add("functions.c", source.written()),
+            &.{"-ffunction-sections"},
+        );
+
+        const exe = b.addExecutable(.{
+            .name = b.fmt("elf2-init-array-{d}", .{functions_len}),
+            .root_module = b.createModule(.{ .target = target, .optimize = .debug }),
+        });
+        exe.use_new_linker = true;
+        exe.use_llvm = false;
+        exe.bundle_compiler_rt = false;
+        exe.bundle_ubsan_rt = false;
+        exe.root_module.addObject(start);
+        exe.root_module.addObject(functions);
+        exe.root_module.addObject(constructor);
+
+        const run = b.addRunArtifact(exe);
+        run.expectExitCode(7);
+        run.skip_foreign_checks = true;
+        test_step.dependOn(&run.step);
+    }
+}
+fn addInitArrayObject(
+    b: *Build,
+    target: Build.ResolvedTarget,
+    file: Build.LazyPath,
+    flags: []const []const u8,
+) *Build.Step.Compile {
+    const obj = b.addObject(.{
+        .name = "init_array",
+        .root_module = b.createModule(.{ .target = target, .optimize = .fast }),
+    });
+    obj.root_module.addCSourceFile(.{ .file = file, .flags = flags });
+    return obj;
 }
 
 fn addImageBase(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {

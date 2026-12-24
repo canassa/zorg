@@ -683,3 +683,34 @@ test "integer of two registers to a vector register while all registers are in u
     try testHolding(&q, S.float, @as(f128, 1.5));
     try testHolding(&q, S.vector, @as(@Vector(4, u32), .{ 1, 2, 3, 4 }));
 }
+
+test "setting memory with a runtime length while all registers are in use" {
+    const S = struct {
+        const Arg = struct { buffer: [40]u8, start: usize, end: usize, byte: u8 };
+        inline fn sum(q: *const Arg, less: bool) u64 {
+            var result: u64 = @intFromBool(less);
+            for (&q.buffer) |byte| result = result *% 31 +% byte;
+            return result;
+        }
+        inline fn constant(q: *Arg) u64 {
+            const less = q.start < q.end;
+            @memset(q.buffer[q.start..q.end], 0xaa);
+            return sum(q, less);
+        }
+        inline fn runtime(q: *Arg) u64 {
+            const less = q.start < q.end;
+            @memset(q.buffer[q.start..q.end], q.byte);
+            return sum(q, less);
+        }
+    };
+    for ([_]usize{ 0, 1, 2, 3, 4, 7, 8, 12, 16, 17, 30 }) |len| {
+        var arg: S.Arg = .{ .buffer = @splat(3), .start = 5, .end = 5 + len, .byte = 0xaa };
+        var expected = arg;
+        for (expected.buffer[5..][0..len]) |*byte| byte.* = 0xaa;
+        try testHolding(&arg, S.constant, S.sum(&expected, len > 0));
+        for (&arg.buffer, &expected.buffer) |a, b| try expectEqual(b, a);
+        arg.buffer = @splat(3);
+        try testHolding(&arg, S.runtime, S.sum(&expected, len > 0));
+        for (&arg.buffer, &expected.buffer) |a, b| try expectEqual(b, a);
+    }
+}

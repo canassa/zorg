@@ -529,3 +529,79 @@ test "@memset slices to undefined" {
     try S.check(extern struct { a: u8, b: u64 });
     try S.check(struct { a: [100]u8, b: u32 });
 }
+
+test "@memset bytes of every short length and alignment" {
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        const Fill = enum { undefined, zero, ones, other, runtime };
+        noinline fn fill(comptime how: Fill, slice: []u8, runtime: u8) void {
+            switch (how) {
+                .undefined => @memset(slice, undefined),
+                .zero => @memset(slice, 0),
+                .ones => @memset(slice, 0xff),
+                .other => @memset(slice, 0x7e),
+                .runtime => @memset(slice, runtime),
+            }
+        }
+        fn check(comptime how: Fill, expected: u8) !void {
+            var bytes: [340]u8 align(64) = undefined;
+            for (0..17) |offset| {
+                for (0..301) |len| {
+                    @memset(&bytes, 0x11);
+                    fill(how, bytes[8 + offset ..][0..len], expected);
+                    var wrong: usize = 0;
+                    for (&bytes, 0..) |byte, i| {
+                        const inside = i >= 8 + offset and i < 8 + offset + len;
+                        wrong += @intFromBool(byte != if (inside) expected else 0x11);
+                    }
+                    try expect(wrong == 0);
+                }
+            }
+        }
+    };
+    if (builtin.mode == .debug or builtin.mode == .safe) try S.check(.undefined, 0xaa);
+    try S.check(.zero, 0);
+    try S.check(.ones, 0xff);
+    try S.check(.other, 0x7e);
+    try S.check(.runtime, 0x93);
+}
+
+test "@memset with a runtime length keeps the values around it" {
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        /// A comparison before the call is used after it, and so are the pointer and the length.
+        noinline fn compareAcross(buffer: []u8, start: usize, end: usize, a: u64, b: u64) u64 {
+            const less = a < b;
+            const slice = buffer[start..end];
+            @memset(slice, 0);
+            if (less) return slice.len +% a;
+            return @intFromPtr(slice.ptr) - @intFromPtr(buffer.ptr) +% b;
+        }
+        /// Nothing between the comparison and its use needs the flags, except setting the memory.
+        noinline fn flagsAcross(slice: []u8, a: u64, b: u64) u64 {
+            const less = a < b;
+            @memset(slice, 0);
+            return if (less) a else b;
+        }
+        noinline fn twice(buffer: []u8, middle: usize) void {
+            @memset(buffer[0..middle], 0xaa);
+            @memset(buffer[middle..], 0x55);
+        }
+    };
+    var buffer: [40]u8 = @splat(1);
+    for (0..33) |len| {
+        @memset(&buffer, 1);
+        try expect(S.compareAcross(&buffer, 3, 3 + len, 5, 6) == len + 5);
+        try expect(S.compareAcross(&buffer, 3, 3 + len, 7, 6) == 3 + 6);
+        for (&buffer, 0..) |byte, i| try expect(byte == @intFromBool(i < 3 or i >= 3 + len));
+        try expect(S.flagsAcross(buffer[0..len], 5, 6) == 5);
+        try expect(S.flagsAcross(buffer[0..len], 8, 7) == 7);
+        try expect(S.flagsAcross(buffer[0..len], 7, 7) == 7);
+        S.twice(&buffer, len);
+        for (&buffer, 0..) |byte, i| try expect(byte == if (i < len) @as(u8, 0xaa) else 0x55);
+    }
+}

@@ -181660,17 +181660,74 @@ fn genInlineMemset(
     len: MCValue,
     opts: CopyOptions,
 ) InnerError!void {
-    if (len == .immediate) if (@as(?u8, switch (value) {
+    const known_byte: ?u8 = switch (value) {
         .undef => if (opts.safety) 0xaa else null,
         .immediate => |imm| @truncate(imm),
         else => null,
-    })) |byte| if (try self.genConstMemset(dst_ptr, byte, len.immediate)) return;
+    };
+    if (known_byte) |byte| if (len == .immediate and
+        try self.genConstMemset(dst_ptr, byte, len.immediate)) return;
 
+    const short_byte = if (len != .immediate and self.target.cpu.arch == .x86_64 and
+        self.mod.optimize_mode != .small) known_byte else null;
+    // The comparisons of the length write the flags, `rep stosb` does not.
+    if (short_byte != null) try self.spillEflagsIfOccupied();
     try self.spillRegisters(&.{ .rdi, .al, .rcx });
     try self.genSetReg(.rdi, .usize, dst_ptr, .{});
-    try self.genSetReg(.al, .u8, value, opts);
+    if (short_byte == null) try self.genSetReg(.al, .u8, value, opts);
     try self.genSetReg(.rcx, .usize, len, .{});
+    if (short_byte) |byte| return self.genShortMemset(byte);
     try self.asmOpOnly(.{ .@"rep _sb", .sto });
+}
+
+/// Sets `rcx` bytes at `rdi` to `byte`. A program with many small allocations mostly fills 0 to 16 bytes, and
+/// `rep stosb` takes 25 to 40 cycles for that, these stores 3 to 6.
+fn genShortMemset(cg: *CodeGen, byte: u8) InnerError!void {
+    const pattern = @as(u64, byte) * 0x0101010101010101;
+    const first: Memory = .{ .base = .{ .reg = .rdi } };
+    const from_end: Memory = .{ .base = .{ .reg = .rdi }, .mod = .{ .rm = .{ .index = .rcx } } };
+
+    if (pattern == 0)
+        try cg.asmRegisterRegister(.{ ._, .xor }, .eax, .eax)
+    else
+        try cg.asmRegisterImmediate(.{ ._, .mov }, .rax, .u(pattern));
+    try cg.asmRegisterImmediate(.{ ._, .cmp }, .rcx, .u(16));
+    const long = try cg.asmJccReloc(.a, undefined);
+    var done: [4]Mir.Inst.Index = undefined;
+
+    // From 4 to 16 bytes, the store of the first bytes and the one of the last bytes can overlap.
+    for (done[0..2], [_]Register{ .rax, .eax }, [_]Memory.Size{ .qword, .dword }) |*jump, reg, size| {
+        const store_len: u31 = @intCast(@divExact(size.bitSize(cg.target), 8));
+        try cg.asmRegisterImmediate(.{ ._, .cmp }, .ecx, .u(store_len));
+        const shorter = try cg.asmJccReloc(.b, undefined);
+        for ([_]Memory{ first, from_end }, [_]i32{ 0, -@as(i32, store_len) }) |mem, disp| {
+            var dst = mem;
+            dst.mod.rm.size = size;
+            dst.mod.rm.disp = disp;
+            try cg.asmMemoryRegister(.{ ._, .mov }, dst, reg);
+        }
+        jump.* = try cg.asmJmpReloc(undefined);
+        cg.performReloc(shorter);
+    }
+
+    // The first, the last and the middle byte of 1 to 3.
+    try cg.asmRegisterRegister(.{ ._, .@"test" }, .ecx, .ecx);
+    done[2] = try cg.asmJccReloc(.z, undefined);
+    var dst = first;
+    dst.mod.rm.size = .byte;
+    try cg.asmMemoryRegister(.{ ._, .mov }, dst, .al);
+    dst = from_end;
+    dst.mod.rm.size = .byte;
+    dst.mod.rm.disp = -1;
+    try cg.asmMemoryRegister(.{ ._, .mov }, dst, .al);
+    try cg.asmRegisterImmediate(.{ ._r, .sh }, .ecx, .u(1));
+    dst.mod.rm.disp = 0;
+    try cg.asmMemoryRegister(.{ ._, .mov }, dst, .al);
+    done[3] = try cg.asmJmpReloc(undefined);
+
+    cg.performReloc(long);
+    try cg.asmOpOnly(.{ .@"rep _sb", .sto });
+    for (done) |jump| cg.performReloc(jump);
 }
 
 /// If `len` is small enough, sets the bytes with plain stores and returns `true`.

@@ -1630,17 +1630,17 @@ fn getConstDeclInst(dwarf: *Dwarf, @"const": InternPool.Index) union(enum) {
                 else => return .{ .src_inst = src_inst: switch (tag) {
                     else => unreachable,
                     .struct_type => {
-                        const loaded_struct = ip.loadStructType(@"const");
+                        const loaded_struct = ip.loadStructTypeUnrecorded(@"const");
                         break :src_inst ip.getNav(loaded_struct.name_nav.unwrap() orelse
                             break :src_inst loaded_struct.zir_index).srcInst(ip);
                     },
                     .union_type => {
-                        const loaded_union = ip.loadUnionType(@"const");
+                        const loaded_union = ip.loadUnionTypeUnrecorded(@"const");
                         break :src_inst ip.getNav(loaded_union.name_nav.unwrap() orelse
                             break :src_inst loaded_union.zir_index).srcInst(ip);
                     },
                     .enum_type => {
-                        const loaded_enum = ip.loadEnumType(@"const");
+                        const loaded_enum = ip.loadEnumTypeUnrecorded(@"const");
                         break :src_inst ip.getNav(loaded_enum.name_nav.unwrap() orelse
                             break :src_inst loaded_enum.zir_index.unwrap().?).srcInst(ip);
                     },
@@ -2596,11 +2596,12 @@ pub fn addConst(
                 break :debug_info_ni gi.get(dwarf).debug_info_ni.unwrap().?;
             },
             .struct_type, .union_type, .enum_type, .opaque_type => |_, tag| {
+                // Not recorded, because a function which refers to the type here does not use its layout.
                 if (switch (tag) {
                     else => unreachable,
-                    .struct_type => ip.loadStructType(val).name_nav,
-                    .union_type => ip.loadUnionType(val).name_nav,
-                    .enum_type => ip.loadEnumType(val).name_nav,
+                    .struct_type => ip.loadStructTypeUnrecorded(val).name_nav,
+                    .union_type => ip.loadUnionTypeUnrecorded(val).name_nav,
+                    .enum_type => ip.loadEnumTypeUnrecorded(val).name_nav,
                     .opaque_type => ip.loadOpaqueType(val).name_nav,
                 }.unwrap()) |name_nav| {
                     const name_gi = try dwarf.getGlobal(name_nav);

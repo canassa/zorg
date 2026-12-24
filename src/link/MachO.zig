@@ -349,6 +349,8 @@ fn resetLinkState(self: *MachO) void {
         zo.output_symtab_ctx = .{};
         // The places of its symbols in `resolver`.
         @memset(zo.globals.items, 0);
+        // `gcAtoms` follows the references of an atom only at its first visit.
+        for (zo.atoms.items) |*atom| atom.visited.store(false, .seq_cst);
         // What the last link decided about its symbols, which can have other definitions now.
         for (zo.symbols.items) |*sym| {
             sym.sect_flags.store(0, .seq_cst);
@@ -1760,17 +1762,16 @@ fn initSyntheticSections(self: *MachO) !void {
     }
 
     const needs_unwind_info = for (self.objects.items) |index| {
-        if (self.getFile(index).?.object.hasUnwindRecords()) break true;
+        if (self.getFile(index).?.object.hasAliveUnwindRecords()) break true;
     } else false;
     if (needs_unwind_info) {
         self.unwind_info_sect_index = try self.getOrAddSection("__TEXT", "__unwind_info", .{});
     }
 
-    const needs_eh_frame = for (self.objects.items) |index| {
+    const needs_eh_frame = needs_unwind_info and for (self.objects.items) |index| {
         if (self.getFile(index).?.object.hasEhFrameRecords()) break true;
     } else false;
     if (needs_eh_frame) {
-        assert(needs_unwind_info);
         self.eh_frame_sect_index = try self.getOrAddSection("__TEXT", "__eh_frame", .{
             .flags = macho.S_COALESCED | macho.S_ATTR_NO_TOC | macho.S_ATTR_STRIP_STATIC_SYMS | macho.S_ATTR_LIVE_SUPPORT,
         });

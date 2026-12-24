@@ -1,0 +1,107 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+
+#exe {
+--gc-sections
+-Mroot=main.zig
+x.o
+#}
+
+#write x.o a.o
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+export fn add(x: c_int) c_int {
+    return x + 1;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{value()});
+}
+#}
+#update
+#check stdout {
+4
+#}
+
+#write x.o b.o
+#update {
+another object#}
+#check stdout {
+12
+#}
+
+#write x.o a.o
+#update {
+the first object again#}
+#check stdout {
+4
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+export fn add(x: c_int) c_int {
+    return x + 2;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{value()});
+}
+#}
+#update {
+the code which the object calls changes#}
+#check stdout {
+6
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("unused\n", .{});
+}
+#}
+#update {
+nothing of the object is used#}
+#check stdout {
+unused
+#}
+
+#write x.o b.o
+#update {
+an object of which nothing is used changes#}
+#check stdout {
+unused
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+extern fn value() c_int;
+export fn add(x: c_int) c_int {
+    return x + 2;
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{}\n", .{value()});
+}
+#}
+#update {
+the object is used again#}
+#check stdout {
+15
+#}

@@ -2408,6 +2408,13 @@ pub fn hasUnwindRecords(self: Object) bool {
     return self.unwind_records.items.len > 0;
 }
 
+/// Dead stripping can leave an object without any.
+pub fn hasAliveUnwindRecords(self: Object) bool {
+    return for (self.unwind_records_indexes.items) |index| {
+        if (self.unwind_records.items[index].alive) break true;
+    } else false;
+}
+
 pub fn hasEhFrameRecords(self: Object) bool {
     return self.cies.items.len > 0;
 }

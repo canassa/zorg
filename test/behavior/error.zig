@@ -1334,3 +1334,20 @@ test "error union payload with padding in each element" {
     try S.check(@Vector(2, u13), .{ 0x1fff, 0x1427 });
     try S.check(@Vector(2, bool), .{ true, true });
 }
+
+test "inline function infers the errors of a large error union" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        inline fn forward(result: *const error{Zero}![5]u64) ![5]u64 {
+            const payload = try result.*;
+            return payload;
+        }
+        noinline fn use(result: *const error{Zero}![5]u64) u64 {
+            const payload = forward(result) catch return 7;
+            return payload[3];
+        }
+    };
+    try expect(S.use(&error.Zero) == 7);
+    try expect(S.use(&.{ 1, 2, 3, 4, 5 }) == 4);
+}

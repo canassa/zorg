@@ -184557,7 +184557,7 @@ fn intInfo(cg: *CodeGen, ty: Type) ?std.lang.Type.Int {
             .hasRuntimeBits(zcu)) .{ .signedness = .unsigned, .bits = zcu.errorSetBits() } else null,
         .simple_type => |simple_type| return switch (simple_type) {
             .bool => .{ .signedness = .unsigned, .bits = 1 },
-            .anyerror => .{ .signedness = .unsigned, .bits = zcu.errorSetBits() },
+            .anyerror, .adhoc_inferred_error_set => .{ .signedness = .unsigned, .bits = zcu.errorSetBits() },
             .isize => .{ .signedness = .signed, .bits = cg.target.ptrBitWidth() },
             .usize => .{ .signedness = .unsigned, .bits = cg.target.ptrBitWidth() },
             .c_char => .{ .signedness = cg.target.cCharSignedness().?, .bits = cg.target.cTypeBitSize(.char).? },
@@ -184579,7 +184579,6 @@ fn intInfo(cg: *CodeGen, ty: Type) ?std.lang.Type.Int {
             .null,
             .undefined,
             .enum_literal,
-            .adhoc_inferred_error_set,
             .generic_poison,
             => unreachable,
         },

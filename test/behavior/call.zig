@@ -1215,3 +1215,20 @@ test "struct of one f128 in an array as a stacked argument" {
     _ = &f;
     try expect(f(1, 2, 3, 4, 5, 6, 7, 8, .{ .a = .{9} }) == 9);
 }
+
+test "struct in two registers with an incomplete second one" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        const Shorts = extern struct { a: [7]u16 };
+        fn store(x: Shorts, o: *Shorts) callconv(.c) void {
+            o.* = x;
+        }
+    };
+    var f = &S.store;
+    _ = &f;
+    var result: [2]S.Shorts = @splat(.{ .a = @splat(9) });
+    f(.{ .a = .{ 1, 2, 3, 4, 5, 6, 7 } }, &result[0]);
+    try expect(std.mem.eql(u16, &result[0].a, &.{ 1, 2, 3, 4, 5, 6, 7 }));
+    try expect(result[1].a[0] == 9);
+}

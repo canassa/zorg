@@ -185747,7 +185747,7 @@ const Temp = struct {
                     assert(src_regs.len == 2);
                     break :part_ty .usize;
                 },
-                .array_type => {
+                .array_type, .struct_type, .union_type => {
                     assert(src_regs.len - part_index == @divCeil(src_size, 8));
                     break :part_ty try cg.pt.intType(.unsigned, @as(u16, 8) * @min(src_size, 8));
                 },
@@ -185766,16 +185766,6 @@ const Temp = struct {
                         assert(src_regs.len == 2);
                         break :part_ty .usize;
                     },
-                },
-                .struct_type, .union_type => {
-                    assert(src_regs.len - part_index == @divCeil(src_size, 8));
-                    break :part_ty switch (src_size) {
-                        0, 3, 5...7 => unreachable,
-                        1 => .u8,
-                        2 => .u16,
-                        4 => .u32,
-                        else => .u64,
-                    };
                 },
                 .tuple_type => |tuple_type| {
                     assert(tuple_type.types.len == src_regs.len);

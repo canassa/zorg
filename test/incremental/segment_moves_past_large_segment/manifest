@@ -1,0 +1,44 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+
+#exe {
+--image-base
+0x72000000
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var data: [40 << 20]u8 = @splat(0);
+const table: [1 << 10]u8 linksection(".rodata") = @splat(7);
+var i: usize = 5;
+pub fn main() !void {
+    data[i] = table[i];
+    try std.Io.File.stdout().writeStreamingAll(io, if (data[i] == 7) "small\n" else "wrong\n");
+}
+#}
+#update
+#check stdout {
+small
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var data: [40 << 20]u8 = @splat(0);
+const table: [8 << 20]u8 linksection(".rodata") = @splat(9);
+var i: usize = 5;
+pub fn main() !void {
+    data[i] = table[i];
+    try std.Io.File.stdout().writeStreamingAll(io, if (data[i] == 9) "large\n" else "wrong\n");
+}
+#}
+#update {
+the read-only segment no longer fits between the others, and the image ends close to 2 GiB
+#}
+#check stdout {
+large
+#}

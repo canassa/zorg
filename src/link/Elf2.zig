@@ -11939,6 +11939,9 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
     try ni.childrenMoved(elf.base.comp.gpa, &elf.mf);
 }
 
+/// See `allocateSegmentLoadAddress`.
+const max_segment_growth = 64 << 20;
+
 /// Given the index of a `PT_LOAD`/`PT_NULL` segment, assumes that the phdr's `offset` and `filesz`
 /// have been updated as needed by the caller, and updates the `@"align"`, `vaddr`, `paddr`, and
 /// `memsz` fields of the segment, in order to place it at a valid virtual address.
@@ -11956,13 +11959,19 @@ fn allocateSegmentLoadAddress(elf: *Elf, orig_phndx: u32) std.mem.Allocator.Erro
     // If we determine that the segment's virtual address needs to move, then it's a good idea to
     // make it less likely that it needs to move *again* in the future, because it is expensive to
     // change a segment's load address (a lot of re-flushing is necessary). To do that, we reserve
-    // more virtual address space than we need (multiplying the actual size by this value). That
-    // way, there will usually be padding between segments which they can grow into.
+    // more virtual address space than we need (the actual size and three times as much again, up to
+    // `max_segment_growth`). That way, there will usually be padding between segments which they
+    // can grow into. Without the limit, one move past a segment of 512 MiB would put the next one
+    // out of reach of 32-bit relocations.
     //
-    // TODO: we might want to decrease this multiplier, or even omit it entirely, in cases where
+    // TODO: we might want to decrease this reserve, or even omit it entirely, in cases where
     // virtual address space is constrained. For instance, 32-bit targets, or targets where short
     // PC-relative relocations between segments are common.
-    const reserve_size_multiplier = 4;
+    const reserve = struct {
+        fn reserve(size: u64) u64 {
+            return size + @min(size *| 3, max_segment_growth);
+        }
+    }.reserve;
 
     switch (elf.phdrSlice()) {
         inline else => |phdr| {
@@ -12022,11 +12031,11 @@ fn allocateSegmentLoadAddress(elf: *Elf, orig_phndx: u32) std.mem.Allocator.Erro
                 // backwards to the start of the page.
                 const next_page_vaddr = std.mem.alignBackward(u64, next_vaddr, page_align.toByteUnits());
 
-                // Check if the segment fits here. We apply `reserve_size_multiplier`, but only if
+                // Check if the segment fits here. We apply `reserve`, but only if
                 // the segment is already known to be moving---making it easier to grow in-place is
-                // the whole point of the multiplier!
+                // the whole point of the reserve!
                 {
-                    const target_size = if (vaddr == orig_vaddr) size else size * reserve_size_multiplier;
+                    const target_size = if (vaddr == orig_vaddr) size else reserve(size);
                     if (vaddr + target_size <= next_page_vaddr) {
                         break; // hooray, we fit here!
                     }
@@ -12048,7 +12057,7 @@ fn allocateSegmentLoadAddress(elf: *Elf, orig_phndx: u32) std.mem.Allocator.Erro
                             else => {},
                         };
 
-                        const free_vaddr = vaddr + size * reserve_size_multiplier;
+                        const free_vaddr = vaddr + reserve(size);
 
                         const next_align = page_align.max(next_ni.alignment(&elf.mf));
                         const next_offset = elf.targetLoad(&next_ph.offset);
@@ -12069,7 +12078,7 @@ fn allocateSegmentLoadAddress(elf: *Elf, orig_phndx: u32) std.mem.Allocator.Erro
                 const next_size = elf.targetLoad(&next_ph.memsz);
                 // Instead of putting ourselves right after `next_ph`, we'll go a bit later in the
                 // address space so that `next_ph` has address space to grow into (like above).
-                vaddr = ph_align.forward(@intCast(next_vaddr + next_size * 4)) + offset % ph_align.toByteUnits();
+                vaddr = ph_align.forward(@intCast(next_vaddr + reserve(next_size))) + offset % ph_align.toByteUnits();
 
                 // Now just swap the phdrs and update our `phndx`.
                 std.mem.swap(@TypeOf(next_ph.*), &phdr[phndx], next_ph);

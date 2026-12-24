@@ -1278,3 +1278,37 @@ test "comptime-known indices of element pointers, loads and stores" {
     try constIndexLanes(u32, 4);
     try constIndexLanes(u64, 2);
 }
+
+test "runtime index into an array that only exists at comptime" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        comptime field: [3]u8 = .{ 4, 5, 6 },
+
+        fn doTheTest(index: usize) !void {
+            // A comptime field of a tuple.
+            const tuple = .{ "abc", [3]u8{ 1, 2, 3 }, "de".* };
+            try expect(tuple[1][index] == 2);
+            try expect(tuple[2][index + 1] == 0);
+
+            // A comptime field of a struct.
+            const s: @This() = .{};
+            try expect(s.field[index] == 5);
+
+            // A comptime var: the value it has at this point.
+            comptime var array: [3]u8 = .{ 7, 8, 9 };
+            try expect(array[index] == 8);
+            array[1] = 10;
+            try expect(array[index] == 10);
+
+            inline for (.{ .{ "a", [2]f64{ 0.5, 1.5 } }, .{ "b", [2]f64{ 2.5, 3.5 } } }, 0..) |case, i| {
+                const expected: f64 = 1.5 + 2.0 * @as(f64, i);
+                try expect(case[1][index] == expected);
+            }
+        }
+    };
+
+    var index: usize = 1;
+    _ = &index;
+    try S.doTheTest(index);
+}

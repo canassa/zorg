@@ -9735,6 +9735,19 @@ fn zirElemPtrLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     const array_ptr = sema.resolveInst(extra.lhs);
     const uncoerced_elem_index = sema.resolveInst(extra.rhs);
     const elem_index = try sema.coerce(block, .usize, uncoerced_elem_index, elem_index_src);
+    // A runtime index needs a pointer which exists at runtime. There is none to a comptime field or
+    // a comptime var, nor to an element of a vector: index the comptime-known value instead.
+    if (try sema.resolveDefinedValue(block, elem_index_src, elem_index) == null) {
+        if (try sema.resolveDefinedValue(block, src, array_ptr)) |array_ptr_val| {
+            const array_ptr_ty = sema.typeOf(array_ptr);
+            const is_vector = array_ptr_ty.childType(sema.pt.zcu).zigTypeTag(sema.pt.zcu) == .vector;
+            if (is_vector or !sema.checkRuntimeValue(array_ptr)) {
+                if (try sema.pointerDeref(block, src, array_ptr_val, array_ptr_ty)) |array_val| {
+                    return elemVal(sema, block, src, .fromValue(array_val), uncoerced_elem_index, elem_index_src, true);
+                }
+            }
+        }
+    }
     const elem_ptr = try elemPtr(sema, block, src, array_ptr, elem_index, sema.typeOf(uncoerced_elem_index), elem_index_src, false, true);
     return analyzeLoad(sema, block, src, elem_ptr, elem_index_src);
 }

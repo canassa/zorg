@@ -2433,3 +2433,27 @@ test "vector argument passed one element at a time keeps the other arguments" {
     try S.check(40, bool);
     try S.check(64, bool);
 }
+
+test "runtime index into a comptime-known vector" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        const global: @Vector(4, u32) = .{ 1, 2, 3, 4 };
+
+        fn doTheTest(index: usize) !void {
+            try expect(global[index] == 3);
+
+            const tuple = .{ "abc", @Vector(4, u8){ 5, 6, 7, 8 } };
+            try expect(tuple[1][index] == 7);
+
+            comptime var vector: @Vector(4, u16) = .{ 9, 10, 11, 12 };
+            try expect(vector[index] == 11);
+            vector[2] = 13;
+            try expect(vector[index] == 13);
+        }
+    };
+
+    var index: usize = 2;
+    _ = &index;
+    try S.doTheTest(index);
+}

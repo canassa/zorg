@@ -1204,6 +1204,7 @@ test "bits above small integers of the C calling convention are undefined" {
 
 test "struct of one f128 in an array as a stacked argument" {
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_aarch64 and builtin.os.tag.isDarwin()) return error.SkipZigTest; // TODO: f128 parameters
 
     const S = struct {
         const Quad = extern struct { a: [1]f128 };

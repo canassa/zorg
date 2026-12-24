@@ -1201,3 +1201,17 @@ test "bits above small integers of the C calling convention are undefined" {
     try S.check(u16);
     try S.check(i16);
 }
+
+test "struct of one f128 in an array as a stacked argument" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        const Quad = extern struct { a: [1]f128 };
+        fn last(_: f128, _: f128, _: f128, _: f128, _: f128, _: f128, _: f128, _: f128, x: Quad) callconv(.c) f128 {
+            return x.a[0];
+        }
+    };
+    var f = &S.last;
+    _ = &f;
+    try expect(f(1, 2, 3, 4, 5, 6, 7, 8, .{ .a = .{9} }) == 9);
+}

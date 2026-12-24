@@ -539,6 +539,7 @@ pub fn vectors(
             it.stack_natural = true;
             wip_vi.setAlignment(isel, natural_alignment);
         }
+        if (parts_len == 1) wip_vi.setIsVector(isel);
         return it.stack(isel, wip_vi);
     }
     if (parts_len == 1) return it.vector(isel, wip_vi);

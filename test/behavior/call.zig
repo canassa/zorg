@@ -1106,3 +1106,33 @@ test "stack arguments staged while the argument registers hold arguments and eve
     expected += 300 + values[24] + 2;
     try expect(S.caller(&values, &pair) == expected);
 }
+
+fn CopiedArguments(comptime T: type) type {
+    return struct {
+        var x: [4]T = undefined;
+        const cc: std.builtin.CallingConvention = .{ .x86_64_win = .{} };
+
+        fn all(a: T, b: T, c: T, d: T) callconv(cc) bool {
+            return std.meta.eql([4]T{ a, b, c, d }, x);
+        }
+
+        fn first(a: T, b: u64, c: f64, d: u32) callconv(cc) bool {
+            return std.meta.eql(a, x[0]) and b == 0x123456789abcdef and c == 2.5 and d == 77;
+        }
+
+        fn test_() !void {
+            for (std.mem.asBytes(&x), 0..) |*byte, i| byte.* = @truncate(i *% 7 % 50 +% 1);
+            try expect(all(x[0], x[1], x[2], x[3]));
+            try expect(first(x[0], 0x123456789abcdef, 2.5, 77));
+        }
+    };
+}
+
+test "arguments passed by address next to arguments in registers" {
+    if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+
+    // Copying one argument must not change the registers of the next ones, see --debug-registers.
+    inline for (1..34) |len| try CopiedArguments(extern struct { bytes: [len]u8 }).test_();
+    try CopiedArguments(u128).test_();
+    try CopiedArguments(@Vector(4, u32)).test_();
+}

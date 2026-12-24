@@ -176431,6 +176431,25 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
     cg.args = cg.args[arg_index + 1 ..];
     const result: MCValue = if (cg.mod.strip and cg.liveness.isUnused(inst)) .unreach else result: {
         const arg_ty = cg.typeOfIndex(inst);
+        // The registers of the next arguments look free, but they already have values.
+        const locked_registers = cg.register_manager.locked_registers;
+        defer cg.register_manager.locked_registers = locked_registers;
+        switch (src_mcv) {
+            .register, .register_pair, .register_triple, .register_quadruple, .register_mask, .load_frame => {},
+            else => for (cg.args) |arg| {
+                for (arg.getRegs()) |reg| _ = cg.register_manager.lockReg(reg);
+                const cc = zcu.typeToFunc(cg.fn_type).?.cc;
+                switch (arg) {
+                    else => {},
+                    .elementwise_gpr => |regs| for (abi.getCAbiIntParamRegs(cc)[regs.info.reg_index..]) |reg| {
+                        _ = cg.register_manager.lockReg(reg);
+                    },
+                    .elementwise_sse => |regs| for (abi.getCAbiSseParamRegs(cc, cg.target)[regs.info.reg_index..]) |reg| {
+                        _ = cg.register_manager.lockReg(reg);
+                    },
+                }
+            },
+        }
         switch (src_mcv) {
             .register,
             .register_pair,

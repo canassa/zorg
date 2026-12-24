@@ -1826,3 +1826,14 @@ fn testConsecutiveComparisons(comptime T: type) !void {
     if (!b) markConsecutiveComparisonError(2);
     try expect(consecutive_comparison_errors == 0);
 }
+
+noinline fn addOrConvert(add: bool, x: f80, int: i8) f80 {
+    return if (add) x + 7.0 else @as(f80, @floatFromInt(int)) + x;
+}
+
+test "f80 result computed differently in two branches" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    try expect(addOrConvert(true, 1.0, 3) == 8.0);
+    try expect(addOrConvert(false, 1.0, 3) == 4.0);
+}

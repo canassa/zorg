@@ -5548,7 +5548,7 @@ fn initHeaders(
                 const base_vaddr: u64 = switch (@"type") {
                     .REL => break :populate_phdrs,
                     .DYN => 0,
-                    .EXEC => switch (machine) {
+                    .EXEC => elf.options.image_base orelse switch (machine) {
                         .AARCH64 => 0x200000,
                         .LOONGARCH => 0x10000,
                         .PPC64 => 0x10000000,

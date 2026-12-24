@@ -23,6 +23,7 @@ pub fn build(b: *Build) void {
     addOne(b, test_step, x86_64_linux_target, false, .static, false, true, "elf2-hello-selfhosted-static-libc");
     addOne(b, test_step, x86_64_linux_target, false, .static, true, true, "elf2-hello-selfhosted-static-libc-pie");
     addOne(b, test_step, x86_64_linux_target, true, .static, false, true, "elf2-hello-llvm-static-libc");
+    addImageBase(b, test_step, x86_64_linux_target);
 }
 
 /// Without libc, the library has no dependency and no symbol versions.
@@ -52,6 +53,25 @@ fn addShared(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget, li
     exe.use_new_linker = true;
     exe.use_llvm = false;
     exe.root_module.linkLibrary(lib);
+
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    run.skip_foreign_checks = true;
+    test_step.dependOn(&run.step);
+}
+
+fn addImageBase(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {
+    const exe = b.addExecutable(.{
+        .name = "elf2-image-base",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("image_base.zig"),
+            .target = target,
+            .optimize = .debug,
+        }),
+    });
+    exe.use_new_linker = true;
+    exe.use_llvm = false;
+    exe.image_base = 0x10000000;
 
     const run = b.addRunArtifact(exe);
     run.expectExitCode(0);

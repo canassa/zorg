@@ -1,0 +1,24 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig main.zig
+#write File.zig File.0.zig
+#update
+#check stdout {
+8
+#}
+
+#write File.zig File.1.zig
+#update {
+add a field to a file which contains another type#}
+#check stdout {
+24
+#}
+
+#write File.zig File.0.zig
+#update {
+remove the field#}
+#check stdout {
+8
+#}

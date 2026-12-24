@@ -3538,9 +3538,10 @@ fn emitIncompleteContainerType(
     const zcu = wip_nav.pt.zcu;
     const ip = &zcu.intern_pool;
     const file = zir_index.resolveFile(ip);
-    if (name_nav.unwrap()) |nav_index| {
-        const nav = ip.getNav(nav_index);
-        const decl_inst = nav.srcInst(ip).resolve(ip).?;
+    // The declaration is lost if a new type replaced the container of this type. Nothing uses it then.
+    const maybe_decl_inst = if (name_nav.unwrap()) |nav_index| ip.getNav(nav_index).srcInst(ip).resolve(ip) else null;
+    if (maybe_decl_inst) |decl_inst| {
+        const nav = ip.getNav(name_nav.unwrap().?);
         const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
         try wip_nav.declCommon(.{
             .decl = .decl_namespace_struct,

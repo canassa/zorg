@@ -135,6 +135,8 @@ err_ret_trace_reg: Register,
 fn_type: Type,
 
 eflags_inst: ?Air.Inst.Index = null,
+/// The result of the case that `select` emits. The instructions of the case may write the flags that it is in.
+eflags_result: ?Air.Inst.Index = null,
 
 /// MIR Instructions
 mir_instructions: std.MultiArrayList(Mir.Inst) = .empty,
@@ -1457,6 +1459,14 @@ fn addString(cg: *CodeGen, string: []const u8) Allocator.Error!Mir.NullTerminate
     return @fromBackingInt(@intCast(mir_string_gop.key_ptr.*));
 }
 
+/// Checks that no result is lost that is still in the flags.
+fn checkFlags(self: *CodeGen, tag: Mir.Inst.FixedTag) void {
+    if (!std.debug.runtime_safety) return;
+    const inst = self.eflags_inst orelse return;
+    if (inst == self.eflags_result) return;
+    assert(!Flags.isWrittenBy(tag[0], tag[1])); // the caller has to use `spillEflagsIfOccupied`
+}
+
 fn asmOps(self: *CodeGen, tag: Mir.Inst.FixedTag, ops: [4]Operand) !void {
     return switch (ops[0]) {
         .none => self.asmOpOnly(tag),
@@ -1701,6 +1711,7 @@ fn asmJccReloc(self: *CodeGen, cc: Condition, target: Mir.Inst.Index) !Mir.Inst.
 }
 
 fn asmReloc(self: *CodeGen, tag: Mir.Inst.FixedTag, target: Mir.Inst.Index) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .inst,
@@ -1720,6 +1731,7 @@ fn asmPlaceholder(self: *CodeGen) !Mir.Inst.Index {
 }
 
 fn asmOpOnly(self: *CodeGen, tag: Mir.Inst.FixedTag) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .none,
@@ -1780,6 +1792,7 @@ fn asmPseudoRegisterImmediate(self: *CodeGen, ops: Mir.Inst.Ops, reg: Register, 
 }
 
 fn asmRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .r,
@@ -1791,6 +1804,7 @@ fn asmRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register) !void {
 }
 
 fn asmImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, imm: Immediate) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = switch (imm) {
@@ -1831,6 +1845,7 @@ fn asmImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, imm: Immediate) !void {
 }
 
 fn asmImmediateRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, imm: Immediate, reg: Register) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .ir,
@@ -1847,6 +1862,7 @@ fn asmImmediateRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, imm: Immediate, 
 }
 
 fn asmImmediateImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, imm1: Immediate, imm2: Immediate) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .ii,
@@ -1867,6 +1883,7 @@ fn asmImmediateImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, imm1: Immediate
 }
 
 fn asmRegisterRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, reg1: Register, reg2: Register) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rr,
@@ -1879,6 +1896,7 @@ fn asmRegisterRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, reg1: Register, r
 }
 
 fn asmRegisterImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register, imm: Immediate) !void {
+    self.checkFlags(tag);
     const ops: Mir.Inst.Ops, const i: u32 = switch (imm) {
         .signed => |s| .{ .ri_s, @bitCast(s) },
         .unsigned => |u| if (std.math.cast(u32, u)) |small|
@@ -1905,6 +1923,7 @@ fn asmRegisterRegisterRegister(
     reg2: Register,
     reg3: Register,
 ) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rrr,
@@ -1925,6 +1944,7 @@ fn asmRegisterRegisterRegisterRegister(
     reg3: Register,
     reg4: Register,
 ) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rrrr,
@@ -1946,6 +1966,7 @@ fn asmRegisterRegisterRegisterImmediate(
     reg3: Register,
     imm: Immediate,
 ) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rrri,
@@ -1970,6 +1991,7 @@ fn asmRegisterRegisterImmediate(
     reg2: Register,
     imm: Immediate,
 ) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = switch (imm) {
@@ -1997,6 +2019,7 @@ fn asmRegisterRegisterMemory(
     reg2: Register,
     m: Memory,
 ) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rrm,
@@ -2017,6 +2040,7 @@ fn asmRegisterRegisterMemoryRegister(
     m: Memory,
     reg3: Register,
 ) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rrmr,
@@ -2031,6 +2055,7 @@ fn asmRegisterRegisterMemoryRegister(
 }
 
 fn asmMemory(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .m,
@@ -2042,6 +2067,7 @@ fn asmMemory(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory) !void {
 }
 
 fn asmRegisterMemory(self: *CodeGen, tag: Mir.Inst.FixedTag, reg: Register, m: Memory) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rm,
@@ -2060,6 +2086,7 @@ fn asmRegisterMemoryRegister(
     m: Memory,
     reg2: Register,
 ) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rmr,
@@ -2079,6 +2106,7 @@ fn asmRegisterMemoryImmediate(
     m: Memory,
     imm: Immediate,
 ) !void {
+    self.checkFlags(tag);
     if (switch (imm) {
         inline .signed, .unsigned => |x| std.math.cast(i16, x),
         .nav, .uav, .lazy_sym, .extern_func => unreachable,
@@ -2124,6 +2152,7 @@ fn asmRegisterRegisterMemoryImmediate(
     m: Memory,
     imm: Immediate,
 ) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .rrmi,
@@ -2138,6 +2167,7 @@ fn asmRegisterRegisterMemoryImmediate(
 }
 
 fn asmMemoryRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory, reg: Register) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .mr,
@@ -2150,6 +2180,7 @@ fn asmMemoryRegister(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory, reg: Reg
 }
 
 fn asmMemoryImmediate(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory, imm: Immediate) !void {
+    self.checkFlags(tag);
     const payload = try self.addExtra(Mir.Imm32{ .imm = switch (imm) {
         .signed => |s| @bitCast(s),
         .unsigned => |u| @intCast(u),
@@ -2177,6 +2208,7 @@ fn asmMemoryRegisterRegister(
     reg1: Register,
     reg2: Register,
 ) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .mrr,
@@ -2196,6 +2228,7 @@ fn asmMemoryRegisterImmediate(
     reg: Register,
     imm: Immediate,
 ) !void {
+    self.checkFlags(tag);
     _ = try self.addInst(.{
         .tag = tag[1],
         .ops = .mri,
@@ -195196,6 +195229,10 @@ fn select(
                     assert(dst_ty.abiSize(cg.pt.zcu) <= dst_temp.typeOf(cg).abiSize(cg.pt.zcu));
             @memcpy(s_dst_temps[0..dst_temps.len], dst_temps);
 
+            cg.eflags_result = for (dst_temps) |dst_temp| {
+                if (cg.eflags_inst == dst_temp.index) break dst_temp.index;
+            } else null;
+            defer cg.eflags_result = null;
             switch (case.each) {
                 .once => |body| {
                     for (body) |inst| try s.emit(inst);

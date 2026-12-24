@@ -182008,6 +182008,20 @@ fn atomicOp(
                     ),
                     else => unreachable,
                 }
+                if (op == .Min or op == .Max) {
+                    // The instructions return the operand if one of the values is NaN, but like
+                    // for `@min` and `@max` an operand that is NaN has to keep the old value.
+                    try self.asmRegisterRegister(switch (mir_tag[0]) {
+                        .v_ss => .{ .v_ss, .ucomi },
+                        ._ss => .{ ._ss, .ucomi },
+                        .v_sd => .{ .v_sd, .ucomi },
+                        ._sd => .{ ._sd, .ucomi },
+                        else => unreachable,
+                    }, sse_reg.to128(), sse_reg.to128());
+                    const not_nan_reloc = try self.asmJccReloc(.np, undefined);
+                    try self.genSetReg(sse_reg, val_ty, .{ .register = .rax }, .{});
+                    self.performReloc(not_nan_reloc);
+                }
                 try self.genSetReg(tmp_reg, val_ty, .{ .register = sse_reg }, .{});
             } else switch (op) {
                 .Xchg => try self.genSetReg(tmp_reg, val_ty, val, .{}),

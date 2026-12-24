@@ -249,6 +249,34 @@ fn testAtomicRmwFloat() !void {
     try expect(x == 13);
 }
 
+test "atomicrmw min and max of floats ignore NaN" {
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
+
+    try testAtomicRmwNan(f32);
+    try testAtomicRmwNan(f64);
+    try comptime testAtomicRmwNan(f32);
+    try comptime testAtomicRmwNan(f64);
+}
+
+fn testAtomicRmwNan(comptime Float: type) !void {
+    var nan = std.math.nan(Float);
+    _ = &nan;
+    inline for (.{ .Max, .Min }) |op| {
+        var x: Float = 2;
+        try expect(@atomicRmw(Float, &x, op, nan, .seq_cst) == 2);
+        try expect(x == 2);
+        x = nan;
+        try expect(@atomicRmw(Float, &x, op, 2, .seq_cst) != 2);
+        try expect(x == 2);
+        x = nan;
+        _ = @atomicRmw(Float, &x, op, nan, .seq_cst);
+        try expect(x != x);
+    }
+}
+
 test "atomicrmw with ints" {
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO

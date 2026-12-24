@@ -658,7 +658,7 @@ fn testOne(runner: *Runner, test_index: u32) (error{ServerWriteFailed} || TestEr
             return update.manifest_sr.fail(cmd_src_loc, "expected command", .{})) orelse
             return update.manifest_sr.fail(cmd_src_loc, "unknown command", .{});
         const arg = switch (cmd) {
-            .todo, .exe, .lib, .obj, .update => null,
+            .todo, .exe, .lib, .obj, .@"test", .update => null,
             .skip, .write, .delete, .check => line_it.next() orelse
                 return update.manifest_sr.fail(line_it.rest()[0..0], "missing argument", .{}),
         };
@@ -749,7 +749,7 @@ fn testOne(runner: *Runner, test_index: u32) (error{ServerWriteFailed} || TestEr
         try comp.exit();
     }
 }
-const Command = enum { todo, skip, exe, lib, obj, write, delete, update, check };
+const Command = enum { todo, skip, exe, lib, obj, @"test", write, delete, update, check };
 fn handleCommand(
     runner: *Runner,
     update: *Update,
@@ -773,11 +773,12 @@ fn handleCommand(
             "\"#skip\" must appear before other commands",
             .{},
         ) else if (std.mem.eql(u8, update.target_query, arg.?)) return error.SkipTest,
-        .exe, .lib, .obj => runner.spawnCompiler(&update.compiler, update.src_dir, switch (cmd) {
+        .exe, .lib, .obj, .@"test" => runner.spawnCompiler(&update.compiler, update.src_dir, switch (cmd) {
             else => unreachable,
-            .exe => .Exe,
-            .lib => .Lib,
-            .obj => .Obj,
+            .exe => .build_exe,
+            .lib => .build_lib,
+            .obj => .build_obj,
+            .@"test" => .@"test",
         }, contents_r, target: {
             var component_it = std.mem.splitBackwardsScalar(u8, update.target_query, '-');
             const pic_str = component_it.next() orelse
@@ -1003,7 +1004,7 @@ fn spawnCompiler(
     runner: *Runner,
     compiler: *?Compiler,
     src_dir: std.Io.Dir,
-    output_mode: std.lang.OutputMode,
+    subcommand: Compiler.Subcommand,
     args_r: *std.Io.Reader,
     target: Compiler.Target,
 ) (std.Io.Reader.ShortError || FailError)!void {
@@ -1018,16 +1019,18 @@ fn spawnCompiler(
     defer argv.deinit(gpa);
     try argv.appendSlice(gpa, &.{
         "zig",
-        switch (output_mode) {
-            .Obj => "build-obj",
-            .Exe => "build-exe",
-            .Lib => "build-lib",
+        switch (subcommand) {
+            .build_obj => "build-obj",
+            .build_exe => "build-exe",
+            .build_lib => "build-lib",
+            .@"test" => "test",
         },
         "-target",
         target.triple,
         "--cache-dir",
         ".zig-cache",
     });
+    if (subcommand == .@"test") try argv.append(gpa, "--test-no-exec");
     switch (target.cache_mode) {
         .whole => {},
         .incremental => try argv.append(gpa, "-fincremental"),
@@ -1098,7 +1101,11 @@ fn spawnCompiler(
         .os_tag = target.resolved.os.tag,
         .ofmt = target.resolved.ofmt,
         .abi = target.resolved.abi,
-        .output_mode = output_mode,
+        .output_mode = switch (subcommand) {
+            .build_obj => .Obj,
+            .build_exe, .@"test" => .Exe,
+            .build_lib => .Lib,
+        },
     });
 
     var name_buffer: [std.Progress.Node.max_name_len]u8 = undefined;
@@ -1124,7 +1131,7 @@ fn spawnCompiler(
         .runner = runner,
         .prog_node = comp_prog_node,
         .allow_compiler_stderr = true,
-        .output_mode = output_mode,
+        .subcommand = subcommand,
         .state = .idle,
         .child = child,
         .fw = undefined,
@@ -1146,7 +1153,7 @@ const Compiler = struct {
     runner: *Runner,
     prog_node: std.Progress.Node,
     allow_compiler_stderr: bool,
-    output_mode: std.lang.OutputMode,
+    subcommand: Subcommand,
     state: enum { idle, update },
     child: std.process.Child,
     fw: std.Io.File.Writer,
@@ -1157,6 +1164,7 @@ const Compiler = struct {
     out_name: []const u8,
     config: ?std.zig.Server.Message.Config,
 
+    const Subcommand = enum { build_obj, build_exe, build_lib, @"test" };
     const Target = struct {
         triple: []const u8,
         resolved: std.Target,
@@ -1565,7 +1573,7 @@ const Compiler = struct {
         const arena = runner.arena.allocator();
         var compiler: ?Compiler = null;
         var args_r: std.Io.Reader = .fixed(c_path);
-        parent_comp.runner.spawnCompiler(&compiler, src_dir, parent_comp.output_mode, &args_r, .{
+        parent_comp.runner.spawnCompiler(&compiler, src_dir, parent_comp.subcommand, &args_r, .{
             .triple = parent_comp.target.triple,
             .resolved = resolved: {
                 var resolved = parent_comp.target.resolved;

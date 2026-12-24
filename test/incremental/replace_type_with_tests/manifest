@@ -1,0 +1,49 @@
+#test {
+--name main
+--test-runner test_runner.zig
+main.zig
+#}
+
+#write main.zig main.zig
+#write test_runner.zig test_runner.zig
+#write File.zig File.0.zig
+#update
+#check stdout {
+main.test_0
+File.test.a
+4 2 { 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 }
+#}
+
+#write File.zig File.1.zig
+#update {
+add a field to a file with a test#}
+#check stdout {
+main.test_0
+File.test.a
+20 2 { 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 }
+#}
+
+#write File.zig File.2.zig
+#update {
+rename the test#}
+#check stdout {
+main.test_0
+File.test.b
+20 2 { 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 }
+#}
+
+#write File.zig File.3.zig
+#update {
+remove everything#}
+#check stdout {
+main.test_0
+#}
+
+#write File.zig File.0.zig
+#update {
+add everything again#}
+#check stdout {
+main.test_0
+File.test.a
+4 2 { 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 }
+#}

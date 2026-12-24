@@ -4028,16 +4028,20 @@ pub fn populateTestFunctions(pt: Zcu.PerThread) Allocator.Error!void {
     const array_anon_decl: InternPool.Key.Ptr.BaseAddr.Uav = array: {
         // Add zcu.test_functions to an array decl then make the test_functions
         // decl reference it as a slice.
-        const test_fn_vals = try gpa.alloc(InternPool.Index, zcu.test_functions.count());
-        defer gpa.free(test_fn_vals);
+        var test_fn_vals: std.ArrayList(InternPool.Index) = .empty;
+        defer test_fn_vals.deinit(gpa);
+        try test_fn_vals.ensureTotalCapacity(gpa, zcu.test_functions.count());
 
-        for (test_fn_vals, zcu.test_functions.keys()) |*test_fn_val, test_nav_index| {
+        for (zcu.test_functions.keys()) |test_nav_index| {
             const test_nav = ip.getNav(test_nav_index);
 
             {
+                const anal_unit: AnalUnit = .wrap(.{ .nav_val = test_nav_index });
+                // The container of a test can be replaced by a new type with new tests, for example
+                // when a field is added to it. The old tests are not referenced anymore.
+                if (comp.config.incremental and !try zcu.isReachable(anal_unit)) continue;
                 // The test declaration might have failed; if that's the case, just return, as we'll
                 // be emitting a compile error anyway.
-                const anal_unit: AnalUnit = .wrap(.{ .nav_val = test_nav_index });
                 if (zcu.failed_analysis.contains(anal_unit) or
                     zcu.transitive_failed_analysis.contains(anal_unit))
                 {
@@ -4083,17 +4087,17 @@ pub fn populateTestFunctions(pt: Zcu.PerThread) Allocator.Error!void {
                     .byte_offset = 0,
                 } }),
             };
-            test_fn_val.* = (try pt.aggregateValue(test_fn_ty, &test_fn_fields)).toIntern();
+            test_fn_vals.appendAssumeCapacity((try pt.aggregateValue(test_fn_ty, &test_fn_fields)).toIntern());
         }
 
         const array_ty = try pt.arrayType(.{
-            .len = test_fn_vals.len,
+            .len = test_fn_vals.items.len,
             .child = test_fn_ty.toIntern(),
             .sentinel = .none,
         });
         break :array .{
             .orig_ty = (try pt.singleConstPtrType(array_ty)).toIntern(),
-            .val = (try pt.aggregateValue(array_ty, test_fn_vals)).toIntern(),
+            .val = (try pt.aggregateValue(array_ty, test_fn_vals.items)).toIntern(),
         };
     };
 
@@ -4112,7 +4116,7 @@ pub fn populateTestFunctions(pt: Zcu.PerThread) Allocator.Error!void {
                 .base_addr = .{ .uav = array_anon_decl },
                 .byte_offset = 0,
             } }),
-            .len = (try pt.intValue(Type.usize, zcu.test_functions.count())).toIntern(),
+            .len = (try pt.intValue(Type.usize, Value.fromInterned(array_anon_decl.val).typeOf(zcu).arrayLen(zcu))).toIntern(),
         } });
         var new_resolved_test_fns = test_fns_nav.resolved.?;
         new_resolved_test_fns.value = new_init;

@@ -182081,6 +182081,10 @@ fn atomicOp(
             _ = try self.asmJccReloc(.ne, loop);
             return if (unused) .unreach else .{ .register = .rax };
         } else {
+            // The operations below are those of integers.
+            if (use_sse) return self.fail("TODO implement atomicOp of {s} for {f}", .{
+                @tagName(rmw_op.?), val_ty.fmt(zcu),
+            });
             // Before the loop, because a spill must not run again.
             const val_mem_mcv: MCValue = switch (val_mcv) {
                 .memory, .indirect, .load_frame => val_mcv,

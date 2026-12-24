@@ -180627,15 +180627,22 @@ fn genSetReg(
             },
             .mmx => unreachable,
             .sse => switch (src_reg.class()) {
-                .general_purpose, .gphi => if (cg.hasFeature(.sse2)) try cg.asmRegisterRegister(
-                    switch (abi_size) {
-                        1...4 => if (cg.hasFeature(.avx)) .{ .v_d, .mov } else .{ ._d, .mov },
-                        5...8 => if (cg.hasFeature(.avx)) .{ .v_q, .mov } else .{ ._q, .mov },
-                        else => unreachable,
-                    },
-                    dst_reg.to128(),
-                    registerAlias(src_reg, @intCast(@max(cg.unalignedSize(ty), 4))),
-                ) else {
+                .general_purpose, .gphi => if (cg.hasFeature(.sse2)) {
+                    try cg.asmRegisterRegister(
+                        switch (abi_size) {
+                            1...4 => if (cg.hasFeature(.avx)) .{ .v_d, .mov } else .{ ._d, .mov },
+                            5...8 => if (cg.hasFeature(.avx)) .{ .v_q, .mov } else .{ ._q, .mov },
+                            else => unreachable,
+                        },
+                        dst_reg.to128(),
+                        registerAlias(src_reg, @intCast(@max(cg.unalignedSize(ty), 4))),
+                    );
+                    // That was the whole register, so the value of `ah`, `ch`, `dh` or `bh` is in the second byte.
+                    if (src_reg.class() == .gphi) if (cg.hasFeature(.avx))
+                        try cg.asmRegisterRegisterImmediate(.{ .vp_w, .srl }, dst_reg.to128(), dst_reg.to128(), .u(8))
+                    else
+                        try cg.asmRegisterImmediate(.{ .p_w, .srl }, dst_reg.to128(), .u(8));
+                } else {
                     const frame_size = std.math.ceilPowerOfTwoAssert(u32, @max(abi_size, 4));
                     const frame_index = try cg.allocFrameIndex(.init(.{
                         .size = frame_size,

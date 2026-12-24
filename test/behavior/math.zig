@@ -3022,3 +3022,144 @@ test "overflow results in registers are returned, passed and stored with both fi
         }
     }
 }
+
+/// Operations on the result of an 8 bit division, which is in a register of its own on x86 (`ah`).
+fn SmallDivision(comptime Int: type) type {
+    return struct {
+        const bits = @bitSizeOf(Int);
+        const Unsigned = @Int(.unsigned, bits);
+
+        const Op = enum { bit_reverse, splat, array, f32, f64, pop_count, clz, ctz, widen, select, max, mul, shift_amount, vector, optional, bools, call };
+
+        const Div = enum { rem, mod, exact, trunc, rem_and_trunc };
+
+        inline fn divide(comptime kind: Div, a: Int, b: Int) Int {
+            return switch (kind) {
+                .rem => @rem(a, b),
+                .mod => @mod(a, b),
+                .exact => @divExact(a, b),
+                .trunc => @divTrunc(a, b),
+                .rem_and_trunc => @rem(a, b) ^ @divTrunc(a, b),
+            };
+        }
+
+        noinline fn sum(a: Int, b: Int) i32 {
+            return @as(i32, a) + @as(i32, b) * 3;
+        }
+
+        noinline fn actual(comptime op: Op, comptime kind: Div, a: Int, b: Int, c: bool) i64 {
+            const x = divide(kind, a, b);
+            return switch (op) {
+                .bit_reverse => @bitReverse(x),
+                .splat => total: {
+                    const v: [16]Int = @as(@Vector(16, Int), @splat(x));
+                    break :total @as(i64, v[0]) + @as(i64, v[7]) * 1000 + @as(i64, v[15]) * 1000000;
+                },
+                .array => total: {
+                    const v: [3]Int = .{ x, b, x };
+                    break :total @as(i64, v[0]) + @as(i64, v[1]) * 1000 + @as(i64, v[2]) * 1000000;
+                },
+                .f32 => @intFromFloat(@as(f32, @floatFromInt(x))),
+                .f64 => @intFromFloat(@as(f64, @floatFromInt(x))),
+                .pop_count => @popCount(x),
+                .clz => @clz(x),
+                .ctz => @ctz(x),
+                .widen => @as(i64, x) + 1,
+                .select => if (c) x else b,
+                .max => @max(x, 1),
+                .mul => @as(i64, x *% b),
+                .shift_amount => @as(u32, 1) << @intCast(@as(Unsigned, @bitCast(x)) & 7),
+                .vector => total: {
+                    const v: @Vector(4, Int) = .{ x, b, a, x };
+                    break :total @as(i64, v[0]) + @as(i64, v[1]) * 1000 + @as(i64, v[2]) * 1000000 + @as(i64, v[3]) * 1000000000;
+                },
+                .optional => total: {
+                    const v: ?Int = if (c) x else null;
+                    break :total v orelse 0;
+                },
+                .bools => total: {
+                    const v: [bits]bool = @as(@Vector(bits, bool), @bitCast(x));
+                    var result: i64 = 0;
+                    for (v, 0..) |bit, i| result |= @as(i64, @intFromBool(bit)) << @intCast(i);
+                    break :total result;
+                },
+                .call => sum(x, x),
+            };
+        }
+
+        /// The same, with the result of the division written to memory first.
+        fn expected(op: Op, kind: Div, a: Int, b: Int) i64 {
+            const wide_a: i32 = a;
+            const wide_b: i32 = b;
+            const trunc = @divTrunc(wide_a, wide_b);
+            const remainder = wide_a - trunc * wide_b;
+            const x: i64 = switch (kind) {
+                .rem => remainder,
+                .mod => if (remainder != 0 and (remainder < 0) != (wide_b < 0)) remainder + wide_b else remainder,
+                .exact, .trunc => trunc,
+                .rem_and_trunc => remainder ^ trunc,
+            };
+            const raw: u64 = @as(u64, @bitCast(x)) & ((1 << bits) - 1);
+            var ones: i64 = 0;
+            var leading: i64 = bits;
+            var trailing: i64 = bits;
+            var reversed: u64 = 0;
+            for (0..bits) |i| if (raw >> @intCast(i) & 1 != 0) {
+                ones += 1;
+                leading = bits - 1 - @as(i64, @intCast(i));
+                if (trailing == bits) trailing = @intCast(i);
+                reversed |= @as(u64, 1) << @intCast(bits - 1 - i);
+            };
+            return switch (op) {
+                .bit_reverse => wrap(reversed),
+                .splat => x * 1001001,
+                .array => x * 1000001 + @as(i64, b) * 1000,
+                .f32, .f64, .select, .optional => x,
+                .pop_count => ones,
+                .clz => leading,
+                .ctz => trailing,
+                .widen => x + 1,
+                .max => @max(x, 1),
+                .mul => wrap(@bitCast(x * b)),
+                .shift_amount => @as(i64, 1) << @intCast(raw & 7),
+                .vector => x * 1000000001 + @as(i64, b) * 1000 + @as(i64, a) * 1000000,
+                .bools => @bitCast(raw),
+                .call => x * 4,
+            };
+        }
+
+        fn wrap(x: u64) i64 {
+            const result: i64 = @intCast(x & ((1 << bits) - 1));
+            return if (@typeInfo(Int).int.signedness == .signed and result >> (bits - 1) != 0) result - (1 << bits) else result;
+        }
+
+        fn check(comptime op: Op, comptime kind: Div) !void {
+            const min: i32 = std.math.minInt(Int);
+            const max: i32 = std.math.maxInt(Int);
+            const step = if (bits > 5) 7 else 1;
+            var a: i32 = min;
+            while (a <= max) : (a += step) {
+                var b: i32 = min;
+                while (b <= max) : (b += step) {
+                    if (b == 0 or @divTrunc(a, b) > max) continue;
+                    if (kind == .exact and @rem(a, b) != 0) continue;
+                    try expectEqual(expected(op, kind, @intCast(a), @intCast(b)), actual(op, kind, @intCast(a), @intCast(b), true));
+                }
+            }
+        }
+    };
+}
+
+test "use the result of a small division" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    @setEvalBranchQuota(4000);
+    inline for (.{ u8, i8, u7, i7, u5, i3 }) |Int| {
+        const result = SmallDivision(Int);
+        inline for (comptime std.enums.values(result.Op)) |op| {
+            inline for (comptime std.enums.values(result.Div)) |kind| try result.check(op, kind);
+        }
+    }
+}

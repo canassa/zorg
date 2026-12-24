@@ -323,7 +323,6 @@ test "atomicrmw with 128-bit ints" {
     // TODO: this must appear first
     if (!supports_128_bit_atomics) return error.SkipZigTest;
 
-
     try testAtomicRmwInt128(.signed);
     try testAtomicRmwInt128(.unsigned);
     try comptime testAtomicRmwInt128(.signed);
@@ -494,4 +493,52 @@ fn testAtomicLoadStoreFloat(comptime T: type) !void {
     @atomicStore(T, &x, 0.125, .seq_cst);
     try expect(@atomicLoad(T, &x, .seq_cst) == 0.125);
     try expect(x == 0.125);
+}
+
+test "128-bit atomic store and rmw of a value in registers" {
+    if (!supports_128_bit_atomics) return error.SkipZigTest;
+
+    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: no atomics of 16 bytes, as in Zig 0.17.1
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        noinline fn store(ptr: *u128, x: u128, y: u128) void {
+            @atomicStore(u128, ptr, x +% y, .seq_cst);
+        }
+        noinline fn rmw(comptime op: std.lang.AtomicRmwOp, ptr: *u128, x: u128, y: u128) u128 {
+            return @atomicRmw(u128, ptr, op, x +% y, .seq_cst);
+        }
+        // The store needs four fixed registers. The words must survive that.
+        noinline fn storeAmongWords(ptr: *u128, y: u128, x: u64, words: *const [8]u64) u64 {
+            const a = words[0] +% x;
+            const b = words[1] +% x;
+            const c = words[2] +% x;
+            const d = words[3] +% x;
+            const e = words[4] +% x;
+            const f = words[5] +% x;
+            const g = words[6] +% x;
+            const i = words[7] +% x;
+            @atomicStore(u128, ptr, y, .seq_cst);
+            return a ^ (b << 4) ^ (c << 8) ^ (d << 12) ^ (e << 16) ^ (f << 20) ^ (g << 24) ^ (i << 28);
+        }
+    };
+    const high = 7 << 64;
+    var value: u128 align(16) = 1;
+    S.store(&value, high | 5, 1);
+    try expect(value == high | 6);
+    try expect(S.rmw(.Xchg, &value, high | 1, 2) == high | 6);
+    try expect(S.rmw(.Add, &value, high | 1, 2) == high | 3);
+    try expect(S.rmw(.Sub, &value, high, 6) == 2 * high | 6);
+    try expect(S.rmw(.Max, &value, high, 9) == high);
+    try expect(S.rmw(.Min, &value, high, 8) == high | 9);
+    try expect(value == high | 8);
+    var signed: i128 align(16) = -5;
+    _ = @atomicRmw(i128, &signed, .Min, -6, .seq_cst);
+    try expect(signed == -6);
+    _ = @atomicRmw(i128, &signed, .Max, -3, .seq_cst);
+    try expect(signed == -3);
+    try expect(S.storeAmongWords(&value, high, 1, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }) == 0x87654321);
+    try expect(value == high);
 }

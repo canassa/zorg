@@ -181785,11 +181785,9 @@ fn atomicOp(
     };
     defer if (ptr_lock) |lock| self.register_manager.unlockReg(lock);
 
-    const val_lock = switch (val_mcv) {
-        .register => |reg| self.register_manager.lockReg(reg),
-        else => null,
-    };
-    defer if (val_lock) |lock| self.register_manager.unlockReg(lock);
+    var val_locks: [2]?RegisterLock = @splat(null);
+    for (val_mcv.getRegs(), val_locks[0..val_mcv.getRegs().len]) |reg, *lock| lock.* = self.register_manager.lockReg(reg);
+    defer for (val_locks) |opt_lock| if (opt_lock) |lock| self.register_manager.unlockReg(lock);
 
     const val_abi_size: u32 = @intCast(val_ty.abiSize(zcu));
     const mem_size: Memory.Size = .fromSize(val_abi_size);
@@ -182005,6 +182003,27 @@ fn atomicOp(
             _ = try self.asmJccReloc(.ne, loop);
             return if (unused) .unreach else .{ .register = .rax };
         } else {
+            // Before the loop, because a spill must not run again.
+            const val_mem_mcv: MCValue = switch (val_mcv) {
+                .memory, .indirect, .load_frame => val_mcv,
+                .load_nav, .load_uav, .load_lazy_sym, .load_extern_func => .{ .indirect = .{
+                    .reg = try self.copyToTmpRegister(.usize, val_mcv.address()),
+                } },
+                else => val: {
+                    const val_mem_mcv = try self.allocTempRegOrMem(val_ty, false);
+                    try self.genCopy(val_ty, val_mem_mcv, val_mcv, .{});
+                    break :val val_mem_mcv;
+                },
+            };
+            const val_mem_lock = switch (val_mem_mcv) {
+                .indirect => |reg_off| self.register_manager.lockReg(reg_off.reg),
+                else => null,
+            };
+            defer if (val_mem_lock) |lock| self.register_manager.unlockReg(lock);
+            const tmp_reg = try self.register_manager.allocReg(null, abi.RegisterClass.gp);
+            const tmp_lock = self.register_manager.lockRegAssumeUnused(tmp_reg);
+            defer self.register_manager.unlockReg(tmp_lock);
+
             try self.asmRegisterMemory(.{ ._, .mov }, .rax, .{
                 .base = ptr_mem.base,
                 .mod = .{ .rm = .{
@@ -182024,12 +182043,6 @@ fn atomicOp(
                 } },
             });
             const loop: Mir.Inst.Index = @intCast(self.mir_instructions.len);
-            const val_mem_mcv: MCValue = switch (val_mcv) {
-                .memory, .indirect, .load_frame => val_mcv,
-                else => .{ .indirect = .{
-                    .reg = try self.copyToTmpRegister(.usize, val_mcv.address()),
-                } },
-            };
             const val_lo_mem = try val_mem_mcv.mem(self, .{ .size = .qword });
             const val_hi_mem = try val_mem_mcv.address().offset(8).deref().mem(self, .{ .size = .qword });
             if (rmw_op != std.lang.AtomicRmwOp.Xchg) {
@@ -182068,26 +182081,24 @@ fn atomicOp(
                     try self.asmRegisterMemory(.{ ._, .xor }, .rcx, val_hi_mem);
                 },
                 .Min, .Max => {
+                    // The zero flag is only that of the high part.
                     const cc: Condition = switch (if (val_ty.isAbiInt(zcu))
                         val_ty.intInfo(zcu).signedness
                     else
                         .unsigned) {
                         .unsigned => switch (op) {
-                            .Min => .a,
+                            .Min => .ae,
                             .Max => .b,
                             else => unreachable,
                         },
                         .signed => switch (op) {
-                            .Min => .g,
+                            .Min => .ge,
                             .Max => .l,
                             else => unreachable,
                         },
                     };
 
-                    const tmp_reg = try self.copyToTmpRegister(.usize, .{ .register = .rcx });
-                    const tmp_lock = self.register_manager.lockRegAssumeUnused(tmp_reg);
-                    defer self.register_manager.unlockReg(tmp_lock);
-
+                    try self.asmRegisterRegister(.{ ._, .mov }, tmp_reg, .rcx);
                     try self.asmRegisterMemory(.{ ._, .cmp }, .rbx, val_lo_mem);
                     try self.asmRegisterMemory(.{ ._, .sbb }, tmp_reg, val_hi_mem);
                     try self.asmCmovccRegisterMemory(cc, .rbx, val_lo_mem);
@@ -182122,22 +182133,31 @@ fn atomicOp(
 fn airAtomicRmw(self: *CodeGen, inst: Air.Inst.Index) !void {
     const pl_op = self.air.instructions.items(.data)[@backingInt(inst)].pl_op;
     const extra = self.air.extraData(Air.AtomicRmw, pl_op.payload).data;
+    return self.atomicRmw(inst, pl_op.operand, extra.operand, extra.op(), extra.ordering());
+}
 
+fn atomicRmw(
+    self: *CodeGen,
+    inst: Air.Inst.Index,
+    ptr: Air.Inst.Ref,
+    val: Air.Inst.Ref,
+    op: std.lang.AtomicRmwOp,
+    order: std.lang.AtomicOrder,
+) !void {
     try self.spillRegisters(&.{ .rax, .rdx, .rbx, .rcx });
     const regs_lock = self.register_manager.lockRegsAssumeUnused(4, .{ .rax, .rdx, .rbx, .rcx });
     defer for (regs_lock) |lock| self.register_manager.unlockReg(lock);
 
     const unused = self.liveness.isUnused(inst);
 
-    const ptr_ty = self.typeOf(pl_op.operand);
-    const ptr_mcv = try self.resolveInst(pl_op.operand);
+    const ptr_ty = self.typeOf(ptr);
+    const ptr_mcv = try self.resolveInst(ptr);
 
-    const val_ty = self.typeOf(extra.operand);
-    const val_mcv = try self.resolveInst(extra.operand);
+    const val_ty = self.typeOf(val);
+    const val_mcv = try self.resolveInst(val);
 
-    const result =
-        try self.atomicOp(ptr_mcv, val_mcv, ptr_ty, val_ty, unused, extra.op(), extra.ordering());
-    return self.finishAir(inst, result, .{ pl_op.operand, extra.operand, .none });
+    const result = try self.atomicOp(ptr_mcv, val_mcv, ptr_ty, val_ty, unused, op, order);
+    return self.finishAir(inst, result, .{ ptr, val, .none });
 }
 
 fn airAtomicLoad(self: *CodeGen, inst: Air.Inst.Index) !void {
@@ -182177,6 +182197,8 @@ fn airAtomicStore(self: *CodeGen, inst: Air.Inst.Index, order: std.lang.AtomicOr
     const ptr_mcv = try self.resolveInst(bin_op.lhs);
 
     const val_ty = self.typeOf(bin_op.rhs);
+    // Only an exchange can store more than 8 bytes, see `airAtomicRmw`.
+    if (val_ty.abiSize(self.pt.zcu) > 8) return self.atomicRmw(inst, bin_op.lhs, bin_op.rhs, .Xchg, order);
     const val_mcv = try self.resolveInst(bin_op.rhs);
 
     const result = try self.atomicOp(ptr_mcv, val_mcv, ptr_ty, val_ty, true, null, order);

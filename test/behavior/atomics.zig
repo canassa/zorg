@@ -542,3 +542,52 @@ test "128-bit atomic store and rmw of a value in registers" {
     try expect(S.storeAmongWords(&value, high, 1, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }) == 0x87654321);
     try expect(value == high);
 }
+
+test "atomic rmw loops do not overwrite other values when they run again" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        var shared: u64 = 0;
+        var small: i32 = 0;
+        var wrong: u32 = 0;
+
+        /// Many values are in use around the loops, more than there are registers.
+        noinline fn work(p: *const [12]u64, out: *[12]u64) void {
+            const a = p[0] *% 3;
+            const b = p[1] *% 3;
+            const c = p[2] *% 3;
+            const d = p[3] *% 3;
+            const e = p[4] *% 3;
+            const f = p[5] *% 3;
+            const g = p[6] *% 3;
+            const i = p[7] *% 3;
+            const j = p[8] *% 3;
+            const k = p[9] *% 3;
+            const l = p[10] *% 3;
+            const m = p[11] *% 3;
+            _ = @atomicRmw(u64, &shared, .Max, 0x1234567, .monotonic);
+            _ = @atomicRmw(u64, &shared, .Xor, 0x123456789abcdef, .monotonic);
+            _ = @atomicRmw(u64, &shared, .Nand, 0x123456789abcdef, .monotonic);
+            _ = @atomicRmw(i32, &small, .Min, -7, .monotonic);
+            _ = @atomicRmw(i32, &small, .Add, 1, .monotonic);
+            out.* = .{ a, b, c, d, e, f, g, i, j, k, l, m };
+        }
+        fn run(thread: u64) void {
+            var in: [12]u64 = undefined;
+            var out: [12]u64 = undefined;
+            for (0..20_000) |round| {
+                for (&in, 0..) |*x, i| x.* = i + round + thread * 1000;
+                work(&in, &out);
+                for (in, out) |x, y| if (x *% 3 != y) {
+                    _ = @atomicRmw(u32, &wrong, .Add, 1, .monotonic);
+                };
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads, 0..) |*thread, i| thread.* = try std.Thread.spawn(.{}, S.run, .{i});
+    for (&threads) |*thread| thread.join();
+    try expect(S.wrong == 0);
+}

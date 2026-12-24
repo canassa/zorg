@@ -181854,6 +181854,23 @@ fn atomicOp(
             return if (unused) .unreach else dst_mcv;
         },
         .loop => _ = if (val_abi_size <= 8) {
+            // No allocations in the loop, because a spill must not run again.
+            const val: MCValue = switch (val_mcv) {
+                .indirect, .load_frame => val_mcv,
+                .immediate => |imm| if (!use_sse and rmw_op.? != .Min and rmw_op.? != .Max and
+                    std.math.cast(i32, @as(i64, @bitCast(imm))) != null)
+                    val_mcv
+                else
+                    .{ .register = try self.copyToTmpRegister(val_ty, val_mcv) },
+                .register => |reg| if (reg.isClass(if (use_sse) .sse else .general_purpose))
+                    val_mcv
+                else
+                    .{ .register = try self.copyToTmpRegister(val_ty, val_mcv) },
+                else => .{ .register = try self.copyToTmpRegister(val_ty, val_mcv) },
+            };
+            const val_lock = if (val.getReg()) |reg| self.register_manager.lockReg(reg) else null;
+            defer if (val_lock) |lock| self.register_manager.unlockReg(lock);
+
             const sse_reg: Register = if (use_sse)
                 try self.register_manager.allocReg(null, abi.RegisterClass.sse)
             else
@@ -181900,46 +181917,40 @@ fn atomicOp(
                 });
                 try self.genSetReg(sse_reg, val_ty, .{ .register = .rax }, .{});
                 switch (mir_tag[0]) {
-                    .v_ss, .v_sd => if (val_mcv.isBase()) try self.asmRegisterRegisterMemory(
+                    .v_ss, .v_sd => if (val.isBase()) try self.asmRegisterRegisterMemory(
                         mir_tag,
                         sse_reg.to128(),
                         sse_reg.to128(),
-                        try val_mcv.mem(self, .{ .size = self.memSize(val_ty, sse_reg.class()) }),
+                        try val.mem(self, .{ .size = self.memSize(val_ty, sse_reg.class()) }),
                     ) else try self.asmRegisterRegisterRegister(
                         mir_tag,
                         sse_reg.to128(),
                         sse_reg.to128(),
-                        (if (val_mcv.isRegister())
-                            val_mcv.getReg().?
-                        else
-                            try self.copyToTmpRegister(val_ty, val_mcv)).to128(),
+                        val.register.to128(),
                     ),
-                    ._ss, ._sd => if (val_mcv.isBase()) try self.asmRegisterMemory(
+                    ._ss, ._sd => if (val.isBase()) try self.asmRegisterMemory(
                         mir_tag,
                         sse_reg.to128(),
-                        try val_mcv.mem(self, .{ .size = self.memSize(val_ty, sse_reg.class()) }),
+                        try val.mem(self, .{ .size = self.memSize(val_ty, sse_reg.class()) }),
                     ) else try self.asmRegisterRegister(
                         mir_tag,
                         sse_reg.to128(),
-                        (if (val_mcv.isRegister())
-                            val_mcv.getReg().?
-                        else
-                            try self.copyToTmpRegister(val_ty, val_mcv)).to128(),
+                        val.register.to128(),
                     ),
                     else => unreachable,
                 }
                 try self.genSetReg(tmp_reg, val_ty, .{ .register = sse_reg }, .{});
             } else switch (op) {
-                .Xchg => try self.genSetReg(tmp_reg, val_ty, val_mcv, .{}),
-                .Add => try self.genBinOpMir(.{ ._, .add }, val_ty, tmp_mcv, val_mcv),
-                .Sub => try self.genBinOpMir(.{ ._, .sub }, val_ty, tmp_mcv, val_mcv),
-                .And => try self.genBinOpMir(.{ ._, .@"and" }, val_ty, tmp_mcv, val_mcv),
+                .Xchg => try self.genSetReg(tmp_reg, val_ty, val, .{}),
+                .Add => try self.genBinOpMir(.{ ._, .add }, val_ty, tmp_mcv, val),
+                .Sub => try self.genBinOpMir(.{ ._, .sub }, val_ty, tmp_mcv, val),
+                .And => try self.genBinOpMir(.{ ._, .@"and" }, val_ty, tmp_mcv, val),
                 .Nand => {
-                    try self.genBinOpMir(.{ ._, .@"and" }, val_ty, tmp_mcv, val_mcv);
+                    try self.genBinOpMir(.{ ._, .@"and" }, val_ty, tmp_mcv, val);
                     try self.genUnOpMir(.{ ._, .not }, val_ty, tmp_mcv);
                 },
-                .Or => try self.genBinOpMir(.{ ._, .@"or" }, val_ty, tmp_mcv, val_mcv),
-                .Xor => try self.genBinOpMir(.{ ._, .xor }, val_ty, tmp_mcv, val_mcv),
+                .Or => try self.genBinOpMir(.{ ._, .@"or" }, val_ty, tmp_mcv, val),
+                .Xor => try self.genBinOpMir(.{ ._, .xor }, val_ty, tmp_mcv, val),
                 .Min, .Max => {
                     const cc: Condition = switch (if (val_ty.isAbiInt(zcu))
                         val_ty.intInfo(zcu).signedness
@@ -181958,40 +181969,24 @@ fn atomicOp(
                     };
 
                     const cmov_abi_size = @max(val_abi_size, 2);
-                    switch (val_mcv) {
+                    switch (val) {
                         .register => |val_reg| {
-                            try self.genBinOpMir(.{ ._, .cmp }, val_ty, tmp_mcv, val_mcv);
+                            try self.genBinOpMir(.{ ._, .cmp }, val_ty, tmp_mcv, val);
                             try self.asmCmovccRegisterRegister(
                                 cc,
                                 registerAlias(tmp_reg, cmov_abi_size),
                                 registerAlias(val_reg, cmov_abi_size),
                             );
                         },
-                        .memory, .indirect, .load_frame => {
-                            try self.genBinOpMir(.{ ._, .cmp }, val_ty, tmp_mcv, val_mcv);
+                        .indirect, .load_frame => {
+                            try self.genBinOpMir(.{ ._, .cmp }, val_ty, tmp_mcv, val);
                             try self.asmCmovccRegisterMemory(
                                 cc,
                                 registerAlias(tmp_reg, cmov_abi_size),
-                                try val_mcv.mem(self, .{ .size = .fromSize(cmov_abi_size) }),
+                                try val.mem(self, .{ .size = .fromSize(cmov_abi_size) }),
                             );
                         },
-                        else => {
-                            const mat_reg = try self.copyToTmpRegister(val_ty, val_mcv);
-                            const mat_lock = self.register_manager.lockRegAssumeUnused(mat_reg);
-                            defer self.register_manager.unlockReg(mat_lock);
-
-                            try self.genBinOpMir(
-                                .{ ._, .cmp },
-                                val_ty,
-                                tmp_mcv,
-                                .{ .register = mat_reg },
-                            );
-                            try self.asmCmovccRegisterRegister(
-                                cc,
-                                registerAlias(tmp_reg, cmov_abi_size),
-                                registerAlias(mat_reg, cmov_abi_size),
-                            );
-                        },
+                        else => unreachable,
                     }
                 },
             };
@@ -182144,6 +182139,7 @@ fn atomicRmw(
     op: std.lang.AtomicRmwOp,
     order: std.lang.AtomicOrder,
 ) !void {
+    try self.spillEflagsIfOccupied();
     try self.spillRegisters(&.{ .rax, .rdx, .rbx, .rcx });
     const regs_lock = self.register_manager.lockRegsAssumeUnused(4, .{ .rax, .rdx, .rbx, .rcx });
     defer for (regs_lock) |lock| self.register_manager.unlockReg(lock);

@@ -1837,3 +1837,17 @@ test "f80 result computed differently in two branches" {
     try expect(addOrConvert(true, 1.0, 3) == 8.0);
     try expect(addOrConvert(false, 1.0, 3) == 4.0);
 }
+
+const StructOfF80 = extern struct { x: f80 };
+
+fn returnStructOfF80(x: f80) callconv(.c) StructOfF80 {
+    return .{ .x = x };
+}
+
+test "C function returns a struct with one f80" {
+    if (!builtin.cpu.arch.isX86()) return error.SkipZigTest; // f80 is not extern compatible
+
+    var x: f80 = 12.5;
+    _ = &x;
+    try expect(returnStructOfF80(x).x == 12.5);
+}

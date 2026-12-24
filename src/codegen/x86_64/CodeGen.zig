@@ -180287,7 +180287,7 @@ fn genSetReg(
     const dst_lock = cg.register_manager.lockReg(dst_reg);
     defer if (dst_lock) |lock| cg.register_manager.unlockReg(lock);
     {
-        const ty_bit_size = if (ty.hasBitRepresentation(zcu)) ty.bitSize(zcu) else 8 * abi_size;
+        const ty_bit_size = if (ty.hasBitRepresentation(zcu)) ty.bitSize(zcu) else if (dst_reg.isClass(.x87)) 80 else 8 * abi_size;
         if (ty_bit_size > dst_alias.size().bitSize(cg.target))
             return cg.fail("genSetReg called with a value larger than dst_reg", .{});
     }
@@ -184251,8 +184251,8 @@ fn memSize(self: *CodeGen, ty: Type, class: Register.Class) Memory.Size {
     const zcu = self.pt.zcu;
     return if (self.floatBits(ty)) |float_bits|
         .fromBitSize(float_bits)
-    else if (ty.isVector(zcu) and ty.vectorLen(zcu) == 1 and self.floatBits(ty.childType(zcu)) == 80)
-        .tbyte
+    else if (class == .x87 or ty.isVector(zcu) and ty.vectorLen(zcu) == 1 and self.floatBits(ty.childType(zcu)) == 80)
+        .tbyte // a struct with one f80 is also passed in an x87 register
     else
         .fromSize(@intCast(switch (class) {
             .general_purpose, .gphi, .segment, .x87, .ip, .cr, .dr => self.unalignedSize(ty),

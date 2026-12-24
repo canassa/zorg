@@ -714,3 +714,72 @@ test "setting memory with a runtime length while all registers are in use" {
         for (&arg.buffer, &expected.buffer) |a, b| try expectEqual(b, a);
     }
 }
+
+test "slices kept over loops and branches while other registers are in use" {
+    const S = struct {
+        const Arg = struct { a: []const u8, b: []const u8, wide: u128, steps: u32 };
+        noinline fn weigh(a: u64, b: u64, c: u64) u64 {
+            return a *% 31 +% b *% 7 +% c;
+        }
+        /// Each round leaves both slices in registers on one path and calls a function on the other.
+        inline fn inLoop(q: *const Arg) u64 {
+            const a, const b = .{ q.a, q.b };
+            var sum: u64 = 1;
+            var i: usize = 0;
+            while (i < q.steps) : (i += 1) {
+                if (a[i % a.len] == b[i % b.len]) {
+                    sum = weigh(sum, a.len, b.len);
+                } else sum +%= a[i % a.len] *% (b.len +% i);
+            }
+            return sum +% a.len +% b[b.len - 1];
+        }
+        /// One path needs only the length again, the other one only the pointer.
+        inline fn inBranch(q: *const Arg) u64 {
+            const a, const b = .{ q.a, q.b };
+            const first = if (q.steps > 20)
+                weigh(a.len, a[0], b.len)
+            else if (q.steps > 10)
+                a[a.len - 1] +% b[0]
+            else
+                b.len *% 3;
+            return first +% a.len +% b.len *% 5 +% a[1] +% b[1];
+        }
+        /// The other part of the state is an integer that needs two registers as well.
+        inline fn wideInLoop(q: *const Arg) u64 {
+            const a = q.a;
+            var wide = q.wide;
+            var i: usize = 0;
+            while (i < q.steps) : (i += 1) {
+                switch (a[i % a.len] & 3) {
+                    0 => wide +%= a.len,
+                    1 => wide = (wide << 3) ^ weigh(i, a.len, a[0]),
+                    2 => wide = std.math.rotl(u128, wide, i & 127),
+                    else => continue,
+                }
+            }
+            return @truncate(wide ^ (wide >> 64) ^ a.len);
+        }
+        inline fn sliceOfSlice(q: *const Arg) u64 {
+            var rest = q.a;
+            const b = q.b;
+            var sum: u64 = 0;
+            while (rest.len > 0) {
+                const n = @min(rest.len, 1 + b[sum % b.len] % 3);
+                sum = if (rest[0] % 2 == 0) weigh(sum, rest[0], rest.len) else sum +% rest[n - 1];
+                rest = rest[n..];
+            }
+            return sum +% b.len;
+        }
+    };
+    const text = "registers and slots, slots and registers";
+    inline for (.{ S.inLoop, S.inBranch, S.wideInLoop, S.sliceOfSlice }) |f| inline for (.{ 0, 7, 15, 40 }) |steps| {
+        const arg: S.Arg = .{ .a = text, .b = text[4..30], .wide = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210, .steps = steps };
+        const expected = comptime expected: {
+            @setEvalBranchQuota(20_000);
+            break :expected f(&arg);
+        };
+        var runtime = arg;
+        _ = &runtime;
+        try testHolding(&runtime, f, expected);
+    };
+}

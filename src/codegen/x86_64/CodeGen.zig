@@ -174953,8 +174953,15 @@ fn restoreState(self: *CodeGen, state: State, deaths: []const Air.Inst.Index, co
         if (std.debug.runtime_safety) if (target_maybe_inst) |target_inst|
             assert(self.inst_tracking.getIndex(target_inst).? < state.inst_tracking_len);
         if (opts.emit_instructions and current_maybe_inst != target_maybe_inst) {
-            if (current_maybe_inst) |current_inst|
-                try self.inst_tracking.getPtr(current_inst).?.spill(self, current_inst);
+            if (current_maybe_inst) |current_inst| {
+                const tracking = self.inst_tracking.getPtr(current_inst).?;
+                // One spill stores all registers of the value, so only the first register that changes needs it.
+                for (tracking.getRegs()) |source_reg| {
+                    const source_index = RegisterManager.indexOfRegIntoTracked(source_reg).?;
+                    if (source_index < reg_index and
+                        (state.free_registers.isSet(source_index) or state.registers[source_index] != current_inst)) break;
+                } else try tracking.spill(self, current_inst);
+            }
             if (target_maybe_inst) |target_inst| for (reg_tracking.getRegs()) |source_reg| {
                 if (RegisterManager.indexOfRegIntoTracked(source_reg).? > reg_index) break;
             } else try self.inst_tracking.getPtr(target_inst).?.materialize(self, target_inst, reg_tracking);

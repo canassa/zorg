@@ -715,12 +715,7 @@ pub fn print(w: *Writer, comptime fmt: []const u8, args: anytype) Error!void {
     inline while (true) {
         const start_index = i;
 
-        inline while (i < fmt.len) : (i += 1) {
-            switch (fmt[i]) {
-                '{', '}' => break,
-                else => {},
-            }
-        }
+        i = comptime findBrace(fmt, i);
 
         comptime var end_index = i;
         comptime var unescape_brace = false;
@@ -823,6 +818,25 @@ pub fn print(w: *Writer, comptime fmt: []const u8, args: anytype) Error!void {
             else => @compileError(std.fmt.comptimePrint("{d}", .{missing_count}) ++ " unused arguments in '" ++ fmt ++ "'"),
         }
     }
+}
+
+/// Returns the index of the first brace at or after `start`, or `fmt.len`.
+/// Every format string goes through this at comptime, where one vector
+/// operation is much cheaper than a loop over its elements.
+fn findBrace(fmt: []const u8, start: comptime_int) comptime_int {
+    var i = start;
+    while (i < fmt.len) {
+        const len: comptime_int = @min(64, fmt.len - i);
+        const Bytes = @Vector(len, u8);
+        const Mask = @Int(.unsigned, len);
+        const bytes: Bytes = fmt[i..][0..len].*;
+        const opening: Mask = @bitCast(bytes == @as(Bytes, @splat('{')));
+        const closing: Mask = @bitCast(bytes == @as(Bytes, @splat('}')));
+        const braces = opening | closing;
+        if (braces != 0) return i + @as(comptime_int, @ctz(braces));
+        i += len;
+    }
+    return fmt.len;
 }
 
 /// Calls `drain` as many times as necessary such that `byte` is transferred.

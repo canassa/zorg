@@ -910,7 +910,12 @@ const Entry = struct {
             try dwarf.getFile().?.writePositionalAll(io, buf, sec.off(dwarf) + unit.off + unit.header_len + start);
             return;
         }
-        const len = unit.getEntry(entry.next.unwrap() orelse return).off - start;
+        const next_entry = entry.next.unwrap() orelse {
+            // `Unit.writeTrailer` fills the space after the last entry.
+            sec.dirty = true;
+            return;
+        };
+        const len = unit.getEntry(next_entry).off - start;
         var buf: [
             @max(
                 uleb128Bytes(@backingInt(AbbrevCode.pad_1)),

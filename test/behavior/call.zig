@@ -1136,3 +1136,38 @@ test "arguments passed by address next to arguments in registers" {
     try CopiedArguments(u128).test_();
     try CopiedArguments(@Vector(4, u32)).test_();
 }
+
+test "vector registers that belong to the caller with the win64 calling convention" {
+    if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+
+    const S = struct {
+        fn change() callconv(.{ .x86_64_win = .{} }) void {
+            asm volatile (
+                \\pxor %%xmm6, %%xmm6
+                \\pxor %%xmm9, %%xmm9
+                \\pxor %%xmm15, %%xmm15
+                ::: .{ .xmm6 = true, .xmm9 = true, .xmm15 = true });
+        }
+
+        const Vector = @Vector(2, u64);
+
+        fn sumAfterCall(a: Vector, b: Vector, c: Vector) Vector {
+            return asm volatile (
+                \\movq %%rsp, %%r12
+                \\subq $256, %%rsp
+                \\andq $-16, %%rsp
+                \\callq *%%rbx
+                \\movq %%r12, %%rsp
+                \\paddq %%xmm9, %%xmm6
+                \\paddq %%xmm15, %%xmm6
+                : [ret] "={xmm6}" (-> Vector),
+                : [a] "{xmm6}" (a),
+                  [b] "{xmm9}" (b),
+                  [c] "{xmm15}" (c),
+                  [change] "{rbx}" (&change),
+                : .{ .rax = true, .rcx = true, .rdx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .r12 = true, .xmm0 = true, .xmm1 = true, .xmm2 = true, .xmm3 = true, .xmm4 = true, .xmm5 = true, .memory = true });
+        }
+    };
+    const sum = S.sumAfterCall(.{ 1, 2 }, .{ 30, 40 }, .{ 500, 600 });
+    try expect(sum[0] == 531 and sum[1] == 642);
+}

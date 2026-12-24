@@ -2234,6 +2234,7 @@ fn gen(
         const backpatch_frame_align_extra = try self.asmPlaceholder();
         const backpatch_stack_alloc = try self.asmPlaceholder();
         const backpatch_stack_alloc_extra = try self.asmPlaceholder();
+        const backpatch_save_vectors = try self.vectorSavePlaceholders(fn_info.cc);
 
         switch (self.ret_mcv.long) {
             .none, .unreach => {},
@@ -2312,17 +2313,20 @@ fn gen(
                     .column = func.rbrace_column,
                 } },
             });
+            const backpatch_restore_vectors = try self.vectorSavePlaceholders(fn_info.cc);
             const backpatch_stack_dealloc = try self.asmPlaceholder();
             const backpatch_pop_callee_preserved_regs = try self.asmPlaceholder();
             try self.asmRegister(.{ ._, .pop }, .rbp);
             try self.asmPseudoRegisterImmediate(.pseudo_cfi_def_cfa_ri_s, .rsp, .s(8));
             try self.asmOpOnly(.{ ._, .ret });
             break :epilogue .{
+                .backpatch_restore_vectors = backpatch_restore_vectors,
                 .backpatch_stack_dealloc = backpatch_stack_dealloc,
                 .backpatch_pop_callee_preserved_regs = backpatch_pop_callee_preserved_regs,
             };
         } else null;
 
+        if (fn_info.cc == .x86_64_win) try self.saveVectors(backpatch_save_vectors, if (epilogue) |e| e.backpatch_restore_vectors else null);
         const frame_layout = try self.computeFrameLayout(fn_info.cc);
         const page_size: u32 = 1 << 12;
         const page_align = @as(u32, std.math.maxInt(u32)) << 12;
@@ -174568,6 +174572,34 @@ fn finishAir(
         try self.processDeath(op.toIndexAllowNone() orelse continue, .{});
     }
     self.finishAirResult(inst, result);
+}
+
+/// Room for one move for each vector register that a function must give back unchanged.
+fn vectorSavePlaceholders(cg: *CodeGen, cc: std.lang.CallingConvention.Tag) !Mir.Inst.Index {
+    const first: Mir.Inst.Index = @intCast(cg.mir_instructions.len);
+    if (cc == .x86_64_win) for (abi.Win64.callee_preserved_xmm_regs) |_| {
+        _ = try cg.asmPlaceholder();
+    };
+    return first;
+}
+
+/// Saves the vector registers that this function uses but its caller owns, and restores them at the end.
+fn saveVectors(cg: *CodeGen, save: Mir.Inst.Index, restore: ?Mir.Inst.Index) !void {
+    for (abi.Win64.callee_preserved_xmm_regs, 0..) |reg, index| {
+        if (!cg.register_manager.isRegAllocated(reg)) continue;
+        const frame_index = try cg.allocFrameIndex(.init(.{ .size = 16, .alignment = .@"16" }));
+        const rx: @FieldType(Mir.Inst.Data, "rx") = .{
+            .fixes = ._ps,
+            .r1 = reg,
+            .payload = try cg.addExtra(Mir.Memory.encode(.{
+                .base = .{ .frame = frame_index },
+                .mod = .{ .rm = .{ .size = .xword } },
+            })),
+        };
+        const offset: Mir.Inst.Index = @intCast(index);
+        cg.mir_instructions.set(save + offset, .{ .tag = .mova, .ops = .mr, .data = .{ .rx = rx } });
+        if (restore) |first| cg.mir_instructions.set(first + offset, .{ .tag = .mova, .ops = .rm, .data = .{ .rx = rx } });
+    }
 }
 
 const FrameLayout = struct {

@@ -2330,3 +2330,56 @@ test "result of a comparison is used after operations on vectors" {
     try expect(!S.shlSat(2, 1, 3, 2, &word));
     try expect(word == 12);
 }
+
+test "vector from an integer of two registers when all vector registers are in use" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
+
+    const V = @Vector(2, u64);
+    const S = struct {
+        noinline fn sum(p: *const [18]V, x: u128, y: u128, out: *[16]V) V {
+            const v0 = p[0] +% p[1];
+            const v1 = p[1] +% p[2];
+            const v2 = p[2] +% p[3];
+            const v3 = p[3] +% p[4];
+            const v4 = p[4] +% p[5];
+            const v5 = p[5] +% p[6];
+            const v6 = p[6] +% p[7];
+            const v7 = p[7] +% p[8];
+            const v8 = p[8] +% p[9];
+            const v9 = p[9] +% p[10];
+            const v10 = p[10] +% p[11];
+            const v11 = p[11] +% p[12];
+            const v12 = p[12] +% p[13];
+            const v13 = p[13] +% p[14];
+            const v14 = p[14] +% p[15];
+            const v15 = p[15] +% p[16];
+            // Only the register of this one is free for the result of the cast.
+            out[0] = v0;
+            const v: V = @bitCast(x +% y);
+            const result = v +% p[17];
+            out[1] = v1;
+            out[2] = v2;
+            out[3] = v3;
+            out[4] = v4;
+            out[5] = v5;
+            out[6] = v6;
+            out[7] = v7;
+            out[8] = v8;
+            out[9] = v9;
+            out[10] = v10;
+            out[11] = v11;
+            out[12] = v12;
+            out[13] = v13;
+            out[14] = v14;
+            out[15] = v15;
+            return result;
+        }
+    };
+    var p: [18]V = undefined;
+    for (&p, 0..) |*v, i| v.* = .{ i, i * 100 };
+    var out: [16]V = undefined;
+    const x: u128 = @bitCast(V{ 5, 7 });
+    const result = S.sum(&p, x, @as(u128, @bitCast(V{ 1, 0 })), &out);
+    try expect(result[0] == 23 and result[1] == 1707);
+    for (out, 0..) |v, i| try expect(v[0] == 2 * i + 1 and v[1] == (2 * i + 1) * 100);
+}

@@ -180686,6 +180686,8 @@ fn genSetReg(
                         try cg.asmRegisterRegister(.{ ._q, .mov }, dst_reg.to128(), src_regs[0].to64());
                         try cg.asmRegisterRegisterImmediate(.{ .p_q, .insr }, dst_reg.to128(), src_regs[1].to64(), .u(1));
                     } else if (cg.hasFeature(.sse2)) {
+                        const dst_lock = cg.register_manager.lockReg(dst_reg);
+                        defer if (dst_lock) |lock| cg.register_manager.unlockReg(lock);
                         const tmp_reg = try cg.register_manager.allocReg(null, abi.RegisterClass.sse);
                         const tmp_lock = cg.register_manager.lockRegAssumeUnused(tmp_reg);
                         defer cg.register_manager.unlockReg(tmp_lock);

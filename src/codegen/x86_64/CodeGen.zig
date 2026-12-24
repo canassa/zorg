@@ -178592,6 +178592,8 @@ fn airSwitchDispatch(self: *CodeGen, inst: Air.Inst.Index) !void {
         const condition_ty = self.typeOf(br.operand);
         const unsigned_condition_ty = try self.pt.intType(.unsigned, self.intInfo(condition_ty).?.bits);
         const condition_mcv = block_tracking.short;
+        // Stop tracking block result without forgetting tracking info. The code below takes its register.
+        try self.freeValue(condition_mcv, .{ .emit_instructions = false });
         try self.spillEflagsIfOccupied();
         if (Value.compareHetero(table.min, .neq, .zero_comptime_int, self.pt.zcu)) try self.genBinOpMir(
             .{ ._, .sub },
@@ -178633,8 +178635,9 @@ fn airSwitchDispatch(self: *CodeGen, inst: Air.Inst.Index) !void {
             else
                 .usize;
             const condition_index_reg = if (condition_mcv.isRegister()) condition_mcv.getReg().? else cond: {
-                const condition_index_reg =
-                    RegisterManager.regAtTrackedIndex(@intCast(loop_data.state.free_registers.findFirstSet().?));
+                // The registers of promoted locals look free too.
+                const free_registers = loop_data.state.free_registers.differenceWith(self.register_manager.reserved_registers);
+                const condition_index_reg = RegisterManager.regAtTrackedIndex(@intCast(free_registers.findFirstSet().?));
                 try self.genSetReg(condition_index_reg, index_ty, condition_mcv, .{});
                 break :cond condition_index_reg;
             };

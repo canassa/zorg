@@ -961,3 +961,58 @@ test "switch loop on a wide integer with all registers in use" {
         try expect(S.run(T, 5, 7, 1) == end +% 10);
     }
 }
+
+test "switch loop with a jump table, all registers in use and a counter" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        noinline fn run(comptime base: u64, first: u64, n: u64) u64 {
+            const a = n +% 1;
+            const b = a *% 3;
+            const c = b +% 5;
+            const d = c *% 7;
+            const e = d +% 9;
+            const f = e *% 11;
+            const g = f +% 13;
+            const h = g *% 15;
+            const i = h +% 17;
+            const j = i *% 19;
+            const k = j +% 21;
+            const l = k *% 23;
+            const m = l +% 25;
+            const o = m *% 27;
+            var steps: u64 = 0;
+            sw: switch ((first & 15) + base) {
+                base => {
+                    steps += 1;
+                    continue :sw base + 4;
+                },
+                base + 1 => {
+                    steps += 1;
+                    continue :sw base + 3;
+                },
+                base + 2 => {
+                    steps += 1;
+                    continue :sw base + 1;
+                },
+                base + 3 => {
+                    steps += 1;
+                    if (steps < 9) continue :sw base;
+                },
+                base + 4 => {
+                    steps += 1;
+                    continue :sw base + 2;
+                },
+                else => steps = 100,
+            }
+            return steps +% (a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ i ^ j ^ k ^ l ^ m ^ o) *% 1000;
+        }
+    };
+    inline for (.{ 0, 1000 }) |base| {
+        const rest = S.run(base, 9, 1) -% 100;
+        try expect(S.run(base, 0, 1) == rest +% 10);
+        try expect(S.run(base, 3, 1) == rest +% 11);
+    }
+}

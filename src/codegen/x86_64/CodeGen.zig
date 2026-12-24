@@ -176490,6 +176490,15 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
             .register_mask,
             .load_frame,
             => {
+                if (src_mcv == .load_frame and zcu.typeToFunc(cg.fn_type).?.cc == .x86_64_sysv) {
+                    const stack_ty = cg.sysvStackType(arg_ty);
+                    if (stack_ty.toIntern() != arg_ty.toIntern()) {
+                        // The next argument is in the second half of the vector.
+                        const dst_mcv = try cg.allocRegOrMem(inst, false);
+                        try cg.genCopy(stack_ty, dst_mcv, src_mcv, .{});
+                        break :result dst_mcv;
+                    }
+                }
                 for (src_mcv.getRegs()) |reg| cg.register_manager.getRegAssumeFree(reg, inst);
                 break :result src_mcv;
             },
@@ -177243,7 +177252,8 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             try reg_locks.append(allocator, cg.register_manager.lockReg(reg_mask.reg));
         },
         .load_frame => {
-            try cg.genCopy(arg_ty, dst_arg, src_arg, opts);
+            const copy_ty = if (fn_info.cc == .x86_64_sysv) cg.sysvStackType(arg_ty) else arg_ty;
+            try cg.genCopy(copy_ty, dst_arg, src_arg, opts);
             try cg.freeValue(src_arg, .{});
         },
         .register_tee => |regs| {
@@ -183458,7 +183468,7 @@ fn airVaArg(self: *CodeGen, inst: Air.Inst.Index) !void {
                     try self.genSetReg(addr_reg, ptr_anyopaque_ty, overflow_arg_area, .{});
                     try self.asmRegisterMemory(.{ ._, .lea }, offset_reg.to64(), .{
                         .base = .{ .reg = addr_reg },
-                        .mod = .{ .rm = .{ .disp = @intCast(@max(promote_ty.abiSize(zcu), 8)) } },
+                        .mod = .{ .rm = .{ .disp = @intCast(@max(self.sysvStackType(promote_ty).abiSize(zcu), 8)) } },
                     });
                     try self.genCopy(
                         ptr_anyopaque_ty,
@@ -183497,7 +183507,7 @@ fn airVaArg(self: *CodeGen, inst: Air.Inst.Index) !void {
                     try self.genSetReg(addr_reg, ptr_anyopaque_ty, overflow_arg_area, .{});
                     try self.asmRegisterMemory(.{ ._, .lea }, offset_reg.to64(), .{
                         .base = .{ .reg = addr_reg },
-                        .mod = .{ .rm = .{ .disp = @intCast(@max(promote_ty.abiSize(zcu), 8)) } },
+                        .mod = .{ .rm = .{ .disp = @intCast(@max(self.sysvStackType(promote_ty).abiSize(zcu), 8)) } },
                     });
                     try self.genCopy(
                         ptr_anyopaque_ty,
@@ -184106,14 +184116,15 @@ fn resolveCallingConventionValues(
                 param_gpr_index = save_param_gpr_index;
                 param_sse_index = save_param_sse_index;
 
-                const param_align = ty.abiAlignment(zcu).max(.@"8");
+                const stack_ty = cg.sysvStackType(ty);
+                const param_align = stack_ty.abiAlignment(zcu).max(.@"8");
                 result.stack_byte_count = @intCast(param_align.forward(result.stack_byte_count));
                 result.stack_align = result.stack_align.max(param_align);
                 arg.* = .{ .load_frame = .{
                     .index = stack_frame_base,
                     .off = result.stack_byte_count,
                 } };
-                result.stack_byte_count += @intCast(ty.abiSize(zcu));
+                result.stack_byte_count += @intCast(stack_ty.abiSize(zcu));
             }
             assert(param_gpr_index <= 6);
             result.gp_count = param_gpr_index;
@@ -184502,6 +184513,15 @@ fn promoteInt(cg: *CodeGen, ty: Type) Type {
             promote_info.signedness == .signed) <= promote_info.bits) return promote_ty;
     }
     return ty;
+}
+
+/// Vectors of up to eight bytes have a size of 16 here, but C passes them in eight bytes of the stack.
+fn sysvStackType(cg: *CodeGen, ty: Type) Type {
+    const zcu = cg.pt.zcu;
+    if (!ty.isVector(zcu)) return ty;
+    const elem_ty = ty.childType(zcu);
+    if (elem_ty.toIntern() == .bool_type or elem_ty.abiSize(zcu) * ty.vectorLen(zcu) > 8) return ty;
+    return .f64;
 }
 
 fn promoteVarArg(self: *CodeGen, ty: Type) Type {

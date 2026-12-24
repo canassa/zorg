@@ -1232,3 +1232,24 @@ test "struct in two registers with an incomplete second one" {
     try expect(std.mem.eql(u16, &result[0].a, &.{ 1, 2, 3, 4, 5, 6, 7 }));
     try expect(result[1].a[0] == 9);
 }
+
+test "small vectors on the stack with the x86_64 SysV convention" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const S = struct {
+        const V = @Vector(2, f32);
+        fn vectors(_: f64, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64, x: V, y: V, z: f64) callconv(.c) f64 {
+            var twice = x;
+            _ = &twice;
+            twice += x;
+            return twice[0] * 100 + y[1] * 10 + z;
+        }
+    };
+    const F = *const fn (f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) callconv(.c) f64;
+    var as_floats: F = @ptrCast(&S.vectors);
+    _ = &as_floats;
+    try expect(as_floats(0, 0, 0, 0, 0, 0, 0, 0, @bitCast([2]f32{ 1, 2 }), @bitCast([2]f32{ 3, 4 }), 5) == 245);
+    var vectors = &S.vectors;
+    _ = &vectors;
+    try expect(vectors(0, 0, 0, 0, 0, 0, 0, 0, .{ 1, 2 }, .{ 3, 4 }, 5) == 245);
+}

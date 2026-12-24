@@ -1776,7 +1776,8 @@ const SymbolReloc = struct {
         if (reloc.rela_index.unwrap()) |rela_index| {
             // The node has moved, so the offset of the relocation within the section might have
             // changed, so update the `offset` field of the `ElfN.Rela` entry.
-            reloc.relaSection(elf).relaSetOffset(elf, rela_index, node_vaddr + reloc.offset);
+            const base = elf.nodeTlsImageVAddr(reloc.node.unwrap().?);
+            reloc.relaSection(elf).relaSetOffset(elf, rela_index, base + node_vaddr + reloc.offset);
         }
         // This is not just the inverse of the above condition, because if `reloc` is relative
         // to the base of this DSO, then `rela_index` is an `R_*_RELATIVE` relocation, but we
@@ -4144,7 +4145,7 @@ const Symbol = struct {
                     // `updateGlobalDynamic` has ensured that there is capacity for the relocation.
                     reloc.rela_index = elf.shndx.rela_dyn.relaAddOneAssumeCapacity(elf, .{
                         .type = .relative(elf),
-                        .offset = elf.getNodeVAddr(node) + reloc.offset,
+                        .offset = elf.nodeTlsImageVAddr(node) + elf.getNodeVAddr(node) + reloc.offset,
                         .raw_sym_index = 0,
                         .addend = 0,
                     }).toOptional();
@@ -5441,8 +5442,11 @@ fn initHeaders(
         elf.phdrs.items[phndx.relro] = .wrap(elf.ni.data_rel_ro);
 
         if (comp.config.any_non_single_threaded) {
+            // The initial value of a thread local can contain pointers. If those need runtime
+            // relocations then the TLS initialization image has to be writable at startup.
+            const tls_parent_ni = if (have_dynamic) elf.ni.data_rel_ro else elf.ni.rodata;
             elf.ni.tls = .wrap(elf.addNodeAssumeCapacity(
-                try elf.ni.rodata.addFloatingChild(gpa, &elf.mf, .{
+                try tls_parent_ni.addFloatingChild(gpa, &elf.mf, .{
                     .alignment = node_block_align,
                     .moved = true,
                     .bubbles_moved = false,
@@ -6595,6 +6599,15 @@ fn getNodeVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
         .decl_debug_info,
         => elf.computeNodeVAddr(ni),
     };
+}
+/// The address of a node in `.tdata` is an offset into the TLS block, because that is what the
+/// value of a TLS symbol is. A runtime relocation however applies to the TLS initialization image,
+/// so its offset is a real virtual address. This returns the difference, which is 0 for every node
+/// outside of `.tdata`.
+fn nodeTlsImageVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
+    if (elf.shndx.tdata == .UNDEF) return 0;
+    const shndx = elf.getNodeShndx(ni);
+    return if (shndx == elf.shndx.tdata) shndx.vaddr(elf) else 0;
 }
 fn computeNodeVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
     const parent_ni = ni.parent(&elf.mf).unwrap().?;
@@ -9851,7 +9864,7 @@ fn addDsoRelocAssumeCapacity(
 ) Section.RelaIndex.Optional {
     // The `offset` of a runtime relocation entry is a virtual address, so we need to determine the
     // vaddr of `node`.
-    const node_vaddr = elf.getNodeVAddr(node);
+    const node_vaddr = elf.nodeTlsImageVAddr(node) + elf.getNodeVAddr(node);
     classify: switch (elf.classifySymbolValue(target)) {
         .static => {
             switch (target.unwrap()) {

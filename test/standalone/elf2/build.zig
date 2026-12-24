@@ -11,6 +11,8 @@ pub fn build(b: *Build) void {
         addOne(b, test_step, b.graph.host, true, .dynamic, false, false, "elf2-hello-native-llvm-dynamic");
         addShared(b, test_step, b.graph.host, false);
         addShared(b, test_step, b.graph.host, true);
+        addThreadLocalPointer(b, test_step, b.graph.host, .dynamic, false);
+        addThreadLocalPointer(b, test_step, b.graph.host, .dynamic, true);
     }
 
     const x86_64_linux_target: Build.ResolvedTarget = b.resolveTargetQuery(.{
@@ -24,6 +26,8 @@ pub fn build(b: *Build) void {
     addOne(b, test_step, x86_64_linux_target, false, .static, true, true, "elf2-hello-selfhosted-static-libc-pie");
     addOne(b, test_step, x86_64_linux_target, true, .static, false, true, "elf2-hello-llvm-static-libc");
     addImageBase(b, test_step, x86_64_linux_target);
+    addThreadLocalPointer(b, test_step, x86_64_linux_target, .static, false);
+    addThreadLocalPointer(b, test_step, x86_64_linux_target, .static, true);
 }
 
 /// Without libc, the library has no dependency and no symbol versions.
@@ -72,6 +76,35 @@ fn addImageBase(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget)
     exe.use_new_linker = true;
     exe.use_llvm = false;
     exe.image_base = 0x10000000;
+
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    run.skip_foreign_checks = true;
+    test_step.dependOn(&run.step);
+}
+
+/// A pointer in the initial value of a thread local needs a runtime relocation in a PIE, and in
+/// every dynamic executable if it points to an extern symbol.
+fn addThreadLocalPointer(
+    b: *Build,
+    test_step: *Build.Step,
+    target: Build.ResolvedTarget,
+    link_mode: std.lang.LinkMode,
+    pie: bool,
+) void {
+    const exe = b.addExecutable(.{
+        .name = b.fmt("elf2-thread-local-pointer-{t}{s}", .{ link_mode, if (pie) "-pie" else "" }),
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("thread_local_pointer.zig"),
+            .target = target,
+            .optimize = .debug,
+            .link_libc = link_mode == .dynamic,
+        }),
+        .linkage = link_mode,
+    });
+    exe.use_new_linker = true;
+    exe.use_llvm = false;
+    if (pie) exe.pie = true;
 
     const run = b.addRunArtifact(exe);
     run.expectExitCode(0);

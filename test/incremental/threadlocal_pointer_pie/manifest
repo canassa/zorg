@@ -1,0 +1,30 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+
+#exe {
+-fPIC
+-fPIE
+-Mroot=main.zig
+#}
+
+#write main.zig 0/main.zig
+#update
+#check stdout {
+4 four
+#}
+
+#write main.zig 1/main.zig
+#update {
+more thread locals with pointers#}
+#check stdout {
+4 four 5
+#}
+
+#write main.zig 2/main.zig
+#update {
+the pointers change#}
+#check stdout {
+6 six
+#}

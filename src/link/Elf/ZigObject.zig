@@ -350,6 +350,8 @@ pub fn flush(self: *ZigObject, elf_file: *Elf, tid: Zcu.PerThread.Id) !void {
             if (!atom_ptr.alive) continue;
 
             const relocs = &self.relocs.items[atom_ptr.relocsShndx().?];
+            // The entries can have moved since the last update.
+            relocs.clearRetainingCapacity();
             for (sect.units.items) |*unit| {
                 try relocs.ensureUnusedCapacity(gpa, unit.cross_unit_relocs.items.len +
                     unit.cross_section_relocs.items.len);

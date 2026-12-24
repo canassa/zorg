@@ -1,0 +1,23 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig main.0.zig
+#update
+#check stdout {
+182272
+#}
+
+#write main.zig main.1.zig
+#update {
+change the size of all functions#}
+#check stdout {
+1182896
+#}
+
+#write main.zig main.2.zig
+#update {
+change the size of all functions again#}
+#check stdout {
+33898
+#}

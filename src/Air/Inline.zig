@@ -15,10 +15,10 @@ pub const Error = Allocator.Error;
 /// The threshold of `Mode` unless `--debug-auto-inline` overrides it.
 pub const default_threshold = 12;
 /// The same for `-Osafe` and `-Ofast`, except on aarch64. A higher value gains less than it adds to compile time.
-pub const optimized_threshold = 18;
+pub const optimized_threshold = 21;
 /// The same for callees without loops and calls in `Mode.optimized`. Such a callee gains the most
 /// from inlining, because without a call the caller can keep its values in registers.
-pub const optimized_leaf_threshold = 30;
+pub const optimized_leaf_threshold = 35;
 /// How many copies of one callee `optimized_leaf_threshold` may add. The few callees which are called
 /// from hundreds of places would cost more compile time than all others together.
 pub const max_leaf_copies = 64;

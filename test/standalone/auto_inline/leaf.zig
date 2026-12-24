@@ -33,7 +33,7 @@ fn costly(x: u32, ok: bool) u32 {
 /// As costly as `leaf`.
 fn withCall(x: u32, ok: bool) u32 {
     var y = x;
-    inline for (0..3) |i| y = (y *% 3) ^ @as(u32, i);
+    inline for (0..4) |i| y = (y *% 3) ^ @as(u32, i);
     other();
     if (!ok) unreachable;
     return y;

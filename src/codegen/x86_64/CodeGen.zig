@@ -182317,23 +182317,15 @@ fn airMemset(self: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
 
         const dst = try self.resolveInst(bin_op.lhs);
         const dst_ty = self.typeOf(bin_op.lhs);
-        const dst_locks: [2]?RegisterLock = switch (dst) {
-            .register => |dst_reg| .{ self.register_manager.lockRegAssumeUnused(dst_reg), null },
-            .register_pair => |dst_regs| .{
-                self.register_manager.lockRegAssumeUnused(dst_regs[0]),
-                self.register_manager.lockRegAssumeUnused(dst_regs[1]),
-            },
-            else => @splat(null),
-        };
-        for (dst_locks) |dst_lock| if (dst_lock) |lock| self.register_manager.unlockReg(lock);
+        var dst_locks: [2]?RegisterLock = @splat(null);
+        for (dst.getRegs(), dst_locks[0..dst.getRegs().len]) |reg, *lock| lock.* = self.register_manager.lockReg(reg);
+        defer for (dst_locks) |dst_lock| if (dst_lock) |lock| self.register_manager.unlockReg(lock);
 
         const src_val = try self.resolveInst(bin_op.rhs);
         const elem_ty = self.typeOf(bin_op.rhs);
-        const src_val_lock: ?RegisterLock = switch (src_val) {
-            .register => |reg| self.register_manager.lockRegAssumeUnused(reg),
-            else => null,
-        };
-        defer if (src_val_lock) |lock| self.register_manager.unlockReg(lock);
+        var src_val_locks: [4]?RegisterLock = @splat(null);
+        for (src_val.getRegs(), src_val_locks[0..src_val.getRegs().len]) |reg, *lock| lock.* = self.register_manager.lockReg(reg);
+        defer for (src_val_locks) |opt_lock| if (opt_lock) |lock| self.register_manager.unlockReg(lock);
 
         const elem_abi_size: u31 = @intCast(elem_ty.abiSize(zcu));
 
@@ -182356,13 +182348,6 @@ fn airMemset(self: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
             .one => .{ dst, .{ .immediate = dst_ty.childType(zcu).arrayLen(zcu) } },
             .c, .many => unreachable,
         };
-        const dst_ptr_lock = if (dst_ptr.getReg()) |reg| self.register_manager.lockReg(reg) else null;
-        defer if (dst_ptr_lock) |lock| self.register_manager.unlockReg(lock);
-        const len_lock: ?RegisterLock = switch (len) {
-            .register => |reg| self.register_manager.lockRegAssumeUnused(reg),
-            else => null,
-        };
-        defer if (len_lock) |lock| self.register_manager.unlockReg(lock);
 
         if (elem_abi_size == 1) {
             try self.genInlineMemset(dst_ptr, src_val, len, .{ .safety = safety });

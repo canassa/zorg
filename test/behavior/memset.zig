@@ -379,6 +379,49 @@ noinline fn memsetWithLiveValues(items: []u32, fill: u32, p: *const [9]u64) u64 
     return a +% b *% 3 +% c *% 5 +% d *% 7 +% e *% 11 +% f *% 13 +% g *% 17 +% h *% 19 +% i *% 23;
 }
 
+test "@memset an array to a slice value with every register in use" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        var g: [18]usize = undefined;
+        var sum: usize = 0;
+
+        noinline fn fill(p: *const [18]usize, d: *[4][]const u8, n: usize) usize {
+            const v0 = p[3] +% 1;
+            const v1 = p[5] +% 8;
+            const v2 = g[4] +% 15;
+            const v3 = p[0] +% 22;
+            const v4 = g[4] +% 29;
+            const v5 = g[14] +% 36;
+            const v6 = p[12] +% 43;
+            const v7 = g[5] +% 50;
+            const v8 = p[9] +% 57;
+            const v9 = g[4] +% 64;
+            const v10 = g[15] +% 71;
+            const v11 = g[7] +% 78;
+            const v12 = p[15] +% 85;
+            const v13 = g[17] +% 92;
+            const v14 = p[15] +% 99;
+            sum +%= v2 +% v4;
+            sum +%= v7;
+            const v15 = g[16] +% 106;
+            const v16 = p[7] +% 113;
+            const v17 = p[6] +% 120;
+            const x: []const u8 = @as([*]const u8, @ptrFromInt(v11))[0..v13];
+            @memset(d, x);
+            return n +% v0 +% v1 +% v3 +% v5 +% v6 +% v8 +% v9 +% v10 +% v12 +% v14 +% v15 +% v16 +% v17;
+        }
+    };
+    for (&S.g, 0..) |*e, i| e.* = 1000 * (i + 1);
+    var array: [4][]const u8 = undefined;
+    try expect(S.fill(&S.g, &array, 4) == 134_829);
+    try expect(S.sum == 16_094);
+    for (array) |e| {
+        try expect(@intFromPtr(e.ptr) == 8_078);
+        try expect(e.len == 18_092);
+    }
+}
+
 test "@memset of an empty slice keeps the values around it" {
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;

@@ -5946,7 +5946,8 @@ pub fn appendAirString(sema: *Sema, str: []const u8) Allocator.Error!Air.NullTer
     const elements = try sema.air_extra.addManyAsSlice(sema.gpa, elements_used);
     const buffer = mem.sliceAsBytes(elements);
     @memcpy(buffer[0..str.len], str);
-    buffer[str.len] = 0;
+    // Also the padding: `Promotion` reads all words of `extra`, and the result must not depend on garbage.
+    @memset(buffer[str.len..], 0);
     return nts;
 }
 

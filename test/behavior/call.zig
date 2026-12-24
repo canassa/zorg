@@ -1171,3 +1171,33 @@ test "vector registers that belong to the caller with the win64 calling conventi
     const sum = S.sumAfterCall(.{ 1, 2 }, .{ 30, 40 }, .{ 500, 600 });
     try expect(sum[0] == 531 and sum[1] == 642);
 }
+
+test "bits above small integers of the C calling convention are undefined" {
+    // Not on x86_64, where callers extend small arguments, nor with Apple's variant of AAPCS64.
+    if (builtin.cpu.arch != .aarch64 or builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    const S = struct {
+        fn wide(x: u64) callconv(.c) u64 {
+            return x | 0x5555_5555_5555_0000;
+        }
+        fn widen(comptime T: type) fn (T) callconv(.c) i64 {
+            return struct {
+                fn f(x: T) callconv(.c) i64 {
+                    return if (x == 5) x else -1;
+                }
+            }.f;
+        }
+        fn check(comptime T: type) !void {
+            var result: *const fn (u64) callconv(.c) T = @ptrCast(&wide);
+            _ = &result;
+            try expect(result(5) == 5);
+            try expect(@as(i64, result(5)) == 5);
+            try expect(@divTrunc(result(5), 3) == 1);
+            var argument: *const fn (u64) callconv(.c) i64 = @ptrCast(&widen(T));
+            _ = &argument;
+            try expect(argument(0x5555_5555_5555_0005) == 5);
+        }
+    };
+    try S.check(u16);
+    try S.check(i16);
+}

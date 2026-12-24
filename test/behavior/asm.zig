@@ -683,3 +683,32 @@ test "high byte registers next to memory operands in extended registers (x86_64)
     try expectEqual(0x12, S.swapBytes(0, 0, 0, 0, 0, &bytes));
     try expectEqual([2]u8{ 0x34, 0x34 }, bytes);
 }
+
+test "small integer result with other bits set above it (aarch64)" {
+    if (builtin.target.cpu.arch != .aarch64) return error.SkipZigTest;
+
+    const S = struct {
+        fn any(comptime T: type, x: u32) T {
+            return asm volatile ("orr %[result:w], %[x:w], %[bits:w]"
+                : [result] "=r" (-> T),
+                : [x] "r" (x),
+                  [bits] "r" (@as(u32, 0x5555_0000)),
+            );
+        }
+        fn fixed(comptime T: type, x: u32) T {
+            return asm volatile ("orr w9, %[x:w], %[bits:w]"
+                : [result] "={x9}" (-> T),
+                : [x] "r" (x),
+                  [bits] "r" (@as(u32, 0x5555_0000)),
+            );
+        }
+        fn check(comptime T: type) !void {
+            try expect(any(T, 5) == 5);
+            try expect(fixed(T, 5) == 5);
+            try expectEqual(5, @as(i64, any(T, 5)));
+            try expectEqual(5, @as(i64, fixed(T, 5)));
+        }
+    };
+    try S.check(u16);
+    try S.check(i16);
+}

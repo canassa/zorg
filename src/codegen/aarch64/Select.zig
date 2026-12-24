@@ -1512,6 +1512,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
             switch (arg_vi.parent(isel)) {
                 .unallocated, .stack_slot => if (arg_vi.hint(isel)) |arg_ra| {
                     try arg_vi.defLiveIn(isel, arg_ra, comptime &.initFill(.free));
+                    if (ip.indexToKey(zcu.funcInfo(isel.debug_func).ty).func_type.cc != .auto)
+                        try isel.extendForeignInt(arg_ra, isel.air.typeOfIndex(air.inst_index, ip));
                 } else {
                     var arg_part_it = arg_vi.parts(isel);
                     while (arg_part_it.next()) |arg_part| {
@@ -1955,6 +1957,8 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index, block_pred: ?Air.In
                 switch (ret_vi.?.parent(isel)) {
                     .unallocated, .stack_slot => if (ret_vi.?.hint(isel)) |ret_ra| {
                         try call.returnLiveIn(isel, def_ret_vi.value, ret_ra);
+                        if (call_info.func_type == null or call_info.func_type.?.cc != .auto)
+                            try isel.extendForeignInt(ret_ra, isel.air.typeOfIndex(air.inst_index, ip));
                         if (isel.vectorAbi(isel.air.typeOfIndex(air.inst_index, ip))) |info|
                             try isel.vectorAbiAdapt(info, ret_ra, true);
                     } else {
@@ -5335,6 +5339,7 @@ fn selectAsm(isel: *Select, inst: Air.Inst.Index) !void {
             if (output.operand == .none) if (isel.live_values.fetchRemove(inst)) |output_vi| {
                 defer output_vi.value.deref(isel);
                 try output_vi.value.defLiveIn(isel, output_ra, comptime &.initFill(.free));
+                try isel.extendForeignInt(output_ra, output_ty);
                 output_regs.appendAssumeCapacity(output_ra);
                 break :output_ra output_ra;
             };
@@ -5346,6 +5351,7 @@ fn selectAsm(isel: *Select, inst: Air.Inst.Index) !void {
             if (output.operand == .none) if (isel.live_values.fetchRemove(inst)) |output_vi| {
                 defer output_vi.value.deref(isel);
                 if (try output_vi.value.defReg(isel)) |output_ra| {
+                    try isel.extendForeignInt(output_ra, output_ty);
                     isel.reserveReg(output_ra);
                     output_regs.appendAssumeCapacity(output_ra);
                     break :output_ra output_ra;
@@ -12124,6 +12130,27 @@ fn vectorAbiArgument(isel: *Select, vi: Value.Index, info: VectorAbi) Error!void
         const slot = parent_vi.parent(isel).stack_slot;
         assert(slot.base == Register.Alias.fp);
         try isel.loadReg(ra, info.register_size, .unsigned, slot.base, @as(i65, slot.offset) + offset_from_parent);
+    }
+}
+
+/// Values keep small integers extended to a whole register, but AAPCS64 leaves the
+/// bits above them undefined, and assembly can leave anything there.
+fn extendForeignInt(isel: *Select, ra: Register.Alias, ty: ZigType) !void {
+    const zcu = isel.pt.zcu;
+    if (ra.isVector()) return;
+    const int_info: std.lang.Type.Int = if (ty.toIntern() == .bool_type)
+        .{ .signedness = .unsigned, .bits = 1 }
+    else if (ty.isAbiInt(zcu)) ty.intInfo(zcu) else return;
+    switch (int_info.bits) {
+        else => {},
+        1...31 => |bits| try isel.emit(switch (int_info.signedness) {
+            .signed => .sbfm(ra.w(), ra.w(), .{ .N = .word, .immr = 0, .imms = @intCast(bits - 1) }),
+            .unsigned => .ubfm(ra.w(), ra.w(), .{ .N = .word, .immr = 0, .imms = @intCast(bits - 1) }),
+        }),
+        33...63 => |bits| try isel.emit(switch (int_info.signedness) {
+            .signed => .sbfm(ra.x(), ra.x(), .{ .N = .doubleword, .immr = 0, .imms = @intCast(bits - 1) }),
+            .unsigned => .ubfm(ra.x(), ra.x(), .{ .N = .doubleword, .immr = 0, .imms = @intCast(bits - 1) }),
+        }),
     }
 }
 

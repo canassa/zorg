@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const expectEqual = std.testing.expectEqual;
 
 const Table = struct {
@@ -178,5 +179,21 @@ test "fields far from the start of a struct" {
         try expectEqual(base + size + 8, @intFromPtr(S.last(large)));
         try expectEqual(base, @intFromPtr(S.parent(S.last(large))));
         try expectEqual(base + size + 12, @intFromPtr(&S.last(large)[1]));
+    }
+}
+
+var global: [64]u32 = undefined;
+
+noinline fn farFromGlobal(comptime offset: usize) [*]u8 {
+    return comptime @as([*]u8, @ptrCast(&global)) + offset;
+}
+
+test "comptime-known pointers far from a global" {
+    if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: more than 4 GiB is out of range for `adrp`
+
+    const base = @intFromPtr(&global);
+    inline for (.{ 8, (1 << 31) - 1, 1 << 31, (1 << 32) - 1, 1 << 32, 1 << 33 }) |offset| {
+        try expectEqual(base + offset, @intFromPtr(farFromGlobal(offset)));
     }
 }

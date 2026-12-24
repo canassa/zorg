@@ -1077,7 +1077,7 @@ pub const File = struct {
         parent: Parent,
         offset: u64,
         target: SymbolId,
-        addend: u32,
+        addend: u63,
 
         pub const Parent = union(enum) {
             none,

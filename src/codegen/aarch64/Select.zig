@@ -12688,8 +12688,8 @@ fn regImmediate(reg: Register, value: i128) u64 {
 /// An immediate that `AddSubtractImmediate.encode` accepts takes one
 /// instruction. Without `set_flags`, one of magnitude below 2^24 takes two,
 /// and adding zero to `src` itself takes none. Any other immediate is
-/// materialized in `scratch` (which may be `dst` when it differs from `src`),
-/// or else in a temporary register.
+/// materialized in `scratch` (which may be `dst`), or else in a temporary
+/// register. `scratch` is not used if it is `src`, which is still needed.
 pub fn addSubImmediate(
     isel: *Select,
     op: codegen.aarch64.encoding.Instruction.AddSubtractOp,
@@ -12718,8 +12718,9 @@ pub fn addSubImmediate(
         try lo.emit(isel, false, dst, src);
         return;
     };
-    const scratch_ra = if (options.scratch) |scratch| scratch.alias else try isel.allocIntReg();
-    defer if (options.scratch == null) isel.freeReg(scratch_ra);
+    const usable_scratch: ?Register = if (options.scratch) |scratch| if (scratch.alias != src.alias) scratch else null else null;
+    const scratch_ra = if (usable_scratch) |scratch| scratch.alias else try isel.allocIntReg();
+    defer if (usable_scratch == null) isel.freeReg(scratch_ra);
     const scratch_reg = switch (sf) {
         .word => scratch_ra.w(),
         .doubleword => scratch_ra.x(),

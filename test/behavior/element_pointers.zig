@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const expectEqual = std.testing.expectEqual;
 
 const Table = struct {
@@ -163,7 +162,6 @@ test "constant index out of bounds in dead code" {
 
 test "fields far from the start of a struct" {
     if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: wrong addresses for offsets of 1 GiB or more
 
     const base = 1 << 40;
     inline for (.{ 1 << 30, (1 << 31) - 8, 1 << 31, (1 << 32) - 64 }) |size| {

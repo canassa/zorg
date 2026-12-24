@@ -176406,6 +176406,22 @@ fn genBinOpMir(
     }
 }
 
+/// The address of an argument, which is copied to memory first if it is in registers.
+fn argAddress(cg: *CodeGen, arg_ty: Type, arg: MCValue, opts: CopyOptions) !MCValue {
+    const mcv = switch (arg) {
+        else => arg,
+        .air_ref => |ref| try cg.resolveInst(ref),
+    };
+    return (if (mcv.isMemory()) mcv else try cg.copyToTmpFrame(arg_ty, mcv, opts)).address();
+}
+
+/// Spills now what the temporary registers of a loop would spill in every round, when they hold
+/// other values already: one register of class `rc` and one general purpose register.
+fn freeRegsForLoop(cg: *CodeGen, rc: Register.Class) !void {
+    _ = try cg.register_manager.allocReg(null, regSetForRegClass(rc));
+    if (rc != .general_purpose) _ = try cg.register_manager.allocReg(null, abi.RegisterClass.gp);
+}
+
 fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
     const zcu = cg.pt.zcu;
     const arg_index = for (cg.args, 0..) |arg, arg_index| {
@@ -176527,6 +176543,7 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
                     const index_lock = cg.register_manager.lockRegAssumeUnused(index_reg);
                     defer cg.register_manager.unlockReg(index_lock);
                     try cg.asmRegisterImmediate(.{ ._, .mov }, index_reg.to32(), .u(param_reg_len));
+                    try cg.freeRegsForLoop(elem_rc);
 
                     const loop: Mir.Inst.Index = @intCast(cg.mir_instructions.len);
                     if (elem_ty.toIntern() == .bool_type) {
@@ -176619,6 +176636,7 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
                     const index_lock = cg.register_manager.lockRegAssumeUnused(index_reg);
                     defer cg.register_manager.unlockReg(index_lock);
                     try cg.asmRegisterImmediate(.{ ._, .mov }, index_reg.to32(), .u(8 * param_gpr_len));
+                    try cg.freeRegsForLoop(.general_purpose);
 
                     const loop: Mir.Inst.Index = @intCast(cg.mir_instructions.len);
                     {
@@ -177186,17 +177204,13 @@ fn genCall(cg: *CodeGen, info: union(enum) {
         },
         .elementwise_gpr, .elementwise_sse => |regs_frame_addr| {
             const src_mem: Memory = if (src_arg.isBase()) try src_arg.mem(cg, .{ .size = .dword }) else .{
-                .base = .{ .reg = try cg.copyToTmpRegister(.usize, switch (src_arg) {
-                    else => src_arg,
-                    .air_ref => |src_ref| try cg.resolveInst(src_ref),
-                }.address()) },
+                .base = .{ .reg = try cg.copyToTmpRegister(.usize, try cg.argAddress(arg_ty, src_arg, opts)) },
                 .mod = .{ .rm = .{ .size = .dword } },
             };
             const src_lock = switch (src_mem.base) {
                 .reg => |src_reg| cg.register_manager.lockReg(src_reg),
                 else => null,
             };
-            defer if (src_lock) |lock| cg.register_manager.unlockReg(lock);
 
             const elem_rc: Register.Class, const param_regs = switch (dst_arg) {
                 else => unreachable,
@@ -177212,6 +177226,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
                 const index_lock = cg.register_manager.lockRegAssumeUnused(index_reg);
                 defer cg.register_manager.unlockReg(index_lock);
                 try cg.asmRegisterImmediate(.{ ._, .mov }, index_reg.to32(), .u(param_reg_len));
+                try cg.freeRegsForLoop(elem_rc);
 
                 const loop: Mir.Inst.Index = @intCast(cg.mir_instructions.len);
                 const elem_ty = arg_ty.childType(zcu);
@@ -177264,6 +177279,8 @@ fn genCall(cg: *CodeGen, info: union(enum) {
                 _ = try cg.asmJccReloc(.b, loop);
             }
 
+            // Before the parameters are locked, because it can be one of their registers.
+            if (src_lock) |lock| cg.register_manager.unlockReg(lock);
             for (param_regs[regs_frame_addr.info.reg_index..][0..param_reg_len]) |dst_reg| {
                 try cg.register_manager.getReg(dst_reg, null);
                 try reg_locks.append(allocator, cg.register_manager.lockReg(dst_reg));
@@ -177390,13 +177407,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
         },
         .elementwise_gpr, .elementwise_sse => |regs_frame_addr| {
             const src_mem: Memory = if (src_arg.isBase()) try src_arg.mem(cg, .{ .size = .dword }) else .{
-                .base = .{ .reg = try cg.copyToTmpRegister(
-                    .usize,
-                    switch (src_arg) {
-                        else => src_arg,
-                        .air_ref => |src_ref| try cg.resolveInst(src_ref),
-                    }.address(),
-                ) },
+                .base = .{ .reg = try cg.copyToTmpRegister(.usize, try cg.argAddress(arg_ty, src_arg, opts)) },
                 .mod = .{ .rm = .{ .size = .dword } },
             };
             const src_lock = switch (src_mem.base) {

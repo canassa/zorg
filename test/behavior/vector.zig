@@ -2383,3 +2383,53 @@ test "vector from an integer of two registers when all vector registers are in u
     try expect(result[0] == 23 and result[1] == 1707);
     for (out, 0..) |v, i| try expect(v[0] == 2 * i + 1 and v[1] == (2 * i + 1) * 100);
 }
+
+test "vector argument passed one element at a time keeps the other arguments" {
+    if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+
+    const S = struct {
+        fn Pass(comptime n: usize, comptime T: type) type {
+            return struct {
+                fn element(i: usize) T {
+                    return if (T == bool) i % 3 == 1 else switch (@typeInfo(T)) {
+                        .float => @floatFromInt(i + 1),
+                        else => @intCast(i + 1),
+                    };
+                }
+                noinline fn callee(a: u64, b: f64, c: u64, x: @Vector(n, T), d: u64) callconv(.{ .x86_64_win = .{} }) u64 {
+                    const array: [n]T = x;
+                    var result = a + c * 10 + d * 100 + @as(u64, @intFromFloat(b)) * 1000;
+                    for (array, 0..) |e, i| if (e != element(i)) {
+                        result += 10_000;
+                    };
+                    return result;
+                }
+                noinline fn caller(p: *const [6]u64, x: *const @Vector(n, T)) u64 {
+                    const a = p[0] + 1;
+                    const b = p[1] + 1;
+                    const c = p[2] + 1;
+                    const d = p[3] + 1;
+                    const e = p[4] + 1;
+                    const f = p[5] + 1;
+                    const result = callee(1, 2, 3, x.*, 4);
+                    return result + (a | (b << 4) | (c << 8) | (d << 12) | (e << 16) | (f << 20)) * 10_000_000;
+                }
+            };
+        }
+        fn check(comptime n: usize, comptime T: type) !void {
+            var array: [n]T = undefined;
+            for (&array, 0..) |*e, i| e.* = Pass(n, T).element(i);
+            const x: @Vector(n, T) = array;
+            try expect(Pass(n, T).caller(&.{ 0, 1, 2, 3, 4, 5 }, &x) == 2431 + 0x654321 * 10_000_000);
+        }
+    };
+    try S.check(17, u8);
+    try S.check(9, u16);
+    try S.check(17, u32);
+    try S.check(9, u64);
+    try S.check(9, f32);
+    try S.check(8, u64);
+    try S.check(33, bool);
+    try S.check(40, bool);
+    try S.check(64, bool);
+}

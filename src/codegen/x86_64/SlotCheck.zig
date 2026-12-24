@@ -1032,7 +1032,11 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
 
     const mnemonic = old.encoding.mnemonic;
     const reads: u16 = switch (kind) {
-        .anything => if (mnemonic == .ret) check.returned else all_regs,
+        .anything => switch (mnemonic) {
+            .ret => check.returned,
+            .ud2 => 0,
+            else => all_regs,
+        },
         .call => if (check.calls.get(index)) |call| call.reads else all_regs,
         else => if (mnemonic == .ret) check.returned else 0,
     };

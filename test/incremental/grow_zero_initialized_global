@@ -1,0 +1,186 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var first: [1]u64 = @splat(0);
+var second: [1]u64 = @splat(0);
+
+fn next(slice: []volatile u64) u64 {
+    slice[slice.len - 1] += 1;
+    return slice[0] + slice[slice.len / 2] + slice[slice.len - 1];
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ next(&first), next(&second) });
+}
+#}
+#update
+#check stdout {
+3 3
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var first: [1700]u64 = @splat(0);
+var second: [1]u64 = @splat(0);
+
+fn next(slice: []volatile u64) u64 {
+    slice[slice.len - 1] += 1;
+    return slice[0] + slice[slice.len / 2] + slice[slice.len - 1];
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ next(&first), next(&second) });
+}
+#}
+#update {
+grow#}
+#check stdout {
+1 3
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var first: [30000]u64 = @splat(0);
+var second: [1]u64 = @splat(0);
+
+fn next(slice: []volatile u64) u64 {
+    slice[slice.len - 1] += 1;
+    return slice[0] + slice[slice.len / 2] + slice[slice.len - 1];
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ next(&first), next(&second) });
+}
+#}
+#update {
+grow again#}
+#check stdout {
+1 3
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var first: [4000000]u64 = @splat(0);
+var second: [1]u64 = @splat(0);
+
+fn next(slice: []volatile u64) u64 {
+    slice[slice.len - 1] += 1;
+    return slice[0] + slice[slice.len / 2] + slice[slice.len - 1];
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ next(&first), next(&second) });
+}
+#}
+#update {
+grow to 32 MB#}
+#check stdout {
+1 3
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var first: [4000000]u64 = @splat(0);
+var second: [3000000]u64 = @splat(0);
+
+fn next(slice: []volatile u64) u64 {
+    slice[slice.len - 1] += 1;
+    return slice[0] + slice[slice.len / 2] + slice[slice.len - 1];
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ next(&first), next(&second) });
+}
+#}
+#update {
+the other one grows too#}
+#check stdout {
+1 1
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var first: [30000]u64 = @splat(0);
+var second: [3000000]u64 = @splat(0);
+
+fn next(slice: []volatile u64) u64 {
+    slice[slice.len - 1] += 1;
+    return slice[0] + slice[slice.len / 2] + slice[slice.len - 1];
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ next(&first), next(&second) });
+}
+#}
+#update {
+shrink one#}
+#check stdout {
+1 1
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var first: [1]u64 = @splat(0);
+var second: [1]u64 = @splat(0);
+
+fn next(slice: []volatile u64) u64 {
+    slice[slice.len - 1] += 1;
+    return slice[0] + slice[slice.len / 2] + slice[slice.len - 1];
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ next(&first), next(&second) });
+}
+#}
+#update {
+both as in the beginning#}
+#check stdout {
+3 3
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var first: [9000000]u64 = @splat(0);
+var second: [1700]u64 = @splat(0);
+
+fn next(slice: []volatile u64) u64 {
+    slice[slice.len - 1] += 1;
+    return slice[0] + slice[slice.len / 2] + slice[slice.len - 1];
+}
+
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("{} {}\n", .{ next(&first), next(&second) });
+}
+#}
+#update {
+grow beyond all earlier sizes#}
+#check stdout {
+1 1
+#}

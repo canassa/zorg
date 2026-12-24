@@ -3387,7 +3387,9 @@ pub fn allocatedSizeVirtual(self: *MachO, start: u64) u64 {
         if (header.addr < min_pos) min_pos = header.addr;
     }
 
-    for (self.segments.items) |seg| {
+    for (self.segments.items, 0..) |seg, seg_id| {
+        // Its address is chosen after all others in every link, so it does not limit them.
+        if (self.linkedit_seg_index == @as(u8, @intCast(seg_id))) continue;
         if (seg.vmaddr <= start) continue;
         if (seg.vmaddr < min_pos) min_pos = seg.vmaddr;
     }

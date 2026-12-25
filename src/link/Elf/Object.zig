@@ -590,6 +590,8 @@ fn filterRelocs(
 }
 
 pub fn scanRelocs(self: *Object, elf_file: *Elf, undefs: anytype) !void {
+    // An earlier update has counted them too.
+    self.num_dynrelocs = 0;
     const comp = elf_file.base.comp;
     const gpa = comp.gpa;
     for (self.atoms_indexes.items) |atom_index| {

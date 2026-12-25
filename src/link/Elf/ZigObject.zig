@@ -651,6 +651,8 @@ pub fn claimUnresolvedRelocatable(self: ZigObject, elf_file: *Elf) void {
 }
 
 pub fn scanRelocs(self: *ZigObject, elf_file: *Elf, undefs: anytype) !void {
+    // An earlier update has counted them too.
+    self.num_dynrelocs = 0;
     const gpa = elf_file.base.comp.gpa;
     for (self.atoms_indexes.items) |atom_index| {
         const atom_ptr = self.atom(atom_index) orelse continue;

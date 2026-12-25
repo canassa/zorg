@@ -54,25 +54,45 @@ const Value = struct {
     kind: enum { entry, def, phi, unknown },
     inst: Index = 0,
     loc: Loc,
-    /// This many low bytes of it, with zeros above them.
-    extended: u8 = 8,
+    /// How it was made from that value: the `extension` of each step, with the last one in the low bits.
+    extensions: u32 = 0,
 
     const unknown: Value = .{ .kind = .unknown, .loc = .{ .reg = 0 } };
 
     fn key(value: Value) [6]u32 {
-        return .{ @backingInt(value.kind), value.inst, value.loc.reg, value.loc.frame, @bitCast(value.loc.off), value.extended };
+        return .{ @backingInt(value.kind), value.inst, value.loc.reg, value.loc.frame, @bitCast(value.loc.off), value.extensions };
     }
 
     /// Whether this is `other`, or made from it.
     fn isFrom(value: Value, other: Value) bool {
         var all = value;
-        all.extended = other.extended;
+        all.extensions = other.extensions;
         return std.meta.eql(all, other);
     }
 
-    pub fn format(value: Value, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("{t} {d} {d} {d} {d}", .{ value.kind, value.inst, value.loc.reg, value.loc.frame, value.loc.off });
+    /// Returns `null` if there were too many steps before.
+    fn extend(value: Value, extension: Extension) ?Value {
+        if (value.kind == .unknown or @clz(value.extensions) < @bitSizeOf(Extension)) return null;
+        var result = value;
+        result.extensions = value.extensions << @bitSizeOf(Extension) | @as(u5, @bitCast(extension));
+        return result;
     }
+
+    fn lastExtension(value: Value) ?Extension {
+        const last: u5 = @truncate(value.extensions);
+        return if (last == 0) null else @bitCast(last);
+    }
+
+    pub fn format(value: Value, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{t} {d} {d} {d} {d} {x}", .{ value.kind, value.inst, value.loc.reg, value.loc.frame, value.loc.off, value.extensions });
+    }
+};
+
+const Extension = packed struct(u5) {
+    /// This many low bytes stay. Never 0.
+    size: u3,
+    /// What is in the others. Those above 4 bytes are zero after an extension to 4 bytes.
+    fill: enum(u2) { zero, sign_to_4, sign_to_8 },
 };
 
 const Loc = struct {
@@ -240,6 +260,13 @@ const State = struct {
 
     /// Writes the low `size` bytes of `source` to a register of `dest_size` bytes.
     fn copy(state: *State, reg: u4, source: Reg, size: u8, dest_size: u8, inst: Index) void {
+        // Not the name that `define` uses: the low bytes can still have that one from the last round.
+        state.regs[reg] = state.copied(source, size, dest_size, .{ .kind = .def, .inst = inst, .loc = .{ .reg = reg, .off = 1 } });
+        state.same_dwords[reg] = 0;
+    }
+
+    /// Uses `name` for the whole register if nothing else can name it.
+    fn copied(state: *State, source: Reg, size: u8, dest_size: u8, name: Value) Reg {
         var from = source;
         if (!from.covers(size) and from.whole.kind != .unknown) {
             from.value = from.whole;
@@ -257,14 +284,16 @@ const State = struct {
             from.zero_to = 8;
         }
         if (dest_size < 4 or size < 8 and (source.zero_from > size or source.zero_to < 8)) from.whole = .unknown;
-        if (from.whole.kind == .unknown and from.size > 0 and from.value.extended == 8 and from.zero_from == from.size and from.zero_to == 8) {
+        if (from.whole.kind == .unknown and from.size > 0 and from.zero_from == from.size and from.zero_to == 8) {
+            const last = from.value.lastExtension();
             // Every copy like this has the same name.
-            from.whole = from.value;
-            from.whole.extended = from.size;
+            if (last == null or last.?.fill != .zero) from.whole = if (from.size == 8)
+                from.value
+            else
+                from.value.extend(.{ .size = @intCast(from.size), .fill = .zero }) orelse .unknown;
         }
         if (from.whole.kind == .unknown) {
-            // Not the name that `define` uses: the low bytes can still have that one from the last round.
-            from.whole = .{ .kind = .def, .inst = inst, .loc = .{ .reg = reg, .off = 1 } };
+            from.whole = name;
             state.retire(from.whole);
             if (std.meta.eql(from.value, from.whole)) from.size = 0;
             if (from.size == 0) {
@@ -272,8 +301,18 @@ const State = struct {
                 from.size = 8;
             }
         }
-        state.regs[reg] = from;
-        state.same_dwords[reg] = 0;
+        return from;
+    }
+
+    /// The low `size` bytes of `source` with copies of the sign above them. `null` if there is no name for that.
+    fn signExtended(source: Reg, size: u8, dest_size: u8) ?Reg {
+        const value = if (source.size >= size) source.value else source.whole;
+        const whole = value.extend(.{ .size = @intCast(size), .fill = switch (dest_size) {
+            4 => .sign_to_4,
+            8 => .sign_to_8,
+            else => return null,
+        } }) orelse return null;
+        return .{ .value = value, .size = size, .whole = whole };
     }
 
     /// The name to use for the first `size` bytes of a slot. It does not depend on how the slot got its names.
@@ -851,6 +890,23 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction) Error
             return;
         };
     }
+    if (mnemonic == .movsx or mnemonic == .movsxd) if (check.slotOf(inst.ops[1])) |mem| if (mem.size > 0 and mem.size <= 4 and !check.addressed.contains(mem.frame)) {
+        const size: u8 = @intCast(mem.size);
+        state.unify(mem.frame, mem.off);
+        if (state.find(mem.frame, mem.off, size)) |slot| if (State.signExtended(slot.toReg(), size, dest_size)) |reg| {
+            state.regs[id] = reg;
+            state.same_dwords[id] = 0;
+            return;
+        };
+    };
+    if (mnemonic == .movsx or mnemonic == .movsxd) if (regId(inst.ops[1])) |source_id| if (inst.ops[1].reg.class() == .general_purpose) {
+        _ = state.nameWhole(source_id, index);
+        if (State.signExtended(state.regs[source_id], regBytes(inst.ops[1].reg), dest_size)) |reg| {
+            state.regs[id] = reg;
+            state.same_dwords[id] = 0;
+            return;
+        }
+    };
     state.define(id, index);
     if (dest_size >= 4) switch (mnemonic) {
         .movzx => state.regs[id].zero_from = operandBytes(inst.ops[1]),
@@ -882,6 +938,10 @@ fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!
             state.same[id] = 0;
         };
         if (flagsOf(old).writes != .none) state.same_flags = false;
+    } else if (before.len == 1 and after.len == 1 and isExtendingLoad(before[0], after[0]) and !check.isThreadLocal(before[0].ops[1])) {
+        for (before[0].ops) |op| if (check.slotOf(op)) |mem| try state.spread(check.temp(), mem);
+        if (verify) try check.verifyLoad(index, state, before[0].ops[1], after[0].ops[1]);
+        try check.stepExtendingLoad(index, state, before[0], after[0]);
     } else {
         if (before.len != after.len) return check.fail(index, "another number of instructions");
         for (before, after) |old, new| {
@@ -903,6 +963,54 @@ fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!
         if (check.variables & @as(u16, 1) << @intCast(id) != 0 and state.sameBytes(@intCast(id), @intCast(id)) < 8)
             return check.fail(index, "a register with a variable has another value");
     };
+}
+
+/// Whether a load of a few bytes became one that also extends them, maybe into another register.
+fn isExtendingLoad(old: Instruction, new: Instruction) bool {
+    if (old.prefix != .none or new.prefix != .none) return false;
+    switch (old.encoding.mnemonic) {
+        .mov, .movzx => {},
+        else => return false,
+    }
+    switch (new.encoding.mnemonic) {
+        .movzx, .movsx, .movsxd => {},
+        else => return false,
+    }
+    for ([_]Instruction{ old, new }) |inst| {
+        if (inst.ops[0] != .reg or inst.ops[0].reg.class() != .general_purpose or inst.ops[1] != .mem) return false;
+        switch (operandBytes(inst.ops[1])) {
+            1, 2, 4 => {},
+            else => return false,
+        }
+    }
+    if (old.encoding.mnemonic == .mov and regBytes(old.ops[0].reg) != operandBytes(old.ops[1])) return false;
+    // Otherwise, this is the same instruction.
+    return regBytes(new.ops[0].reg) >= 4 and
+        (old.encoding.mnemonic != new.encoding.mnemonic or old.ops[0].reg != new.ops[0].reg);
+}
+
+/// Another register can have the result in the new code, and the one from the old code is not written there.
+/// An extension of the result in the old code gets the same name as this.
+fn stepExtendingLoad(check: *SlotCheck, index: Index, state: *State, old: Instruction, new: Instruction) Error!void {
+    const old_id = regId(old.ops[0]).?;
+    const new_id = regId(new.ops[0]).?;
+    check.is_kept = false;
+    try check.step(index, state, old);
+    if (!check.is_kept) state.same[old_id] = 0;
+
+    _ = state.nameWhole(old_id, index);
+    const source = state.regs[old_id];
+    const size = operandBytes(new.ops[1]);
+    const dest_size = regBytes(new.ops[0].reg);
+    const name: Value = .{ .kind = .def, .inst = index, .loc = .{ .reg = Loc.new + @as(u8, new_id) } };
+    const reg: ?Reg = if (new.encoding.mnemonic == .movzx)
+        state.copied(source, size, dest_size, name)
+    else
+        State.signExtended(source, size, dest_size);
+    if (reg == null) state.retire(name);
+    state.new_regs[new_id] = reg orelse .init(name);
+    state.same[new_id] = 0;
+    for (&state.same_dwords) |*news| news.* &= ~(@as(u16, 1) << new_id);
 }
 
 /// Follows an instruction in the new code, after `step` did so in the old code. It had the same inputs in both.
@@ -1096,14 +1204,13 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
                 });
             },
             .mem => |old_mem| switch (new_op) {
-                .mem => |new_mem| {
+                .mem => |new_mem| if (is_written or kind == .anything or kind == .call) {
                     const old_slot = check.slotOf(old_op);
                     const new_slot = check.slotOf(new_op);
-                    if (old_slot != null and new_slot != null and !std.meta.eql(old_slot, new_slot)) {
-                        if (is_written or kind == .anything or kind == .call) return check.fail(index, "a write to another slot");
-                        try check.verifySlots(index, state, old_slot.?, new_slot.?);
-                    } else try check.verifyMem(index, state, old_mem, new_mem);
-                },
+                    if (old_slot != null and new_slot != null and !std.meta.eql(old_slot, new_slot))
+                        return check.fail(index, "a write to another slot");
+                    try check.verifyMem(index, state, old_mem, new_mem);
+                } else try check.verifyLoad(index, state, old_op, new_op),
                 .reg => |new_reg| {
                     const mem = check.slotOf(old_op) orelse return check.fail(index, "a register instead of memory that is not a slot");
                     if (new_reg.class() != .general_purpose or regBytes(new_reg) != mem.size) return check.fail(index, "a register of another size");
@@ -1114,6 +1221,14 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
             },
         }
     }
+}
+
+/// Checks that an operand in memory which is only read has the same bytes as before.
+fn verifyLoad(check: *SlotCheck, index: Index, state: *const State, old: Operand, new: Operand) Error!void {
+    if (check.slotOf(old)) |old_slot| if (check.slotOf(new)) |new_slot| {
+        if (!std.meta.eql(old_slot, new_slot)) return check.verifySlots(index, state, old_slot, new_slot);
+    };
+    try check.verifyMem(index, state, old.mem, new.mem);
 }
 
 /// Checks that a read of `new` gets the same bytes as one of `old` did.
@@ -1295,3 +1410,219 @@ const Mir = @import("Mir.zig");
 const Slots = @import("Slots.zig");
 const std = @import("std");
 const print = std.debug.print;
+
+const Test = struct {
+    insts: std.MultiArrayList(Mir.Inst) = .empty,
+    extra: std.ArrayList(u32) = .empty,
+
+    const gpa = std.testing.allocator;
+    const slot: bits.FrameIndex = @fromBackingInt(bits.FrameIndex.named_count);
+    const other_slot: bits.FrameIndex = @fromBackingInt(bits.FrameIndex.named_count + 1);
+
+    const Line = union(enum) {
+        load: struct { Register, bits.Memory },
+        store: struct { bits.Memory, Register },
+        load_extended: struct { Mir.Inst.Tag, Register, bits.Memory },
+        extend: struct { Mir.Inst.Tag, Register, Register },
+        load_address: struct { Register, bits.Memory },
+        move: struct { Register, Register },
+        number: struct { Mir.Inst.Tag, Register, u32 },
+        /// Goes to this line if a flag is set, or always.
+        jump: struct { Mir.Inst.Fixes, Index },
+        call,
+        variable: Register,
+        dead,
+        ret,
+    };
+
+    fn init(lines: []const Line) !Test {
+        var code: Test = .{};
+        errdefer code.deinit();
+        for (lines) |line| try code.insts.append(gpa, switch (line) {
+            .load => |x| .{ .tag = .mov, .ops = .rm, .data = .{ .rx = .{ .r1 = x[0], .payload = try code.add(x[1]) } } },
+            .store => |x| .{ .tag = .mov, .ops = .mr, .data = .{ .rx = .{ .r1 = x[1], .payload = try code.add(x[0]) } } },
+            .load_extended => |x| .{ .tag = x[0], .ops = .rm, .data = .{ .rx = .{ .fixes = extensionFixes(x[0], byteSize(x[2])), .r1 = x[1], .payload = try code.add(x[2]) } } },
+            .extend => |x| .{ .tag = x[0], .ops = .rr, .data = .{ .rr = .{ .fixes = extensionFixes(x[0], Slots.byteSize(x[2].size())), .r1 = x[1], .r2 = x[2] } } },
+            .load_address => |x| .{ .tag = .lea, .ops = .rm, .data = .{ .rx = .{ .r1 = x[0], .payload = try code.add(x[1]) } } },
+            .move => |x| .{ .tag = .mov, .ops = .rr, .data = .{ .rr = .{ .r1 = x[0], .r2 = x[1] } } },
+            .number => |x| .{ .tag = x[0], .ops = .ri_u, .data = .{ .ri = .{ .r1 = x[1], .i = x[2] } } },
+            .jump => |x| .{ .tag = .j, .ops = .inst, .data = .{ .inst = .{ .fixes = x[0], .inst = x[1] } } },
+            .call => .{ .tag = .call, .ops = .r, .data = .{ .r = .{ .r1 = .r12 } } },
+            .variable => |reg| .{ .tag = .pseudo, .ops = .pseudo_dbg_var_ro, .data = .{ .ro = .{ .reg = reg, .off = 0 } } },
+            .dead => .{ .tag = .pseudo, .ops = .pseudo_dead_none, .data = .{ .none = .{} } },
+            .ret => .{ .tag = .ret, .ops = .none, .data = .{ .none = .{} } },
+        });
+        return code;
+    }
+
+    fn byteSize(mem: bits.Memory) u8 {
+        return Slots.byteSize(mem.mod.rm.size);
+    }
+
+    /// `movsxd` has a name of its own.
+    fn extensionFixes(tag: Mir.Inst.Tag, size: u8) Mir.Inst.Fixes {
+        return if (tag == .movsx and size == 4) ._d else ._;
+    }
+
+    fn add(code: *Test, mem: bits.Memory) !u32 {
+        const payload: u32 = @intCast(code.extra.items.len);
+        const encoded: Mir.Memory = .encode(mem);
+        try code.extra.appendSlice(gpa, &.{ @bitCast(encoded.info), encoded.base, encoded.off, encoded.extra });
+        return payload;
+    }
+
+    fn deinit(code: *Test) void {
+        code.insts.deinit(gpa);
+        code.extra.deinit(gpa);
+    }
+
+    fn mir(code: *const Test) Mir {
+        return .{
+            .instructions = code.insts.slice(),
+            .extra = code.extra.items,
+            .string_bytes = &.{},
+            .locals = &.{},
+            .table = &.{},
+            .frame_locs = .empty,
+        };
+    }
+
+    fn at(base: bits.Memory.Base, disp: i32, size: bits.Memory.Size) bits.Memory {
+        return .{ .base = base, .mod = .{ .rm = .{ .size = size, .disp = disp } } };
+    }
+
+    fn callsOf(lines: []const Line) ![]DeadMoves.Call {
+        var calls: std.ArrayList(DeadMoves.Call) = .empty;
+        errdefer calls.deinit(gpa);
+        for (lines, 0..) |line, i| if (line == .call) try calls.append(gpa, .{
+            .inst = @intCast(i),
+            .reads = DeadMoves.bitOf(.rdi),
+            .writes = DeadMoves.bitOf(.rax) | DeadMoves.bitOf(.rdi) | DeadMoves.bitOf(.rcx) | DeadMoves.bitOf(.rdx),
+            .returns = true,
+        });
+        return calls.toOwnedSlice(gpa);
+    }
+
+    /// Runs the passes with the check. Returns how many extensions of registers are left.
+    fn extensionsAfterPass(lines: []const Line) !usize {
+        var code: Test = try .init(lines);
+        defer code.deinit();
+        const calls = try callsOf(lines);
+        defer gpa.free(calls);
+        const sizes: [bits.FrameIndex.named_count + 2]u31 = @splat(64);
+        const insts = code.insts.slice();
+        try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto }, &encoder.test_target);
+        var left: usize = 0;
+        for (insts.items(.tag), insts.items(.ops)) |tag, op| {
+            if (op == .rr and (tag == .movzx or tag == .movsx)) left += 1;
+        }
+        return left;
+    }
+
+    fn check(before: []const Line, after: []const Line) !void {
+        var old: Test = try .init(before);
+        defer old.deinit();
+        var new: Test = try .init(after);
+        defer new.deinit();
+        const calls = try callsOf(before);
+        defer gpa.free(calls);
+        // Only thread-local variables need the `InternPool`, and there are none here.
+        try run(gpa, undefined, &encoder.test_target, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto }, old.mir(), new.mir());
+    }
+};
+
+const extensions = struct {
+    const at = Test.at;
+    const rbx: bits.Memory.Base = .{ .reg = .rbx };
+    const rsp: bits.Memory.Base = .{ .reg = .rsp };
+    const slot: bits.Memory.Base = .{ .frame = Test.slot };
+    const load: Test.Line = .{ .load = .{ .cx, at(rbx, 8, .word) } };
+    const signed: Test.Line = .{ .extend = .{ .movsx, .eax, .cx } };
+    const merged: Test.Line = .{ .load_extended = .{ .movsx, .eax, at(rbx, 8, .word) } };
+    const store: Test.Line = .{ .store = .{ at(rbx, 0, .dword), .ecx } };
+    const get_address: Test.Line = .{ .load_address = .{ .rdx, at(slot, 8, .qword) } };
+
+    const load_dx: Test.Line = .{ .load = .{ .dx, at(rbx, 8, .word) } };
+    const paths = [_]Test.Line{
+        .{ .jump = .{ ._z, 4 } },
+        .{ .load = .{ .rcx, at(rbx, 0, .qword) } },
+        .{ .move = .{ .rax, .rcx } },
+        .{ .jump = .{ ._mp, 6 } },
+        .{ .load = .{ .ecx, at(rbx, 0, .dword) } },
+        .{ .move = .{ .eax, .ecx } },
+    };
+
+    /// Whether the new code does the same, how many extensions the pass leaves, and both.
+    const Case = struct { []const u8, bool, usize, []const Test.Line, []const Test.Line };
+    const list = [_]Case{
+        .{ "with the sign", true, 0, &.{ load, signed, .ret }, &.{ merged, .dead, .ret } },
+        .{ "with zeros", true, 0, &.{ load, .{ .extend = .{ .movzx, .eax, .cx } }, .ret }, &.{ .{ .load_extended = .{ .movzx, .eax, at(rbx, 8, .word) } }, .dead, .ret } },
+        .{ "zeros instead of the sign", false, 0, &.{ load, signed, .ret }, &.{ .{ .load_extended = .{ .movzx, .eax, at(rbx, 8, .word) } }, .dead, .ret } },
+        .{ "the sign instead of zeros", false, 0, &.{ load, .{ .extend = .{ .movzx, .eax, .cx } }, .ret }, &.{ merged, .dead, .ret } },
+        .{ "to 8 bytes", true, 0, &.{ load, .{ .extend = .{ .movsx, .rax, .cx } }, .ret }, &.{ .{ .load_extended = .{ .movsx, .rax, at(rbx, 8, .word) } }, .dead, .ret } },
+        .{ "to 8 bytes instead of 4", false, 0, &.{ load, signed, .ret }, &.{ .{ .load_extended = .{ .movsx, .rax, at(rbx, 8, .word) } }, .dead, .ret } },
+        .{ "to 4 bytes instead of 8", false, 0, &.{ load, .{ .extend = .{ .movsx, .rax, .cx } }, .ret }, &.{ merged, .dead, .ret } },
+        .{ "from 4 bytes", true, 0, &.{ .{ .load = .{ .ecx, at(rbx, 8, .dword) } }, .{ .extend = .{ .movsx, .rax, .ecx } }, .ret }, &.{ .{ .load_extended = .{ .movsx, .rax, at(rbx, 8, .dword) } }, .dead, .ret } },
+        .{ "a byte", true, 0, &.{ .{ .load = .{ .cl, at(rbx, 8, .byte) } }, .{ .extend = .{ .movsx, .eax, .cl } }, .ret }, &.{ .{ .load_extended = .{ .movsx, .eax, at(rbx, 8, .byte) } }, .dead, .ret } },
+        .{ "a load with zeros", true, 0, &.{ .{ .load_extended = .{ .movzx, .ecx, at(rbx, 8, .word) } }, signed, .ret }, &.{ merged, .dead, .ret } },
+        .{ "a load with zeros to another register", true, 0, &.{ .{ .load_extended = .{ .movzx, .ecx, at(rbx, 8, .word) } }, .{ .extend = .{ .movzx, .eax, .cx } }, .ret }, &.{ .{ .load_extended = .{ .movzx, .eax, at(rbx, 8, .word) } }, .dead, .ret } },
+        .{ "a load with the sign", false, 1, &.{ .{ .load_extended = .{ .movsx, .ecx, at(rbx, 8, .byte) } }, .{ .extend = .{ .movzx, .eax, .cl } }, .ret }, &.{ .{ .load_extended = .{ .movsx, .eax, at(rbx, 8, .byte) } }, .dead, .ret } },
+        .{ "another address", false, 0, &.{ load, signed, .ret }, &.{ .{ .load_extended = .{ .movsx, .eax, at(rbx, 10, .word) } }, .dead, .ret } },
+        .{ "another base", false, 0, &.{ load, signed, .ret }, &.{ .{ .load_extended = .{ .movsx, .eax, at(.{ .reg = .rdx }, 8, .word) } }, .dead, .ret } },
+        .{ "fewer bytes", false, 1, &.{ load, .{ .extend = .{ .movsx, .eax, .cl } }, .ret }, &.{ merged, .dead, .ret } },
+        .{ "more bytes", false, 1, &.{ .{ .load = .{ .cl, at(rbx, 8, .byte) } }, signed, .ret }, &.{ .{ .load_extended = .{ .movsx, .eax, at(rbx, 8, .byte) } }, .dead, .ret } },
+        .{ "only 2 bytes are written", false, 1, &.{ .{ .load = .{ .cl, at(rbx, 8, .byte) } }, .{ .extend = .{ .movsx, .ax, .cl } }, .ret }, &.{ .{ .load_extended = .{ .movsx, .eax, at(rbx, 8, .byte) } }, .dead, .ret } },
+        .{ "into the same register", true, 0, &.{ load, .{ .extend = .{ .movsx, .ecx, .cx } }, .{ .move = .{ .rax, .rcx } }, .ret }, &.{ .{ .load_extended = .{ .movsx, .ecx, at(rbx, 8, .word) } }, .dead, .{ .move = .{ .rax, .rcx } }, .ret } },
+        .{ "over the base", true, 0, &.{ load, .{ .extend = .{ .movsx, .ebx, .cx } }, .{ .move = .{ .rax, .rbx } }, .ret }, &.{ .{ .load_extended = .{ .movsx, .ebx, at(rbx, 8, .word) } }, .dead, .{ .move = .{ .rax, .rbx } }, .ret } },
+        .{ "the load is read later", false, 1, &.{ load, signed, store, .ret }, &.{ merged, .dead, store, .ret } },
+        .{ "the load is read in between", false, 1, &.{ load, store, signed, .ret }, &.{ merged, store, .dead, .ret } },
+        .{ "the result is read in between", false, 1, &.{ load, .{ .store = .{ at(rbx, 0, .dword), .eax } }, signed, .ret }, &.{ merged, .{ .store = .{ at(rbx, 0, .dword), .eax } }, .dead, .ret } },
+        .{ "the result is written in between", false, 1, &.{ load, .{ .number = .{ .mov, .al, 1 } }, .{ .store = .{ at(rbx, 0, .byte), .al } }, signed, .ret }, &.{ merged, .{ .number = .{ .mov, .al, 1 } }, .{ .store = .{ at(rbx, 0, .byte), .al } }, .dead, .ret } },
+        .{ "a part of the load is written in between", false, 1, &.{ load, .{ .number = .{ .mov, .cl, 1 } }, signed, .ret }, &.{ merged, .{ .number = .{ .mov, .cl, 1 } }, .dead, .ret } },
+        .{ "the result is only written in between", false, 1, &.{ load, .{ .number = .{ .mov, .eax, 1 } }, signed, .ret }, &.{ merged, .{ .number = .{ .mov, .eax, 1 } }, .dead, .ret } },
+        .{ "fewer bytes than the extension reads", false, 1, &.{ .{ .load_extended = .{ .movzx, .ecx, at(rbx, 8, .byte) } }, signed, .ret }, &.{ .{ .load_extended = .{ .movsx, .eax, at(rbx, 8, .byte) } }, .dead, .ret } },
+        .{ "the base is written before", true, 0, &.{ .{ .number = .{ .add, .rbx, 1 } }, load, signed, .{ .load = .{ .rbx, at(rsp, 0, .qword) } }, .ret }, &.{ .{ .number = .{ .add, .rbx, 1 } }, merged, .dead, .{ .load = .{ .rbx, at(rsp, 0, .qword) } }, .ret } },
+        .{
+            "an extension of other bytes",
+            false,
+            3,
+            &.{ .{ .extend = .{ .movzx, .ecx, .dl } }, signed, .{ .extend = .{ .movsx, .esi, .dx } }, .{ .store = .{ at(rbx, 0, .dword), .eax } }, .{ .store = .{ at(rbx, 4, .dword), .esi } }, .ret },
+            &.{ .{ .extend = .{ .movzx, .ecx, .dl } }, signed, .{ .extend = .{ .movsx, .esi, .dx } }, .{ .store = .{ at(rbx, 0, .dword), .esi } }, .{ .store = .{ at(rbx, 4, .dword), .esi } }, .ret },
+        },
+        .{ "a store in between", true, 0, &.{ load, .{ .store = .{ at(rbx, 8, .word), .dx } }, signed, .ret }, &.{ merged, .{ .store = .{ at(rbx, 8, .word), .dx } }, .dead, .ret } },
+        .{ "the base is written in between", true, 0, &.{ load, .{ .number = .{ .add, .rbx, 1 } }, signed, .{ .store = .{ at(rbx, 0, .dword), .eax } }, .ret }, &.{ merged, .{ .number = .{ .add, .rbx, 1 } }, .dead, .{ .store = .{ at(rbx, 0, .dword), .eax } }, .ret } },
+        .{ "a call in between", false, 1, &.{ load, .call, signed, .ret }, &.{ merged, .call, .dead, .ret } },
+        .{ "a label in between", false, 1, &.{ .{ .jump = .{ ._z, 2 } }, load, signed, .ret }, &.{ .{ .jump = .{ ._z, 2 } }, merged, .dead, .ret } },
+        .{ "a jump in between", false, 1, &.{ load, .{ .jump = .{ ._z, 3 } }, signed, .{ .store = .{ at(rbx, 0, .dword), .eax } }, .ret }, &.{ merged, .{ .jump = .{ ._z, 3 } }, .dead, .{ .store = .{ at(rbx, 0, .dword), .eax } }, .ret } },
+        .{ "a loop", true, 0, &.{ load, signed, .{ .number = .{ .add, .rbx, 2 } }, .{ .number = .{ .cmp, .eax, 0 } }, .{ .jump = .{ ._nz, 0 } }, .ret }, &.{ merged, .dead, .{ .number = .{ .add, .rbx, 2 } }, .{ .number = .{ .cmp, .eax, 0 } }, .{ .jump = .{ ._nz, 0 } }, .ret } },
+        .{ "the last round of a loop", false, 1, &.{ load, signed, store, .{ .number = .{ .cmp, .eax, 0 } }, .{ .jump = .{ ._nz, 0 } }, .ret }, &.{ merged, .dead, store, .{ .number = .{ .cmp, .eax, 0 } }, .{ .jump = .{ ._nz, 0 } }, .ret } },
+        .{ "a variable in the register of the load", false, 1, &.{ load, .{ .variable = .rcx }, signed, .ret }, &.{ merged, .{ .variable = .rcx }, .dead, .ret } },
+        .{ "a slot with an address", true, 0, &.{ get_address, .{ .store = .{ at(.{ .reg = .rdx }, 0, .qword), .rdx } }, .{ .load = .{ .cx, at(slot, 8, .word) } }, signed, .ret }, &.{ get_address, .{ .store = .{ at(.{ .reg = .rdx }, 0, .qword), .rdx } }, .{ .load_extended = .{ .movsx, .eax, at(slot, 8, .word) } }, .dead, .ret } },
+        .{ "a slot", true, 0, &.{ .{ .load = .{ .cx, at(slot, 8, .word) } }, signed, .ret }, &.{ .{ .load_extended = .{ .movsx, .eax, at(slot, 8, .word) } }, .dead, .ret } },
+        .{ "a slot that is loaded twice", true, 0, &.{ .{ .load = .{ .cx, at(slot, 8, .word) } }, .{ .load_extended = .{ .movsx, .eax, at(slot, 8, .word) } }, .ret }, &.{ .{ .load_extended = .{ .movsx, .eax, at(slot, 8, .word) } }, .dead, .ret } },
+        .{ "a slot that is loaded twice and changes", false, 1, &.{ .{ .load = .{ .cx, at(slot, 8, .word) } }, .{ .store = .{ at(slot, 8, .word), .dx } }, .{ .load_extended = .{ .movsx, .eax, at(slot, 8, .word) } }, .ret }, &.{ .{ .load_extended = .{ .movsx, .eax, at(slot, 8, .word) } }, .{ .store = .{ at(slot, 8, .word), .dx } }, .dead, .ret } },
+        .{ "zeros from a slot instead of the sign", false, 0, &.{ .{ .load = .{ .cx, at(slot, 8, .word) } }, .{ .load_extended = .{ .movsx, .eax, at(slot, 8, .word) } }, .ret }, &.{ .{ .load_extended = .{ .movzx, .eax, at(slot, 8, .word) } }, .dead, .ret } },
+        .{ "another slot", false, 0, &.{ .{ .load = .{ .cx, at(slot, 8, .word) } }, signed, .ret }, &.{ .{ .load_extended = .{ .movsx, .eax, at(.{ .frame = Test.other_slot }, 8, .word) } }, .dead, .ret } },
+        .{ "a symbol", true, 1, &.{ .{ .load = .{ .cx, at(symbol, 0, .word) } }, signed, .ret }, &.{ .{ .load_extended = .{ .movsx, .eax, at(symbol, 0, .word) } }, .dead, .ret } },
+        // Both paths leave the same low 4 bytes in rcx and rax, of values with different widths, which no name covers.
+        .{ "the copy of a value that two paths load, behind the load", false, 0, &(paths ++ [_]Test.Line{ load_dx, .{ .extend = .{ .movsx, .eax, .dx } }, .{ .store = .{ at(rbx, 0, .dword), .ecx } }, .ret }), &(paths ++ [_]Test.Line{ .{ .load_extended = .{ .movsx, .eax, at(rbx, 8, .word) } }, .dead, .{ .store = .{ at(rbx, 0, .dword), .eax } }, .ret }) },
+        .{ "the copy of a value that two paths load, in front of the load", true, 0, &(paths ++ [_]Test.Line{ .{ .store = .{ at(rbx, 0, .dword), .ecx } }, load_dx, .{ .extend = .{ .movsx, .eax, .dx } }, .ret }), &(paths ++ [_]Test.Line{ .{ .store = .{ at(rbx, 0, .dword), .eax } }, .{ .load_extended = .{ .movsx, .eax, at(rbx, 8, .word) } }, .dead, .ret }) },
+    };
+    const symbol: bits.Memory.Base = .{ .uav = .{ .val = @fromBackingInt(500), .orig_ty = @fromBackingInt(501) } };
+};
+
+test "a load that extends its result instead of an instruction behind it" {
+    for (extensions.list) |case| {
+        const name, const is_right, _, const before, const after = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        if (is_right) try Test.check(before, after) else try std.testing.expectError(error.SlotCheckFailed, Test.check(before, after));
+    }
+}
+
+test "loads are merged with extensions if nothing else reads them" {
+    for (extensions.list) |case| {
+        const name, _, const expected, const before, _ = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        try std.testing.expectEqual(expected, try Test.extensionsAfterPass(before));
+    }
+}

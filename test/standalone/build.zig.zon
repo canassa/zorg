@@ -156,6 +156,9 @@
         .enum_validity = .{
             .path = "enum_validity",
         },
+        .volatile_load_count = .{
+            .path = "volatile_load_count",
+        },
         .volatile_partial_load = .{
             .path = "volatile_partial_load",
         },

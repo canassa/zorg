@@ -171,7 +171,7 @@ pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []u32, ta
     if (try slots.dropStores(frame_sizes)) dead.remove();
 }
 
-/// Returns whether any access of a slot or any copy is left.
+/// Returns whether any access of a slot, any copy or any extension is left.
 fn excludeAddressed(slots: *Slots) bool {
     for ([_]bits.FrameIndex{ .ret_addr, .base_ptr, .stack_frame, .call_frame }) |frame|
         slots.excluded.set(@backingInt(frame));
@@ -179,8 +179,9 @@ fn excludeAddressed(slots: *Slots) bool {
     for (slots.tags, slots.ops, slots.datas) |tag, op, data| {
         switch (op) {
             .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => slots.excluded.set(@backingInt(data.fa.index)),
-            .rr => if (tag == .mov) {
-                any = true;
+            .rr => switch (tag) {
+                .mov, .movzx, .movsx => any = true,
+                else => {},
             },
             else => if (memoryPayload(op, data)) |payload| {
                 const mem = memory(slots.extra, payload);
@@ -654,7 +655,7 @@ pub fn isMemoryFirst(op: Mir.Inst.Ops) bool {
     };
 }
 
-fn firstRegister(op: Mir.Inst.Ops, data: Mir.Inst.Data) ?Register {
+pub fn firstRegister(op: Mir.Inst.Ops, data: Mir.Inst.Data) ?Register {
     return switch (op) {
         .r => data.r.r1,
         .rr => data.rr.r1,

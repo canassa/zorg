@@ -6,6 +6,8 @@
 //! Without loops, going through the code once is enough. With loops, it repeats that until the registers which are
 //! read at the start of each loop do not change any more.
 //!
+//! The last time, `Extensions.zig` merges loads with the extensions behind them.
+//!
 //! Registers that debug info names keep all their values. `SlotCheck.zig` proves the result with an implementation
 //! of its own.
 
@@ -43,24 +45,60 @@ pub const Call = struct {
     returns: bool,
 };
 
-const Set = packed struct(u32) {
-    regs: u16 = 0,
+/// An instruction that writes 1 or 2 bytes of a register leaves the others as they were, so it matters in a loop
+/// whether anything reads those.
+pub const Set = packed struct(u64) {
+    /// The lowest byte of each general purpose register, by `Slots.gpId`.
+    first: u16 = 0,
+    second: u16 = 0,
+    /// All other bytes.
+    upper: u16 = 0,
     flags: bool = false,
     _: u15 = 0,
 
     const none: Set = .{};
-    const all: Set = .{ .regs = std.math.maxInt(u16), .flags = true };
+    const all: Set = .{ .first = std.math.maxInt(u16), .second = std.math.maxInt(u16), .upper = std.math.maxInt(u16), .flags = true };
+
+    /// All bytes of these registers.
+    fn whole(mask: u16) Set {
+        return .{ .first = mask, .second = mask, .upper = mask };
+    }
+
+    /// The bytes that the name of a register stands for.
+    fn of(reg: Register) Set {
+        return parts[@backingInt(reg)];
+    }
+
+    const parts: [256]Set = table: {
+        var table: [256]Set = @splat(.none);
+        @setEvalBranchQuota(10_000);
+        for (std.enums.values(Register)) |reg| {
+            const mask = bitOf(reg);
+            if (mask == 0) continue;
+            table[@backingInt(reg)] = if (reg.class() == .gphi) .{ .second = mask } else switch (Slots.byteSize(reg.size())) {
+                1 => .{ .first = mask },
+                2 => .{ .first = mask, .second = mask },
+                else => .whole(mask),
+            };
+        }
+        break :table table;
+    };
+
+    /// The registers with any bytes in this.
+    pub fn regs(set: Set) u16 {
+        return set.first | set.second | set.upper;
+    }
 
     fn merge(a: Set, b: Set) Set {
-        return @bitCast(@as(u32, @bitCast(a)) | @as(u32, @bitCast(b)));
+        return @bitCast(@as(u64, @bitCast(a)) | @as(u64, @bitCast(b)));
     }
 
     fn without(a: Set, b: Set) Set {
-        return @bitCast(@as(u32, @bitCast(a)) & ~@as(u32, @bitCast(b)));
+        return @bitCast(@as(u64, @bitCast(a)) & ~@as(u64, @bitCast(b)));
     }
 
     fn overlaps(a: Set, b: Set) bool {
-        return @as(u32, @bitCast(a)) & @as(u32, @bitCast(b)) != 0;
+        return @as(u64, @bitCast(a)) & @as(u64, @bitCast(b)) != 0;
     }
 };
 
@@ -86,7 +124,7 @@ pub fn init(slots: *const Slots, table: []const Mir.Inst.Index, interface: Inter
         .labels = slots.labels,
         .table = table,
         .infos = infos,
-        .kept = .{ .regs = Slots.bit(.rsp) | Slots.bit(.rbp) },
+        .kept = .whole(Slots.bit(.rsp) | Slots.bit(.rbp)),
         .returned = interface.ret,
         .cc = interface.cc,
     };
@@ -102,8 +140,8 @@ pub fn run(dead: *DeadMoves, calls: []const Call) void {
         const data = dead.datas[call.inst];
         const callee: u16 = if (dead.ops[call.inst] == .r) bitOf(data.r.r1) else addressOf(dead.extra, dead.ops[call.inst], data);
         dead.infos[call.inst] = .{
-            .reads = .{ .regs = call.reads | callee },
-            .writes = .{ .regs = call.writes, .flags = true },
+            .reads = .whole(call.reads | callee),
+            .writes = Set.whole(call.writes).merge(.{ .flags = true }),
             .ends = !call.returns,
         };
     }
@@ -141,7 +179,8 @@ fn walk(dead: *DeadMoves, comptime is_last: bool) bool {
                 else => {},
             }
             if (isJump(tag, op)) live = live.merge(dead.infos[dead.datas[index].inst.inst].live);
-            if (info.result.overlaps(live.merge(dead.kept))) {
+            const is_needed = info.result.overlaps(live.merge(dead.kept));
+            if (is_needed and !(is_last and Extensions.merge(dead, @intCast(index), live))) {
                 live = live.without(info.writes).merge(info.reads);
             } else if (is_last) {
                 dead.tags[index] = .pseudo;
@@ -150,7 +189,7 @@ fn walk(dead: *DeadMoves, comptime is_last: bool) bool {
             }
         }
         if (dead.labels[index] == Slots.no_label) continue;
-        if (dead.labels[index] == Slots.opaque_label and @as(u32, @bitCast(live.without(info.live))) != 0) changed = true;
+        if (dead.labels[index] == Slots.opaque_label and live.without(info.live) != Set.none) changed = true;
         info.live = info.live.merge(live);
     }
     return changed;
@@ -164,11 +203,11 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
     const info = &dead.infos[index];
     if (tag == .pseudo) switch (op) {
         .pseudo_dbg_arg_ro, .pseudo_dbg_var_ro => {
-            dead.kept.regs |= bitOf(data.ro.reg);
+            dead.kept = dead.kept.merge(.whole(bitOf(data.ro.reg)));
             return;
         },
         .pseudo_dbg_arg_m, .pseudo_dbg_var_m => {
-            dead.kept.regs |= addressOf(dead.extra, op, data);
+            dead.kept = dead.kept.merge(.whole(addressOf(dead.extra, op, data)));
             return;
         },
         .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => {
@@ -178,7 +217,9 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
         .pseudo_pop_reg_list => {
             const regs = abi.getCalleePreservedRegs(dead.cc);
             var it = data.reg_list.iterator(.{});
-            while (it.next()) |i| info.writes.regs |= bitOf(regs[i]);
+            var written: u16 = 0;
+            while (it.next()) |i| written |= bitOf(regs[i]);
+            info.writes = .whole(written);
             return;
         },
         else => if (@backingInt(op) >= @backingInt(Mir.Inst.Ops.pseudo_cfi_def_cfa_ri_s) and
@@ -191,7 +232,7 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
         },
         .end => switch (tag) {
             .ret => {
-                info.reads.regs = dead.returned;
+                info.reads = .whole(dead.returned);
                 return;
             },
             .ud => return,
@@ -199,14 +240,15 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
         },
         .none => if (tag == .pseudo) return,
         .both => {
-            info.reads = .{ .regs = bitOf(data.rr.r1) | bitOf(data.rr.r2), .flags = true };
+            info.reads = Set.whole(bitOf(data.rr.r1) | bitOf(data.rr.r2)).merge(.{ .flags = true });
             return;
         },
         .first, .first_ax_dx => {},
     }
 
     var first: Register = .none;
-    var reads: u16 = 0;
+    // An instruction reads no other bytes of its operands than those that they name.
+    var reads: Set = .none;
     var payload: ?u32 = null;
     // The name of the instruction has nothing before or after its tag. The others are vector instructions.
     var is_plain = false;
@@ -217,24 +259,24 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
         },
         .rr => {
             first = data.rr.r1;
-            reads = bitOf(data.rr.r2);
+            reads = .of(data.rr.r2);
             is_plain = data.rr.fixes == ._;
         },
         .rrr => {
             first = data.rrr.r1;
-            reads = bitOf(data.rrr.r2) | bitOf(data.rrr.r3);
+            reads = Set.of(data.rrr.r2).merge(.of(data.rrr.r3));
         },
         .rrrr => {
             first = data.rrrr.r1;
-            reads = bitOf(data.rrrr.r2) | bitOf(data.rrrr.r3) | bitOf(data.rrrr.r4);
+            reads = Set.of(data.rrrr.r2).merge(.of(data.rrrr.r3)).merge(.of(data.rrrr.r4));
         },
         .rrri => {
             first = data.rrri.r1;
-            reads = bitOf(data.rrri.r2) | bitOf(data.rrri.r3);
+            reads = Set.of(data.rrri.r2).merge(.of(data.rrri.r3));
         },
         .rri_s, .rri_u => {
             first = data.rri.r1;
-            reads = bitOf(data.rri.r2);
+            reads = .of(data.rri.r2);
         },
         .ri_s, .ri_u, .ri_64 => {
             first = data.ri.r1;
@@ -247,7 +289,7 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
         },
         .rmr, .rrm, .mrr => {
             first = data.rrx.r1;
-            reads = bitOf(data.rrx.r2);
+            reads = .of(data.rrx.r2);
             payload = data.rrx.payload;
         },
         .rmi, .mri => {
@@ -256,12 +298,12 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
         },
         .rrmr => {
             first = data.rrrx.r1;
-            reads = bitOf(data.rrrx.r2) | bitOf(data.rrrx.r3);
+            reads = Set.of(data.rrrx.r2).merge(.of(data.rrrx.r3));
             payload = data.rrrx.payload;
         },
         .rrmi => {
             first = data.rrix.r1;
-            reads = bitOf(data.rrix.r2);
+            reads = .of(data.rrix.r2);
             payload = data.rrix.payload;
         },
         .m, .mi_s, .mi_u => {
@@ -278,7 +320,7 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
     if (payload) |at| {
         const mem = Slots.memory(dead.extra, at);
         base = mem.info.base;
-        reads |= addressRegs(mem);
+        reads = reads.merge(.whole(addressRegs(mem)));
     }
     // Only jumps through a table have known targets.
     if (effect == .end and op != .inst and base != .table) {
@@ -296,21 +338,22 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
     if (effect == .first_ax_dx) {
         const ax = Slots.bit(.rax);
         const dx = Slots.bit(.rdx);
-        info.reads.regs = reads | bitOf(first) | if (tag == .div) ax | dx else ax;
-        info.writes.regs = switch (tag) {
+        info.reads = info.reads.merge(reads).merge(.whole(bitOf(first) | if (tag == .div) ax | dx else ax));
+        const written: u16 = switch (tag) {
             .cdq, .cqo => dx,
             // The other bytes of dx stay after `cwd`.
             .cbw, .cwde, .cdqe, .cwd => 0,
             else => if (operandSize(dead.extra, op, data) >= 4) ax | dx else 0,
         };
+        info.writes = info.writes.merge(.whole(written));
         return;
     }
     const first_bit = bitOf(first);
-    info.reads.regs = reads;
+    info.reads = info.reads.merge(reads);
     if (first_bit == 0) return;
     const is_written = effect == .first and !Slots.isMemoryFirst(op);
     const is_whole = Slots.byteSize(first.size()) >= 4;
-    if (is_written and is_whole) info.writes.regs = first_bit;
+    if (is_written) info.writes = info.writes.merge(.of(first));
     const is_overwritten = is_written and switch (tag) {
         .mov, .movzx, .movsx, .lea, .set, .pop, .lzcnt, .tzcnt, .popcnt, .andn, .bextr, .bls, .bzhi, .pdep, .pext => true,
         // Zero, whatever it was.
@@ -323,7 +366,10 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
         },
         else => false,
     };
-    if (!is_overwritten) info.reads.regs |= first_bit else if (tag == .xor or tag == .sub) info.reads.regs = 0;
+    if (!is_overwritten)
+        info.reads = info.reads.merge(.of(first))
+    else if (tag == .xor or tag == .sub)
+        info.reads = .none;
 
     if (!is_written or first.class() != .general_purpose) return;
     // Other loads could be meant to fail.
@@ -335,7 +381,23 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
         .sh, .sa => if (op == .ri_s or op == .ri_u) true else return,
         else => return,
     };
-    info.result = .{ .regs = first_bit, .flags = changes_flags };
+    info.result = Set.whole(first_bit).merge(.{ .flags = changes_flags });
+}
+
+/// All general purpose registers that are not the same afterwards, even if only some of their bytes change.
+/// `null` if other code can run in between or it is not known.
+pub fn writtenBy(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) ?u16 {
+    if (isJump(tag, op)) return null;
+    const effect = Slots.effectOf(tag, op, data);
+    var regs: u16 = switch (effect) {
+        .none => 0,
+        .first, .first_ax_dx => if (Slots.isMemoryFirst(op)) 0 else if (Slots.firstRegister(op, data)) |reg| bitOf(reg) else 0,
+        .both => bitOf(data.rr.r1) | bitOf(data.rr.r2),
+        .call, .end, .unknown => return null,
+    };
+    if (effect == .first_ax_dx) regs |= Slots.bit(.rax) | Slots.bit(.rdx);
+    if (tag == .push or tag == .pop) regs |= Slots.bit(.rsp);
+    return regs;
 }
 
 pub fn bitOf(reg: Register) u16 {
@@ -365,6 +427,7 @@ fn operandSize(extra: []const u32, op: Mir.Inst.Ops, data: Mir.Inst.Data) u8 {
 
 const abi = @import("abi.zig");
 const bits = @import("bits.zig");
+const Extensions = @import("Extensions.zig");
 const isJump = @import("Jumps.zig").isJump;
 const Mir = @import("Mir.zig");
 const Register = bits.Register;
@@ -427,6 +490,47 @@ test "a write of only some bytes of a register needs the others" {
         dead.run(&.{});
         errdefer std.debug.print("{t} {t}\n", .{ tag, op });
         try std.testing.expectEqual(is_needed, tags[0] == .mov);
+    }
+}
+
+test "an instruction needs only the bytes that it reads" {
+    const Case = struct { bool, Register, Register };
+    // Whether edx is needed if the first of these is written behind it, and then only the second one is read.
+    for ([_]Case{
+        .{ false, .dl, .dl },
+        .{ false, .dx, .dx },
+        .{ false, .dx, .dl },
+        .{ true, .dl, .dx },
+        .{ true, .dl, .dh },
+        .{ true, .dh, .dl },
+        .{ false, .dx, .dh },
+        .{ true, .dx, .edx },
+        .{ false, .edx, .edx },
+        .{ false, .edx, .dx },
+    }) |case| {
+        const is_needed, const written, const read = case;
+        var tags = [_]Mir.Inst.Tag{ .mov, .mov, .mov, .ret };
+        var ops = [_]Mir.Inst.Ops{ .ri_u, .ri_u, .rr, .none };
+        var datas = [_]Mir.Inst.Data{
+            .{ .ri = .{ .r1 = .edx, .i = 1 } },
+            .{ .ri = .{ .r1 = written, .i = 2 } },
+            .{ .rr = .{ .r1 = if (read.size() == .dword) .eax else if (read == .dx) .ax else .al, .r2 = read } },
+            .{ .none = .{} },
+        };
+        var labels: [5]u32 = @splat(Slots.no_label);
+        var infos: [5]Info = undefined;
+        var slots: Slots = undefined;
+        slots.tags = &tags;
+        slots.ops = &ops;
+        slots.datas = &datas;
+        slots.extra = &.{};
+        slots.labels = &labels;
+        var dead: DeadMoves = .init(&slots, &.{}, .{ .calls = &.{}, .ret = bitOf(.rax), .cc = .auto }, &infos);
+        for (tags, ops, datas, 0..) |t, o, d, i| dead.add(@intCast(i), Slots.effectOf(t, o, d));
+        dead.run(&.{});
+        errdefer std.debug.print("{t} {t}\n", .{ written, read });
+        try std.testing.expectEqual(is_needed, tags[0] == .mov);
+        try std.testing.expect(tags[1] == .mov or written.id() != read.id() or written.class() != read.class());
     }
 }
 

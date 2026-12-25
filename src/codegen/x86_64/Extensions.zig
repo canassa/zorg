@@ -30,7 +30,8 @@ pub fn merge(dead: *DeadMoves, extension: Mir.Inst.Index, live: DeadMoves.Set) b
         index -= 1;
         if (dead.ops[index] == .pseudo_dead_none) continue;
         const info = &dead.infos[index];
-        const written = DeadMoves.writtenBy(dead.tags[index], dead.ops[index], dead.datas[index]) orelse return false;
+        if (isJump(dead.tags[index], dead.ops[index])) return false;
+        const written = info.written() orelse return false;
         if (written & source != 0) break;
         if ((written | info.reads.regs()) & regs != 0) return false;
     }
@@ -39,12 +40,7 @@ pub fn merge(dead: *DeadMoves, extension: Mir.Inst.Index, live: DeadMoves.Set) b
     const load = dead.datas[index].rx;
     if (load.fixes != ._ or !load.r1.isClass(.general_purpose)) return false;
     const mem = Slots.memory(dead.extra, load.payload);
-    if (mem.info.mod != .rm) return false;
-    switch (mem.info.base) {
-        .reg, .frame => {},
-        // `Emit` knows only some instructions with symbols.
-        else => return false,
-    }
+    if (!Addresses.isUsable(dead, mem)) return false;
     const size = Slots.byteSize(data.r2.size());
     if (Slots.byteSize(mem.info.size) != size) return false;
     switch (dead.tags[index]) {
@@ -60,6 +56,8 @@ pub fn merge(dead: *DeadMoves, extension: Mir.Inst.Index, live: DeadMoves.Set) b
     return true;
 }
 
+const Addresses = @import("Addresses.zig");
 const DeadMoves = @import("DeadMoves.zig");
+const isJump = @import("Jumps.zig").isJump;
 const Mir = @import("Mir.zig");
 const Slots = @import("Slots.zig");

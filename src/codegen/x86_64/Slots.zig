@@ -171,7 +171,7 @@ pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []u32, ta
     if (try slots.dropStores(frame_sizes)) dead.remove();
 }
 
-/// Returns whether any access of a slot, any copy or any extension is left.
+/// Returns whether there is any access of a slot, copy, extension or `lea`.
 fn excludeAddressed(slots: *Slots) bool {
     for ([_]bits.FrameIndex{ .ret_addr, .base_ptr, .stack_frame, .call_frame }) |frame|
         slots.excluded.set(@backingInt(frame));
@@ -184,6 +184,7 @@ fn excludeAddressed(slots: *Slots) bool {
                 else => {},
             },
             else => if (memoryPayload(op, data)) |payload| {
+                if (tag == .lea) any = true;
                 const mem = memory(slots.extra, payload);
                 if (mem.info.base != .frame) continue;
                 if (tag == .lea or tag == .pseudo) slots.excluded.set(mem.base) else any = true;

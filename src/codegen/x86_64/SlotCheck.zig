@@ -1,4 +1,4 @@
-//! Proves that `Slots.zig`, `Copies.zig` and `DeadMoves.zig` did not change what a function does.
+//! Proves that `Slots.zig`, `Copies.zig`, `DeadMoves.zig` and `Addresses.zig` did not change what a function does.
 //!
 //! This shares no analysis with the passes. It looks at the machine instructions that MIR is lowered to and
 //! numbers the values of registers and slots, across branches and loops, for the code before and after the
@@ -905,6 +905,8 @@ fn kindOf(inst: Instruction) Kind {
         .cmp, .@"test", .bt, .ucomiss, .ucomisd, .vucomiss, .vucomisd, .comiss, .comisd, .vcomiss, .vcomisd, .ptest, .vptest => return .reads,
         .push => return .reads,
         .pop => return .writes_first,
+        // Their source is a vector register or memory.
+        .cvtss2si, .cvtsd2si, .cvttss2si, .cvttsd2si, .vcvtss2si, .vcvtsd2si, .vcvttss2si, .vcvttsd2si => return .writes_first,
         .nop => return .nothing,
         .cbw, .cwde, .cdqe, .cwd, .cdq, .cqo => return .writes_ax_dx,
         .mul, .div, .idiv => return .writes_ax_dx,
@@ -1611,6 +1613,7 @@ const Register = bits.Register;
 const Allocator = std.mem.Allocator;
 const abi = @import("abi.zig");
 const bits = @import("bits.zig");
+const Addresses = @import("Addresses.zig");
 const DeadMoves = @import("DeadMoves.zig");
 const encoder = @import("encoder.zig");
 const InternPool = @import("../../InternPool.zig");
@@ -1639,6 +1642,10 @@ const Test = struct {
         load_extended: struct { Mir.Inst.Tag, Register, bits.Memory },
         extend: struct { Mir.Inst.Tag, Register, Register },
         lea: struct { Register, bits.Memory },
+        /// Adds a register to memory.
+        add_store: struct { Mir.Inst.Fixes, bits.Memory, Register },
+        /// Multiplies rax with it.
+        multiply: bits.Memory,
         move: struct { Register, Register },
         number: struct { Mir.Inst.Tag, Register, u32 },
         push: Register,
@@ -1648,8 +1655,13 @@ const Test = struct {
         call,
         variable: Register,
         dead,
+        /// The two that are at the end of a function. The first one restores `saved`.
+        restore,
+        cfi,
         ret,
     };
+
+    const saved = abi.getCalleePreservedRegs(.auto)[0];
 
     fn init(lines: []const Line) !Test {
         var code: Test = .{};
@@ -1666,6 +1678,8 @@ const Test = struct {
             .load_extended => |x| .{ .tag = x[0], .ops = .rm, .data = .{ .rx = .{ .fixes = extensionFixes(x[0], byteSize(x[2])), .r1 = x[1], .payload = try code.add(x[2]) } } },
             .extend => |x| .{ .tag = x[0], .ops = .rr, .data = .{ .rr = .{ .fixes = extensionFixes(x[0], Slots.byteSize(x[2].size())), .r1 = x[1], .r2 = x[2] } } },
             .lea => |x| .{ .tag = .lea, .ops = .rm, .data = .{ .rx = .{ .r1 = x[0], .payload = try code.add(x[1]) } } },
+            .add_store => |x| .{ .tag = .add, .ops = .mr, .data = .{ .rx = .{ .fixes = x[0], .r1 = x[2], .payload = try code.add(x[1]) } } },
+            .multiply => |mem| .{ .tag = .mul, .ops = .m, .data = .{ .x = .{ .payload = try code.add(mem) } } },
             .move => |x| .{ .tag = .mov, .ops = .rr, .data = .{ .rr = .{ .r1 = x[0], .r2 = x[1] } } },
             .number => |x| .{ .tag = x[0], .ops = .ri_u, .data = .{ .ri = .{ .r1 = x[1], .i = x[2] } } },
             .push => |reg| .{ .tag = .push, .ops = .r, .data = .{ .r = .{ .r1 = reg } } },
@@ -1674,6 +1688,8 @@ const Test = struct {
             .call => .{ .tag = .call, .ops = .r, .data = .{ .r = .{ .r1 = .r12 } } },
             .variable => |reg| .{ .tag = .pseudo, .ops = .pseudo_dbg_var_ro, .data = .{ .ro = .{ .reg = reg, .off = 0 } } },
             .dead => .{ .tag = .pseudo, .ops = .pseudo_dead_none, .data = .{ .none = .{} } },
+            .restore => .{ .tag = .pseudo, .ops = .pseudo_pop_reg_list, .data = .{ .reg_list = .{ .bitset = .{ .mask = 1 } } } },
+            .cfi => .{ .tag = .pseudo, .ops = .pseudo_cfi_def_cfa_ri_s, .data = .{ .ri = .{ .r1 = .rsp, .i = 8 } } },
             .ret => .{ .tag = .ret, .ops = .none, .data = .{ .none = .{} } },
         });
         return code;
@@ -1736,18 +1752,35 @@ const Test = struct {
     }
 
     /// Runs the passes with the check. Returns how many extensions of registers are left.
-    fn extensionsAfterPass(lines: []const Line) !usize {
+    fn extensionsAfterPass(lines: []const Line, symbols: Addresses.Symbols) !usize {
         var code: Test = try .init(lines);
         defer code.deinit();
         const calls = try callsOf(lines);
         defer gpa.free(calls);
         const sizes: [bits.FrameIndex.named_count + 2]u31 = @splat(64);
         const insts = code.insts.slice();
-        try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto }, &encoder.test_target);
+        try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto, .symbols = symbols }, &encoder.test_target);
         var left: usize = 0;
         for (insts.items(.tag), insts.items(.ops)) |tag, op| {
             if (op == .rr and (tag == .movzx or tag == .movsx)) left += 1;
         }
+        return left;
+    }
+
+    /// Runs the passes with the check. Returns how many `lea` are left. If all are, nothing else has changed either.
+    fn leasAfterPass(lines: []const Line, symbols: Addresses.Symbols) !usize {
+        var code: Test = try .init(lines);
+        defer code.deinit();
+        const calls = try callsOf(lines);
+        defer gpa.free(calls);
+        const sizes: [bits.FrameIndex.named_count + 2]u31 = @splat(64);
+        const insts = code.insts.slice();
+        const count = std.mem.countScalar(Mir.Inst.Tag, insts.items(.tag), .lea);
+        const extra = try gpa.dupe(u32, code.extra.items);
+        defer gpa.free(extra);
+        try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto, .symbols = symbols }, &encoder.test_target);
+        const left = std.mem.countScalar(Mir.Inst.Tag, insts.items(.tag), .lea);
+        if (left == count) try std.testing.expectEqualSlices(u32, extra, code.extra.items);
         return left;
     }
 
@@ -1855,11 +1888,12 @@ test "loads are merged with extensions if nothing else reads them" {
     for (extensions.list) |case| {
         const name, _, const expected, const before, _ = case;
         errdefer std.debug.print("{s}\n", .{name});
-        try std.testing.expectEqual(expected, try Test.extensionsAfterPass(before));
+        try std.testing.expectEqual(expected, try Test.extensionsAfterPass(before, .none));
     }
 }
 
-test "an address that is part of the instruction instead of a `lea`" {
+/// What the code was, what it could be, and whether that is right.
+const folds = struct {
     const at = Test.qword;
     const indexed = Test.indexed;
     const rbx: bits.Memory.Base = .{ .reg = .rbx };
@@ -1876,8 +1910,15 @@ test "an address that is part of the instruction instead of a `lea`" {
     const narrow: bits.Memory = .{ .base = rbx, .mod = .{ .rm = .{ .size = .dword, .disp = 24 } } };
 
     const Case = struct { []const u8, bool, []const Test.Line, []const Test.Line };
-    for ([_]Case{
+    const list = [_]Case{
         .{ "base and offset", true, &.{ lea, load, .ret }, &.{ .dead, folded, .ret } },
+        .{ "the end of a function", true, &.{ lea, load, .restore, .cfi, .ret }, &.{ .dead, folded, .restore, .cfi, .ret } },
+        .{
+            "a base that is restored",
+            false,
+            &.{ .{ .lea = .{ .rcx, at(.{ .reg = Test.saved }, 8) } }, .restore, load, .ret },
+            &.{ .dead, .restore, .{ .load = .{ .rax, at(.{ .reg = Test.saved }, 24) } }, .ret },
+        },
         .{ "another offset", false, &.{ lea, load, .ret }, &.{ .dead, .{ .load = .{ .rax, at(rbx, 16) } }, .ret } },
         .{ "another size", false, &.{ lea, .{ .fill = .{ at(rcx, 16), 1 } }, .ret }, &.{ .dead, .{ .fill = .{ narrow, 1 } }, .ret } },
         .{ "a number", true, &.{ lea, .{ .fill = .{ at(rcx, 16), 1 } }, .ret }, &.{ .dead, .{ .fill = .{ at(rbx, 24), 1 } }, .ret } },
@@ -1935,15 +1976,15 @@ test "an address that is part of the instruction instead of a `lea`" {
         },
         .{ "an address of 32 bits", false, &.{ .{ .lea = .{ .ecx, at(rbx, 8) } }, load, .ret }, &.{ .dead, folded, .ret } },
 
-        .{ "a new base", false, &.{ lea, .{ .number = .{ .mov, .ebx, 1 } }, load, .ret }, &.{ .dead, .{ .number = .{ .mov, .ebx, 1 } }, folded, .ret } },
-        .{ "a new low byte of the base", false, &.{ lea, .{ .number = .{ .mov, .bl, 1 } }, load, .ret }, &.{ .dead, .{ .number = .{ .mov, .bl, 1 } }, folded, .ret } },
+        .{ "a new base", false, &.{ lea, .{ .number = .{ .mov, .ebx, 1 } }, load, .{ .store = .{ at(.{ .reg = .rsi }, 0), .rbx } }, .ret }, &.{ .dead, .{ .number = .{ .mov, .ebx, 1 } }, folded, .{ .store = .{ at(.{ .reg = .rsi }, 0), .rbx } }, .ret } },
+        .{ "a new low byte of the base", false, &.{ lea, .{ .number = .{ .mov, .bl, 1 } }, load, .{ .store = .{ at(.{ .reg = .rsi }, 0), .rbx } }, .ret }, &.{ .dead, .{ .number = .{ .mov, .bl, 1 } }, folded, .{ .store = .{ at(.{ .reg = .rsi }, 0), .rbx } }, .ret } },
         .{
             "a new index",
             false,
-            &.{ .{ .lea = .{ .rcx, indexed(rbx, 8, .rdx, .@"4") } }, .{ .number = .{ .add, .rdx, 1 } }, load, .ret },
-            &.{ .dead, .{ .number = .{ .add, .rdx, 1 } }, .{ .load = .{ .rax, indexed(rbx, 24, .rdx, .@"4") } }, .ret },
+            &.{ .{ .lea = .{ .rcx, indexed(rbx, 8, .rdx, .@"4") } }, .{ .number = .{ .add, .rdx, 1 } }, load, .{ .store = .{ at(.{ .reg = .rsi }, 0), .rdx } }, .ret },
+            &.{ .dead, .{ .number = .{ .add, .rdx, 1 } }, .{ .load = .{ .rax, indexed(rbx, 24, .rdx, .@"4") } }, .{ .store = .{ at(.{ .reg = .rsi }, 0), .rdx } }, .ret },
         },
-        .{ "a base that a call writes", false, &.{ .{ .lea = .{ .r13, at(rcx, 8) } }, .call, .{ .load = .{ .rax, at(.{ .reg = .r13 }, 0) } }, .ret }, &.{ .dead, .call, .{ .load = .{ .rax, at(rcx, 8) } }, .ret } },
+        .{ "a base that a call writes", false, &.{ .{ .lea = .{ .r13, at(rcx, 8) } }, .call, .{ .load = .{ .rax, at(.{ .reg = .r13 }, 0) } }, .{ .number = .{ .mov, .r13d, 1 } }, .ret }, &.{ .dead, .call, .{ .load = .{ .rax, at(rcx, 8) } }, .{ .number = .{ .mov, .r13d, 1 } }, .ret } },
         .{ "a base that is made from itself", false, &.{ .{ .lea = .{ .rbx, at(rbx, 8) } }, .{ .load = .{ .rax, at(rbx, 16) } }, .ret }, &.{ .{ .lea = .{ .rbx, at(rbx, 8) } }, folded, .ret } },
 
         .{ "an argument of a call", false, &.{ .{ .lea = .{ .rdi, at(rbx, 8) } }, .{ .load = .{ .rax, at(.{ .reg = .rdi }, 16) } }, .call, .ret }, &.{ .dead, folded, .call, .ret } },
@@ -1984,7 +2025,7 @@ test "an address that is part of the instruction instead of a `lea`" {
         .{
             "a store to a slot that a pointer reads",
             false,
-            &.{ .{ .lea = .{ .rdi, at(slot, 0) } }, .{ .lea = .{ .rcx, at(slot, 0) } }, .{ .store = .{ at(rcx, 0), .rdx } }, .call, .ret },
+            &.{ .{ .lea = .{ .rdi, at(slot, 0) } }, .{ .lea = .{ .rcx, at(slot, 0) } }, .{ .store = .{ at(rcx, 16), .rdx } }, .call, .ret },
             &.{ .{ .lea = .{ .rdi, at(slot, 0) } }, .dead, .dead, .call, .ret },
         },
         .{
@@ -2005,9 +2046,119 @@ test "an address that is part of the instruction instead of a `lea`" {
         .{ "another symbol", false, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, load, .ret }, &.{ .dead, .{ .load = .{ .rax, at(other_symbol, 24) } }, .ret } },
         .{ "another offset without a `lea`", false, &.{ .{ .load = .{ .rax, at(symbol, 8) } }, .ret }, &.{ .{ .load = .{ .rax, at(symbol, 16) } }, .ret } },
         .{ "a symbol and an index", true, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .load = .{ .rax, indexed(rcx, 16, .rdx, .@"8") } }, .ret }, &.{ .dead, .{ .load = .{ .rax, indexed(symbol, 24, .rdx, .@"8") } }, .ret } },
-    }) |case| {
+        .{ "a call behind the last use", true, &.{ lea, load, .{ .move = .{ .rdi, .rax } }, .call, .ret }, &.{ .dead, folded, .{ .move = .{ .rdi, .rax } }, .call, .ret } },
+        .{ "a base that is written behind the last use", true, &.{ lea, load, .{ .number = .{ .mov, .ebx, 1 } }, .{ .store = .{ at(.{ .reg = .rsi }, 0), .rbx } }, .ret }, &.{ .dead, folded, .{ .number = .{ .mov, .ebx, 1 } }, .{ .store = .{ at(.{ .reg = .rsi }, 0), .rbx } }, .ret } },
+        .{ "the address is stored", true, &.{ lea, .{ .store = .{ at(rcx, 0), .rcx } }, .ret }, &.{ lea, .{ .store = .{ at(rcx, 0), .rcx } }, .ret } },
+        .{ "the address is the index too", true, &.{ lea, .{ .load = .{ .rax, indexed(rcx, 0, .rcx, .@"1") } }, .ret }, &.{ lea, .{ .load = .{ .rax, indexed(rcx, 0, .rcx, .@"1") } }, .ret } },
+        .{ "the address is multiplied", true, &.{ .{ .lea = .{ .rax, at(rbx, 8) } }, .{ .multiply = at(.{ .reg = .rax }, 0) }, .ret }, &.{ .{ .lea = .{ .rax, at(rbx, 8) } }, .{ .multiply = at(.{ .reg = .rax }, 0) }, .ret } },
+        .{ "a high byte is stored", true, &.{ .{ .lea = .{ .rcx, at(.{ .reg = .r8 }, 8) } }, .{ .store = .{ .{ .base = rcx, .mod = .{ .rm = .{ .size = .byte } } }, .ah } }, .ret }, &.{ .{ .lea = .{ .rcx, at(.{ .reg = .r8 }, 8) } }, .{ .store = .{ .{ .base = rcx, .mod = .{ .rm = .{ .size = .byte } } }, .ah } }, .ret } },
+        .{ "only two bytes are written", true, &.{ lea, .{ .load = .{ .cx, .{ .base = rcx, .mod = .{ .rm = .{ .size = .word } } } } }, .{ .move = .{ .rax, .rcx } }, .ret }, &.{ lea, .{ .load = .{ .cx, .{ .base = rcx, .mod = .{ .rm = .{ .size = .word } } } } }, .{ .move = .{ .rax, .rcx } }, .ret } },
+        .{ "a symbol and a number", true, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .fill = .{ at(rcx, 16), 1 } }, .ret }, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .fill = .{ at(rcx, 16), 1 } }, .ret } },
+        .{ "a symbol and an index in a `lea`", true, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .lea = .{ .rax, indexed(rcx, 16, .rdx, .@"8") } }, .ret }, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .lea = .{ .rax, indexed(rcx, 16, .rdx, .@"8") } }, .ret } },
+        .{ "a symbol in a `lea` of 32 bits", true, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .lea = .{ .eax, at(rcx, 16) } }, .ret }, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .lea = .{ .eax, at(rcx, 16) } }, .ret } },
+        .{ "an atomic sum", true, &.{ lea, .{ .add_store = .{ .@"lock _", at(rcx, 16), .rax } }, .ret }, &.{ .dead, .{ .add_store = .{ .@"lock _", at(rbx, 24), .rax } }, .ret } },
+        .{ "a sum that is not atomic any more", false, &.{ lea, .{ .add_store = .{ .@"lock _", at(rcx, 16), .rax } }, .ret }, &.{ .dead, .{ .add_store = .{ ._, at(rbx, 24), .rax } }, .ret } },
+        .{ "an atomic sum in a symbol", true, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .add_store = .{ .@"lock _", indexed(rcx, 16, .rdx, .@"8"), .rax } }, .ret }, &.{ .dead, .{ .add_store = .{ .@"lock _", indexed(symbol, 24, .rdx, .@"8"), .rax } }, .ret } },
+        .{ "a symbol and the largest offset", true, &.{ .{ .lea = .{ .rcx, at(symbol, (1 << 24) - 17) } }, load, .ret }, &.{ .dead, .{ .load = .{ .rax, at(symbol, (1 << 24) - 1) } }, .ret } },
+        .{ "a symbol and an offset just above that", true, &.{ .{ .lea = .{ .rcx, at(symbol, (1 << 24) - 16) } }, load, .ret }, &.{ .{ .lea = .{ .rcx, at(symbol, (1 << 24) - 16) } }, load, .ret } },
+        .{ "a symbol and the lowest offset", true, &.{ .{ .lea = .{ .rcx, at(symbol, -(1 << 24) - 15) } }, load, .ret }, &.{ .dead, .{ .load = .{ .rax, at(symbol, 1 - (1 << 24)) } }, .ret } },
+        .{ "a symbol and an offset just below that", true, &.{ .{ .lea = .{ .rcx, at(symbol, -(1 << 24) - 16) } }, load, .ret }, &.{ .{ .lea = .{ .rcx, at(symbol, -(1 << 24) - 16) } }, load, .ret } },
+        .{ "the largest offset of all", true, &.{ .{ .lea = .{ .rcx, at(rbx, std.math.maxInt(i32) - 16) } }, load, .ret }, &.{ .dead, .{ .load = .{ .rax, at(rbx, std.math.maxInt(i32)) } }, .ret } },
+        .{ "a symbol and a large offset", true, &.{ .{ .lea = .{ .rcx, at(symbol, 1 << 24) } }, load, .ret }, &.{ .{ .lea = .{ .rcx, at(symbol, 1 << 24) } }, load, .ret } },
+    };
+};
+
+test "an address that is part of the instruction instead of a `lea`" {
+    for (folds.list) |case| {
         const name, const is_right, const before, const after = case;
         errdefer std.debug.print("{s}\n", .{name});
         if (is_right) try Test.check(before, after) else try std.testing.expectError(error.SlotCheckFailed, Test.check(before, after));
+    }
+}
+
+test "a `lea` goes away if all instructions that use it can have its address" {
+    // One `lea` has to stay in the code before the change of these, or both of `stays_twice`.
+    const stays = [_][]const u8{
+        "one index of two",
+        "a scaled address",
+        "the scale only for the base",
+        "the scale only for the offset",
+        "an offset that wraps around",
+        "an address of 32 bits",
+        "a new base",
+        "a base that is restored",
+        "a new low byte of the base",
+        "a new index",
+        "a base that a call writes",
+        "a base that is made from itself",
+        "an argument of a call",
+        "the result",
+        "a variable",
+        "a variable whose `lea` stays",
+        "a use behind a jump",
+        "all uses behind a jump",
+        "a base that a loop changes",
+        "rsp behind a push",
+        "rsp behind a pop",
+        "rsp behind a change of the frame",
+        "a slot behind a push",
+        "a slot behind a pop",
+        "a slot behind a change of the frame",
+        "a store to a slot that a pointer reads",
+        "the address is stored",
+        "the address is the index too",
+        "the address is multiplied",
+        "a high byte is stored",
+        "only two bytes are written",
+        "a symbol and a number",
+        "a symbol and a large offset",
+        "a symbol and an offset just above that",
+        "a symbol and an offset just below that",
+    };
+    const stays_twice = [_][]const u8{
+        "another address on one path",
+        "a symbol and an index in a `lea`",
+        "a symbol in a `lea` of 32 bits",
+    };
+    var failed: u32 = 0;
+    for (folds.list) |case| {
+        const name, _, const before, _ = case;
+        const expected: usize = expected: {
+            for (stays) |other| if (std.mem.eql(u8, name, other)) break :expected 1;
+            for (stays_twice) |other| if (std.mem.eql(u8, name, other)) break :expected 2;
+            break :expected 0;
+        };
+        errdefer std.debug.print("{s}\n", .{name});
+        const left = try Test.leasAfterPass(before, .absolute);
+        if (left == expected) continue;
+        std.debug.print("{s}: {d} are left, not {d}\n", .{ name, left, expected });
+        failed += 1;
+    }
+    try std.testing.expectEqual(0, failed);
+}
+
+test "an address relative to the instruction has no index" {
+    const lea: Test.Line = .{ .lea = .{ .rcx, Test.qword(.{ .uav = .{ .val = @fromBackingInt(500), .orig_ty = @fromBackingInt(501) } }, 8) } };
+    const load: Test.Line = .{ .load = .{ .rax, Test.qword(.{ .reg = .rcx }, 16) } };
+    const load_item: Test.Line = .{ .load = .{ .rax, Test.indexed(.{ .reg = .rcx }, 16, .rdx, .@"8") } };
+    for ([_]Addresses.Symbols{ .none, .pcrel, .absolute }, [_]usize{ 1, 0, 0 }, [_]usize{ 1, 1, 0 }) |symbols, left, left_with_index| {
+        try std.testing.expectEqual(left, try Test.leasAfterPass(&.{ lea, load, .ret }, symbols));
+        try std.testing.expectEqual(left_with_index, try Test.leasAfterPass(&.{ lea, load_item, .ret }, symbols));
+    }
+}
+
+test "a load with a sign from an address that another instruction computed" {
+    const symbol: bits.Memory.Base = .{ .uav = .{ .val = @fromBackingInt(500), .orig_ty = @fromBackingInt(501) } };
+    for ([_]Addresses.Symbols{ .none, .pcrel, .absolute }, [_]usize{ 1, 0, 0 }) |symbols, left| {
+        const lines = [_]Test.Line{
+            .{ .lea = .{ .rdx, Test.qword(symbol, 8) } },
+            .{ .load = .{ .cx, Test.at(.{ .reg = .rdx }, 2, .word) } },
+            .{ .extend = .{ .movsx, .eax, .cx } },
+            .ret,
+        };
+        try std.testing.expectEqual(0, try Test.extensionsAfterPass(&lines, symbols));
+        try std.testing.expectEqual(left, try Test.leasAfterPass(&lines, symbols));
+        const direct = [_]Test.Line{ .{ .load = .{ .cx, Test.at(symbol, 2, .word) } }, .{ .extend = .{ .movsx, .eax, .cx } }, .ret };
+        try std.testing.expectEqual(left, try Test.extensionsAfterPass(&direct, symbols));
     }
 }

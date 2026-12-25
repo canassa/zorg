@@ -1183,6 +1183,8 @@ fn generateInner(
         const table = function.mir_table.items;
         const frame_sizes = function.frame_allocs.items(.abi_size);
         var interface: DeadMoves.Interface = .{ .calls = function.mir_calls.items, .ret = 0, .cc = fn_info.cc };
+        if (function.target.cpu.arch == .x86_64 and (bin_file.cast(.elf) != null or bin_file.cast(.elf2) != null))
+            interface.symbols = if (mod.pic) .pcrel else .absolute;
         for (function.ret_mcv.short.getRegs()) |reg| interface.ret |= DeadMoves.bitOf(reg);
         interface.ret |= DeadMoves.bitOf(function.err_ret_trace_reg);
         if (zcu.comp.debug_slots == .verify) Slots.runVerified(gpa, ip, insts, extra, table, frame_sizes, interface, function.target) catch |err| switch (err) {

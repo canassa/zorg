@@ -150,6 +150,9 @@
         .symbol_operands = .{
             .path = "symbol_operands",
         },
+        .symbol_overflow = .{
+            .path = "symbol_overflow",
+        },
         .strip_empty_loop = .{
             .path = "strip_empty_loop",
         },

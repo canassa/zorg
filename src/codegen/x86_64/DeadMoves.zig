@@ -7,6 +7,7 @@
 //! read at the start of each loop do not change any more.
 //!
 //! The last time, `Extensions.zig` merges loads with the extensions behind them.
+//! It also lets instructions have an address in their memory operand instead of a `lea`, see `Addresses.zig`.
 //!
 //! Registers that debug info names keep all their values. `SlotCheck.zig` proves the result with an implementation
 //! of its own.
@@ -16,7 +17,8 @@ const DeadMoves = @This();
 tags: []Mir.Inst.Tag,
 ops: []Mir.Inst.Ops,
 datas: []Mir.Inst.Data,
-extra: []const u32,
+extra: []u32,
+ip: *const InternPool,
 /// `Slots.no_label` for each instruction that no jump leads to.
 labels: []const u32,
 table: []const Mir.Inst.Index,
@@ -26,6 +28,7 @@ kept: Set,
 /// A return reads these: the result, and what the caller expects back.
 returned: u16,
 cc: std.lang.CallingConvention,
+symbols: Addresses.Symbols,
 
 /// What codegen knows about the registers of calls and of the function.
 pub const Interface = struct {
@@ -33,6 +36,7 @@ pub const Interface = struct {
     /// Hold the result when the function returns.
     ret: u16,
     cc: std.lang.CallingConvention,
+    symbols: Addresses.Symbols = .none,
 };
 
 pub const Call = struct {
@@ -56,11 +60,11 @@ pub const Set = packed struct(u64) {
     flags: bool = false,
     _: u15 = 0,
 
-    const none: Set = .{};
+    pub const none: Set = .{};
     const all: Set = .{ .first = std.math.maxInt(u16), .second = std.math.maxInt(u16), .upper = std.math.maxInt(u16), .flags = true };
 
     /// All bytes of these registers.
-    fn whole(mask: u16) Set {
+    pub fn whole(mask: u16) Set {
         return .{ .first = mask, .second = mask, .upper = mask };
     }
 
@@ -89,11 +93,11 @@ pub const Set = packed struct(u64) {
         return set.first | set.second | set.upper;
     }
 
-    fn merge(a: Set, b: Set) Set {
+    pub fn merge(a: Set, b: Set) Set {
         return @bitCast(@as(u64, @bitCast(a)) | @as(u64, @bitCast(b)));
     }
 
-    fn without(a: Set, b: Set) Set {
+    pub fn without(a: Set, b: Set) Set {
         return @bitCast(@as(u64, @bitCast(a)) & ~@as(u64, @bitCast(b)));
     }
 
@@ -110,8 +114,20 @@ pub const Info = struct {
     live: Set = .none,
     /// Everything that the instruction can change, if it can go away.
     result: Set = .all,
+    effect: Slots.Effect = .unknown,
+    /// See `written`.
+    changed: u16 = 0,
     /// This is a call that does not return.
     ends: bool = false,
+
+    /// All general purpose registers that are not the same afterwards, even if only some of their bytes change.
+    /// `null` if the instruction can do more than that, or the next one does not always run.
+    pub fn written(info: *const Info) ?u16 {
+        return switch (info.effect) {
+            .none, .first, .first_ax_dx, .both => info.changed,
+            .call, .end, .unknown => null,
+        };
+    }
 };
 
 /// `infos` has one more entry than there are instructions. `add` has to run for each instruction after this.
@@ -121,12 +137,14 @@ pub fn init(slots: *const Slots, table: []const Mir.Inst.Index, interface: Inter
         .ops = slots.ops,
         .datas = slots.datas,
         .extra = slots.extra,
+        .ip = slots.ip,
         .labels = slots.labels,
         .table = table,
         .infos = infos,
         .kept = .whole(Slots.bit(.rsp) | Slots.bit(.rbp)),
         .returned = interface.ret,
         .cc = interface.cc,
+        .symbols = interface.symbols,
     };
     for (abi.getCalleePreservedRegs(interface.cc)) |reg| dead.returned |= bitOf(reg);
     @memset(infos, .{});
@@ -142,6 +160,7 @@ pub fn run(dead: *DeadMoves, calls: []const Call) void {
         dead.infos[call.inst] = .{
             .reads = .whole(call.reads | callee),
             .writes = Set.whole(call.writes).merge(.{ .flags = true }),
+            .effect = .call,
             .ends = !call.returns,
         };
     }
@@ -179,6 +198,9 @@ fn walk(dead: *DeadMoves, comptime is_last: bool) bool {
                 else => {},
             }
             if (isJump(tag, op)) live = live.merge(dead.infos[dead.datas[index].inst.inst].live);
+            if (is_last and tag == .lea) if (Addresses.fold(dead, @intCast(index), live)) |regs| {
+                live = live.without(info.writes).merge(.whole(regs));
+            };
             const is_needed = info.result.overlaps(live.merge(dead.kept));
             if (is_needed and !(is_last and Extensions.merge(dead, @intCast(index), live))) {
                 live = live.without(info.writes).merge(info.reads);
@@ -201,6 +223,8 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
     const op = dead.ops[index];
     const data = dead.datas[index];
     const info = &dead.infos[index];
+    info.effect = effect;
+    info.changed = writtenBy(tag, op, data, effect);
     if (tag == .pseudo) switch (op) {
         .pseudo_dbg_arg_ro, .pseudo_dbg_var_ro => {
             dead.kept = dead.kept.merge(.whole(bitOf(data.ro.reg)));
@@ -220,10 +244,17 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
             var written: u16 = 0;
             while (it.next()) |i| written |= bitOf(regs[i]);
             info.writes = .whole(written);
+            // Most functions end with this, so `written` has to know all of them.
+            info.effect = .first;
+            info.changed = written | Slots.bit(.rsp);
             return;
         },
         else => if (@backingInt(op) >= @backingInt(Mir.Inst.Ops.pseudo_cfi_def_cfa_ri_s) and
-            @backingInt(op) <= @backingInt(Mir.Inst.Ops.pseudo_cfi_escape_bytes)) return,
+            @backingInt(op) <= @backingInt(Mir.Inst.Ops.pseudo_cfi_escape_bytes))
+        {
+            info.effect = .none;
+            return;
+        },
     };
     switch (effect) {
         .unknown, .call => {
@@ -384,16 +415,13 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
     info.result = Set.whole(first_bit).merge(.{ .flags = changes_flags });
 }
 
-/// All general purpose registers that are not the same afterwards, even if only some of their bytes change.
-/// `null` if other code can run in between or it is not known.
-pub fn writtenBy(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) ?u16 {
-    if (isJump(tag, op)) return null;
-    const effect = Slots.effectOf(tag, op, data);
+/// See `Info.written`.
+fn writtenBy(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data, effect: Slots.Effect) u16 {
     var regs: u16 = switch (effect) {
         .none => 0,
         .first, .first_ax_dx => if (Slots.isMemoryFirst(op)) 0 else if (Slots.firstRegister(op, data)) |reg| bitOf(reg) else 0,
         .both => bitOf(data.rr.r1) | bitOf(data.rr.r2),
-        .call, .end, .unknown => return null,
+        .call, .end, .unknown => return 0,
     };
     if (effect == .first_ax_dx) regs |= Slots.bit(.rax) | Slots.bit(.rdx);
     if (tag == .push or tag == .pop) regs |= Slots.bit(.rsp);
@@ -409,7 +437,7 @@ fn addressOf(extra: []const u32, op: Mir.Inst.Ops, data: Mir.Inst.Data) u16 {
     return addressRegs(Slots.memory(extra, Slots.memoryPayload(op, data) orelse return 0));
 }
 
-fn addressRegs(mem: Mir.Memory) u16 {
+pub fn addressRegs(mem: Mir.Memory) u16 {
     var regs: u16 = 0;
     if (mem.info.base == .reg) regs |= bitOf(@fromBackingInt(@intCast(mem.base)));
     if (mem.info.mod == .rm) regs |= bitOf(mem.info.index);
@@ -426,8 +454,10 @@ fn operandSize(extra: []const u32, op: Mir.Inst.Ops, data: Mir.Inst.Data) u8 {
 }
 
 const abi = @import("abi.zig");
+const Addresses = @import("Addresses.zig");
 const bits = @import("bits.zig");
 const Extensions = @import("Extensions.zig");
+const InternPool = @import("../../InternPool.zig");
 const isJump = @import("Jumps.zig").isJump;
 const Mir = @import("Mir.zig");
 const Register = bits.Register;

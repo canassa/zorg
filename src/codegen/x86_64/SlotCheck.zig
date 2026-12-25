@@ -212,6 +212,18 @@ const Slot = struct {
         return .{ .value = slot.value, .size = slot.size, .zero_from = if (slot.end > slot.size) slot.size else 8, .zero_to = if (slot.end > slot.size) slot.end else 8 };
     }
 
+    fn comparePlace(a: Slot, b: Slot) std.math.Order {
+        return std.math.order(a.frame, b.frame).differ() orelse std.math.order(a.off, b.off);
+    }
+
+    fn lessThan(_: void, a: Slot, b: Slot) bool {
+        if (comparePlace(a, b).differ()) |order| return order == .lt;
+        if (a.size != b.size) return a.size < b.size;
+        if (a.end != b.end) return a.end < b.end;
+        if (a.is_whole != b.is_whole) return b.is_whole;
+        return std.mem.order(u32, &a.value.key(), &b.value.key()) == .lt;
+    }
+
     pub fn format(slot: Slot, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.print("slot {d} at {d}: {d} bytes of ({f})", .{ slot.frame, slot.off, slot.size, slot.value });
     }
@@ -499,7 +511,7 @@ const State = struct {
     fn spread(state: *State, gpa: Allocator, mem: Mem) Allocator.Error!void {
         if (mem.size == 0 or mem.size > 8) return;
         const count = state.slots.items.len;
-        for (0..count) |i| for (0..count) |j| {
+        for (0..count) |i| if (mem.isIn(state.slots.items[i])) for (0..count) |j| {
             const b = state.slots.items[j];
             const off = isCopyOf(state.slots.items[i], mem, b, b.frame) orelse continue;
             if (b.frame == mem.frame and off == mem.off) continue;
@@ -542,6 +554,10 @@ const Mem = struct {
         if (a.frame != b.frame) return false;
         if (a.size == 0 or b.size == 0) return true;
         return a.off < b.off + @as(i32, @intCast(b.size)) and b.off < a.off + @as(i32, @intCast(a.size));
+    }
+
+    fn isIn(mem: Mem, slot: Slot) bool {
+        return mem.frame == slot.frame and mem.off >= slot.off and @as(i64, mem.off) + mem.size <= @as(i64, slot.off) + slot.size;
     }
 
     fn contains(a: Mem, b: Mem) bool {
@@ -761,6 +777,8 @@ fn walk(check: *SlotCheck, verify: bool) Error!bool {
 
 fn setEdge(check: *SlotCheck, edge: Edge, state: State) Error!bool {
     const gop = try check.edges.getOrPut(check.arena, edge);
+    // `join` looks for slots by their place.
+    std.mem.sortUnstable(Slot, state.slots.items, {}, Slot.lessThan);
     if (gop.found_existing and gop.value_ptr.eql(&state)) return false;
     var slots: std.ArrayList(Slot) = if (gop.found_existing) gop.value_ptr.slots else .empty;
     slots.clearRetainingCapacity();
@@ -781,21 +799,29 @@ fn join(check: *SlotCheck, label: Index, preds: []const Index) Error!?State {
     for (preds) |from| if (check.edges.getPtr(.{ .from = from, .to = label })) |s| try states.append(check.temp(), s);
     if (states.items.len == 0) return null;
 
-    const Class = struct { values: []const Value, value: Value };
-    var classes: std.ArrayList(Class) = .empty;
+    // The values on each edge, and their name behind the label.
+    const Classes = std.array_hash_map.Custom([]const Value, Value, struct {
+        pub fn hash(_: @This(), values: []const Value) u32 {
+            var hasher: std.hash.Wyhash = .init(0);
+            for (values) |value| hasher.update(@ptrCast(&value.key()));
+            return @truncate(hasher.final());
+        }
+        pub fn eql(_: @This(), a: []const Value, b: []const Value, _: usize) bool {
+            return for (a, b) |x, y| {
+                if (!std.meta.eql(x, y)) break false;
+            } else true;
+        }
+    }, true);
+    var classes: Classes = .empty;
     const Namer = struct {
-        fn name(c: *SlotCheck, list: *std.ArrayList(Class), at: Index, values: []const Value, loc: Loc) Error!Value {
+        fn name(c: *SlotCheck, map: *Classes, at: Index, values: []const Value, loc: Loc) Error!Value {
             for (values) |value| if (value.kind == .unknown) return .unknown;
-            for (list.items) |class| {
-                for (class.values, values) |a, b| {
-                    if (!std.meta.eql(a, b)) break;
-                } else return class.value;
-            }
+            if (map.get(values)) |value| return value;
             const is_same = for (values[1..]) |value| {
                 if (!std.meta.eql(value, values[0])) break false;
             } else values[0].kind != .phi or values[0].inst != at;
             const value: Value = if (is_same) values[0] else .{ .kind = .phi, .inst = at, .loc = loc };
-            try list.append(c.temp(), .{ .values = try c.temp().dupe(Value, values), .value = value });
+            try map.put(c.temp(), try c.temp().dupe(Value, values), value);
             return value;
         }
     };
@@ -840,8 +866,9 @@ fn join(check: *SlotCheck, label: Index, preds: []const Index) Error!?State {
         for (values, states.items) |*value, s| {
             var best: ?Slot = null;
             var best_score: u32 = 0;
-            for (s.slots.items) |other| {
-                if (other.frame != first.frame or other.off != first.off) continue;
+            const start = std.sort.lowerBound(Slot, s.slots.items, first, Slot.comparePlace);
+            for (s.slots.items[start..]) |other| {
+                if (other.frame != first.frame or other.off != first.off) break;
                 const is_first: u32 = @intFromBool(std.meta.eql(other.value, first.value));
                 const is_kind: u32 = @intFromBool(other.is_whole == first.is_whole);
                 const size: u32 = @min(other.size, first.size);
@@ -860,21 +887,16 @@ fn join(check: *SlotCheck, label: Index, preds: []const Index) Error!?State {
             slot.is_whole = slot.is_whole and other.is_whole;
         }
         slot.value = try Namer.name(check, &classes, label, values, .{ .reg = Loc.slot, .frame = slot.frame, .off = slot.off });
-        if (slot.value.kind == .unknown) continue;
-        for (result.slots.items) |other| {
-            if (std.meta.eql(other, slot)) break;
-        } else try result.slots.append(check.temp(), slot);
+        if (slot.value.kind != .unknown) try result.slots.append(check.temp(), slot);
     };
-    std.mem.sortUnstable(Slot, result.slots.items, {}, struct {
-        fn lessThan(_: void, a: Slot, b: Slot) bool {
-            if (a.frame != b.frame) return a.frame < b.frame;
-            if (a.off != b.off) return a.off < b.off;
-            if (a.size != b.size) return a.size < b.size;
-            if (a.end != b.end) return a.end < b.end;
-            if (a.is_whole != b.is_whole) return b.is_whole;
-            return std.mem.order(u32, &a.value.key(), &b.value.key()) == .lt;
-        }
-    }.lessThan);
+    std.mem.sortUnstable(Slot, result.slots.items, {}, Slot.lessThan);
+    var len: usize = 0;
+    for (result.slots.items) |slot| {
+        if (len > 0 and std.meta.eql(result.slots.items[len - 1], slot)) continue;
+        result.slots.items[len] = slot;
+        len += 1;
+    }
+    result.slots.shrinkRetainingCapacity(len);
     next: for (states.items[0].computed.items) |computed| {
         for (states.items[1..]) |s| {
             for (s.computed.items) |other| {

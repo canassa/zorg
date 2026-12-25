@@ -36,4 +36,25 @@ pub fn build(b: *std.Build) void {
         run.skip_foreign_checks = true;
         test_step.dependOn(&run.step);
     };
+
+    for ([_]bool{ false, true }) |tls_first| {
+        const options = b.addOptions();
+        options.addOption(bool, "tls_first", tls_first);
+        const exe = b.addExecutable(.{
+            .name = "mixed-tls",
+            .use_llvm = false,
+            .use_lld = false,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("mixed_tls.zig"),
+                .optimize = .debug,
+                .target = target,
+            }),
+        });
+        exe.use_new_linker = false;
+        exe.root_module.addOptions("options", options);
+        exe.expect_errors = .{
+            .contains = "error: section 'sec' cannot contain both thread-local and other variables",
+        };
+        exe.getEmittedBin().addStepDependencies(test_step);
+    }
 }

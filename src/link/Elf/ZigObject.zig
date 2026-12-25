@@ -1726,7 +1726,15 @@ pub fn updateNav(
             elf_file.getShString(elf_file.sections.items(.shdr)[shndx].sh_name),
             nav.fqn.fmt(ip),
         });
-        if (elf_file.sections.items(.shdr)[shndx].sh_flags & elf.SHF_TLS != 0)
+        const is_tls_section = elf_file.sections.items(.shdr)[shndx].sh_flags & elf.SHF_TLS != 0;
+        const is_threadlocal = nav.resolved.?.@"threadlocal";
+        if (if (is_tls_section) !is_threadlocal else is_threadlocal and elf_file.base.comp.config.any_non_single_threaded)
+            return elf_file.base.cgFail(
+                nav_index,
+                "section '{s}' cannot contain both thread-local and other variables",
+                .{elf_file.getShString(elf_file.sections.items(.shdr)[shndx].sh_name)},
+            );
+        if (is_tls_section)
             try self.updateTlv(elf_file, pt, nav_index, sym_index, shndx, code)
         else
             try self.updateNavCode(elf_file, pt, nav_index, sym_index, shndx, code, elf.STT_OBJECT, .@"1");

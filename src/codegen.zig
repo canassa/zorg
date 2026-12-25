@@ -1357,4 +1357,8 @@ pub fn flattenType(items_buf: []FlattenedItem, ty: Type, zcu: *Zcu, opts: struct
 test {
     _ = aarch64;
     _ = loongarch;
+    // The backend itself is only analyzed for a target that it supports.
+    _ = @import("codegen/x86_64/DeadMoves.zig");
+    _ = @import("codegen/x86_64/SlotCheck.zig");
+    _ = @import("codegen/x86_64/encoder.zig");
 }

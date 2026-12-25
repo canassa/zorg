@@ -241,6 +241,8 @@ dwarf_funcs: std.ArrayList(dwarf_relocs.Func),
 dwarf_decls: std.array_hash_map.Auto(Dwarf.Decl.Index, dwarf_relocs.Decl),
 
 overflowed_reloc_count: u32,
+/// Like `overflowed_reloc_count`, for the references from `.plt.sec` to `.got.plt`.
+overflowed_plt_count: u32,
 misaligned_reloc_count: u32,
 
 const_prog_node: std.Progress.Node,
@@ -5064,6 +5066,7 @@ fn create(
         .dwarf_decls = .empty,
 
         .overflowed_reloc_count = 0,
+        .overflowed_plt_count = 0,
         .misaligned_reloc_count = 0,
 
         .const_prog_node = .none,
@@ -5551,18 +5554,8 @@ fn initHeaders(
                 // becomes the image's "base address"; i.e. the first `PT_LOAD` segment will start
                 // at this address. The base address could eventually end up higher than this due to
                 // how we re-allocate the address space, but never lower.
-                const base_vaddr: u64 = switch (@"type") {
-                    .REL => break :populate_phdrs,
-                    .DYN => 0,
-                    .EXEC => elf.options.image_base orelse switch (machine) {
-                        .AARCH64 => 0x200000,
-                        .LOONGARCH => 0x10000,
-                        .PPC64 => 0x10000000,
-                        .RISCV => 0x10000,
-                        .SPARCV9 => 0x100000,
-                        .X86_64 => 0x200000,
-                    },
-                };
+                if (@"type" == .REL) break :populate_phdrs;
+                const base_vaddr = elf.baseVAddr(@"type", machine);
 
                 // All `PT_LOAD` segments are given this `.@"align"`. However, to avoid bloating the
                 // binary, their *nodes* are not aligned to this boundary---ELF only requires that
@@ -10964,6 +10957,10 @@ fn flushInner(
     try elf.prepareDynamic();
 
     while (try elf.idle()) {}
+    // Every call which returns true makes the image end earlier, so this ends.
+    while (elf.overflowed_reloc_count + elf.overflowed_plt_count > 0 and try elf.packSegmentLoadAddresses()) {
+        while (try elf.idle()) {}
+    }
 
     assert(elf.input_pending_index == elf.inputs.items.len);
     assert(elf.input_section_pending_index == elf.input_sections.items.len);
@@ -10977,8 +10974,10 @@ fn flushInner(
     elf.mf.nodes_lock.lock();
     defer elf.mf.nodes_lock.unlock();
 
-    if (elf.overflowed_reloc_count > 0) {
-        diags.addUpdateError("failed to apply {d} relocations: overflow", .{elf.overflowed_reloc_count});
+    if (elf.overflowed_reloc_count + elf.overflowed_plt_count > 0) {
+        diags.addUpdateError("failed to apply {d} relocations: overflow", .{
+            elf.overflowed_reloc_count + elf.overflowed_plt_count,
+        });
     }
     if (elf.misaligned_reloc_count > 0) {
         diags.addUpdateError("failed to apply {d} relocations: misaligned value", .{elf.misaligned_reloc_count});
@@ -11942,6 +11941,21 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
 /// See `allocateSegmentLoadAddress`.
 const max_segment_growth = 64 << 20;
 
+fn baseVAddr(elf: *const Elf, @"type": EhdrType, machine: EhdrMachine) u64 {
+    return switch (@"type") {
+        .REL => unreachable,
+        .DYN => 0,
+        .EXEC => elf.options.image_base orelse switch (machine) {
+            .AARCH64 => 0x200000,
+            .LOONGARCH => 0x10000,
+            .PPC64 => 0x10000000,
+            .RISCV => 0x10000,
+            .SPARCV9 => 0x100000,
+            .X86_64 => 0x200000,
+        },
+    };
+}
+
 /// Given the index of a `PT_LOAD`/`PT_NULL` segment, assumes that the phdr's `offset` and `filesz`
 /// have been updated as needed by the caller, and updates the `@"align"`, `vaddr`, `paddr`, and
 /// `memsz` fields of the segment, in order to place it at a valid virtual address.
@@ -12096,6 +12110,63 @@ fn allocateSegmentLoadAddress(elf: *Elf, orig_phndx: u32) std.mem.Allocator.Erro
             }
         },
     }
+}
+
+/// The room which `allocateSegmentLoadAddress` leaves behind each time it moves a segment is never
+/// used again, so after many updates segments can be too far apart for 32-bit relocations. Give all
+/// loadable segments new addresses from the base address on, in their current order.
+///
+/// Returns false and changes nothing if that would not make the image end earlier. Only call this
+/// when no segment is waiting to be flushed. It only marks the contents of the segments as moved,
+/// never a loadable segment itself, so flushing them does not call `allocateSegmentLoadAddress`.
+fn packSegmentLoadAddresses(elf: *Elf) std.mem.Allocator.Error!bool {
+    // Less than 2 GiB because a relocation can have an addend.
+    const max_vaddr = (2 << 30) - (16 << 20);
+    switch (elf.phdrSlice()) {
+        inline else => |phdr| {
+            const first = for (phdr, 0..) |*ph, i| switch (elf.targetLoad(&ph.type)) {
+                .NULL, .LOAD => break i,
+                else => {},
+            } else return false;
+            const len = for (phdr[first..], 0..) |*ph, i| switch (elf.targetLoad(&ph.type)) {
+                .NULL, .LOAD => {},
+                else => break i,
+            } else phdr.len - first;
+            const load = phdr[first..][0..len];
+            const old_end = @as(u64, elf.targetLoad(&load[len - 1].vaddr)) + elf.targetLoad(&load[len - 1].memsz);
+
+            // Leave the usual room behind each segment, or as much of it as there is. If the image
+            // already ended early enough, the room itself is the problem.
+            var room: u64 = if (old_end > max_vaddr) max_segment_growth else 0;
+            const new_end = while (true) : (room = if (room > 1 << 20) room / 2 else 0) {
+                const end = elf.layOutSegments(load, room, false);
+                if (end <= max_vaddr or room == 0) break end;
+            };
+            if (new_end >= old_end) return false;
+
+            _ = elf.layOutSegments(load, room, true);
+            for (elf.phdrs.items[first..][0..len]) |segment_oni|
+                try segment_oni.unwrap().?.childrenMoved(elf.base.comp.gpa, &elf.mf);
+            return true;
+        },
+    }
+}
+/// Returns the end of the last segment. Only changes the addresses if `store` is set.
+fn layOutSegments(elf: *Elf, load: anytype, room: u64, store: bool) u64 {
+    var free_vaddr = elf.baseVAddr(elf.ehdrType(), elf.ehdrMachine());
+    var end = free_vaddr;
+    for (load) |*ph| {
+        const ph_align: u64 = elf.targetLoad(&ph.@"align");
+        const size: u64 = elf.targetLoad(&ph.memsz);
+        const vaddr = std.mem.alignForward(u64, free_vaddr, ph_align) + elf.targetLoad(&ph.offset) % ph_align;
+        if (store) {
+            elf.targetStore(&ph.vaddr, @intCast(vaddr));
+            elf.targetStore(&ph.paddr, @intCast(vaddr));
+        }
+        end = vaddr + size;
+        free_vaddr = end + @min(size *| 3, room);
+    }
+    return end;
 }
 
 fn flushResized(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void {
@@ -12611,9 +12682,10 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
                     std.mem.writeInt(
                         i32,
                         plt_sec_slice[6..][0..4],
-                        @intCast(@as(i64, @bitCast(
-                            (got_plt_section.vaddr(elf) + got_plt_offset) -% (elf.targetLoad(&shdr.addr) + old_size + 10),
-                        ))),
+                        elf.pltSecDisplacement(
+                            got_plt_section.vaddr(elf) + got_plt_offset,
+                            elf.targetLoad(&shdr.addr) + old_size + 10,
+                        ),
                         target_endian,
                     );
                 },
@@ -12716,6 +12788,13 @@ fn ensurePltEntry(elf: *Elf, gsi: Symbol.Global.Index) Error!bool {
 
     return true;
 }
+fn pltSecDisplacement(elf: *Elf, got_plt_entry_addr: u64, inst_end_addr: u64) i32 {
+    const displacement: i64 = @bitCast(got_plt_entry_addr -% inst_end_addr);
+    return std.math.cast(i32, displacement) orelse {
+        elf.overflowed_plt_count += 1;
+        return 0;
+    };
+}
 fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_addr: u64, addr: u64) void {
     const target_endian = elf.targetEndian();
     switch (elf.ehdrMachine()) {
@@ -12759,6 +12838,7 @@ fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_ad
             const got_plt_addr = elf.shndx.got_plt.vaddr(elf);
             const plt_sec_addr = elf.shndx.plt_sec.vaddr(elf);
             const plt_sec_slice = elf.shndx.plt_sec.get(elf).ni.slice(&elf.mf);
+            elf.overflowed_plt_count = 0;
             switch (elf.identClass()) {
                 .NONE, _ => unreachable,
                 inline else => |class| {
@@ -12769,9 +12849,10 @@ fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_ad
                         std.mem.writeInt(
                             i32,
                             plt_sec_slice[plt_sec_offset + 6 ..][0..4],
-                            @intCast(@as(i64, @bitCast(
-                                (got_plt_addr + got_plt_offset) -% (plt_sec_addr + plt_sec_offset + 10),
-                            ))),
+                            elf.pltSecDisplacement(
+                                got_plt_addr + got_plt_offset,
+                                plt_sec_addr + plt_sec_offset + 10,
+                            ),
                             target_endian,
                         );
                     }

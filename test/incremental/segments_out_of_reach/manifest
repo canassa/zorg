@@ -1,0 +1,94 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+
+#exe {
+--image-base
+0x7c000000
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var data: [1 << 20]u8 = @splat(0);
+const table: [1 << 20]u8 linksection(".rodata") = @splat(3);
+var i: usize = 5;
+pub fn main() !void {
+    data[i] = table[i];
+    try std.Io.File.stdout().writeStreamingAll(io, if (data[i] == 3) "3\n" else "wrong\n");
+}
+#}
+#update
+#check stdout {
+3
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var data: [6 << 20]u8 = @splat(0);
+const table: [4 << 20]u8 linksection(".rodata") = @splat(4);
+var i: usize = 5;
+pub fn main() !void {
+    data[i] = table[i];
+    try std.Io.File.stdout().writeStreamingAll(io, if (data[i] == 4) "4\n" else "wrong\n");
+}
+#}
+#update
+#check stdout {
+4
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var data: [6 << 20]u8 = @splat(0);
+const table: [12 << 20]u8 linksection(".rodata") = @splat(5);
+var i: usize = 5;
+pub fn main() !void {
+    data[i] = table[i];
+    try std.Io.File.stdout().writeStreamingAll(io, if (data[i] == 5) "5\n" else "wrong\n");
+}
+#}
+#update {
+the data and the read-only segment move past each other several times
+#}
+#check stdout {
+5
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var data: [20 << 20]u8 = @splat(0);
+const table: [12 << 20]u8 linksection(".rodata") = @splat(6);
+var i: usize = 5;
+pub fn main() !void {
+    data[i] = table[i];
+    try std.Io.File.stdout().writeStreamingAll(io, if (data[i] == 6) "6\n" else "wrong\n");
+}
+#}
+#update {
+without the room left behind by the earlier moves, the image ends below 2 GiB
+#}
+#check stdout {
+6
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var data: [20 << 20]u8 = @splat(0);
+const table: [24 << 20]u8 linksection(".rodata") = @splat(7);
+var i: usize = 5;
+pub fn main() !void {
+    data[i] = table[i];
+    try std.Io.File.stdout().writeStreamingAll(io, if (data[i] == 7) "7\n" else "wrong\n");
+}
+#}
+#update
+#check stdout {
+7
+#}

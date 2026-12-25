@@ -147,6 +147,9 @@
         .noreturn_arguments = .{
             .path = "noreturn_arguments",
         },
+        .growing_symbols = .{
+            .path = "growing_symbols",
+        },
         .symbol_operands = .{
             .path = "symbol_operands",
         },

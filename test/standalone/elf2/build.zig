@@ -13,6 +13,7 @@ pub fn build(b: *Build) void {
         addShared(b, test_step, b.graph.host, true);
         addThreadLocalPointer(b, test_step, b.graph.host, .dynamic, false);
         addThreadLocalPointer(b, test_step, b.graph.host, .dynamic, true);
+        addExportedVariable(b, test_step, b.graph.host);
     }
 
     const x86_64_linux_target: Build.ResolvedTarget = b.resolveTargetQuery(.{
@@ -63,6 +64,75 @@ fn addShared(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget, li
     run.expectExitCode(0);
     run.skip_foreign_checks = true;
     test_step.dependOn(&run.step);
+}
+
+/// The code of a Zig library does not use the GOT for the variables which it exports, so a program
+/// with a copy of such a variable sees another value. A C library would use the copy.
+fn addExportedVariable(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {
+    for ([_]enum { zig, c }{ .zig, .c }) |language| {
+        const lib_module = b.createModule(.{
+            .root_source_file = if (language == .zig) b.path("exported_variable.zig") else null,
+            .target = target,
+            .optimize = .debug,
+            .single_threaded = true,
+        });
+        if (language == .c) lib_module.addCSourceFile(.{ .file = b.path("exported_variable.c") });
+        const lib = b.addLibrary(.{
+            .name = b.fmt("elf2-exported-variable-{t}", .{language}),
+            .linkage = .dynamic,
+            .root_module = lib_module,
+        });
+        if (language == .zig) {
+            lib.use_new_linker = true;
+            lib.use_llvm = false;
+        }
+
+        for ([_][]const u8{ "use_exported_variable", "point_to_exported_variable" }) |name| {
+            for ([_]bool{ false, true }) |strip| for ([_]bool{ false, true }) |pie| {
+                const exe = b.addExecutable(.{
+                    .name = b.fmt("elf2-{s}-{t}{s}{s}", .{
+                        name,
+                        language,
+                        if (strip) "-strip" else "",
+                        if (pie) "-pie" else "",
+                    }),
+                    .root_module = b.createModule(.{
+                        .root_source_file = b.path(b.fmt("{s}.zig", .{name})),
+                        .target = target,
+                        .optimize = .debug,
+                        .strip = strip,
+                        .link_libc = true,
+                    }),
+                });
+                exe.use_new_linker = true;
+                exe.use_llvm = false;
+                if (pie) exe.pie = true;
+                exe.root_module.linkLibrary(lib);
+
+                const run = b.addRunArtifact(exe);
+                run.expectExitCode(0);
+                run.skip_foreign_checks = true;
+                test_step.dependOn(&run.step);
+            };
+        }
+
+        const update = b.addExecutable(.{
+            .name = "update_exported_variable",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("update_exported_variable.zig"),
+                .target = target,
+                .optimize = .debug,
+            }),
+        });
+        const run = b.addRunArtifact(update);
+        run.addFileArg(.zig_exe);
+        run.addDirectoryArg(.zig_lib);
+        run.addFileArg(lib.getEmittedBin());
+        run.addArg(target.result.dynamic_linker.get() orelse continue);
+        _ = run.addOutputDirectoryArg("update");
+        run.expectExitCode(0);
+        test_step.dependOn(&run.step);
+    }
 }
 
 /// An object with only definitions, then one which makes the linker create `.init_array`. That used

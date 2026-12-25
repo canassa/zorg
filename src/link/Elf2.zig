@@ -9784,8 +9784,19 @@ fn addSymbolRelocAssumeCapacityInner(
         // not locally defined. If the relocation value is always computed from the target symbol's
         // value (even for an external target symbol), and if the target symbol might be of type
         // STT_OBJECT, this should probably be `true`.
+        //
+        // The DSO which defines the symbol does not use the copy if it was linked with `-Bsymbolic`,
+        // if the symbol is protected, or if Zig compiled it. So never make a copy without need.
         const try_copy_reloc: bool = switch (@"type".target) {
-            .rel, .abs => true,
+            .rel => true,
+            .abs => switch (elf.nodeWantsDsoRelocation(node)) {
+                // The program does not read this value, so it is no reason for a copy. This is how
+                // debug info refers to a variable.
+                .no => false,
+                // A runtime relocation can store the address if there is space for all of it.
+                .yes => !@"type".action.simple.dest.isAddr(elf),
+                .yes_textrel => true,
+            },
 
             .pltrel,
             .pltabs,

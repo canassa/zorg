@@ -12,10 +12,16 @@ pub const Entries = enum {
 /// Returns `null` if there can be no tables.
 pub fn of(comp: *const Compilation, pic: bool) ?Entries {
     const target = &comp.root_mod.resolved_target.result;
-    if (target.ofmt != .elf) return null;
-    if (!pic) return .addresses;
-    if (target.ptrBitWidth() != 64) return null;
-    return if (hasFixedAddresses(comp)) .addresses else .distances;
+    switch (target.ofmt) {
+        .elf => {
+            if (!pic) return .addresses;
+            if (target.ptrBitWidth() != 64) return null;
+            return if (hasFixedAddresses(comp)) .addresses else .distances;
+        },
+        // The linkers do not know the relocations that addresses need.
+        .macho, .coff => return if (target.ptrBitWidth() == 64) .distances else null,
+        else => return null,
+    }
 }
 
 /// Some targets always want position-independent code, also in a program that is not. An address there has to

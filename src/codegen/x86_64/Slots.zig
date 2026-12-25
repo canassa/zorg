@@ -517,7 +517,7 @@ pub const Effect = enum {
     unknown,
 };
 
-fn effectOf(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) Effect {
+pub fn effectOf(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) Effect {
     switch (op) {
         .pseudo_dbg_prologue_end_none,
         .pseudo_dbg_line_stmt_line_column,
@@ -558,15 +558,17 @@ fn effectOf(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) Effect {
         .call => return .call,
         .j => return if (op == .inst and data.inst.fixes != ._mp) .none else .end,
         .ret, .ud => return .end,
-        // In `div` form, these have an operand and write rdx:rax.
+        // In `div` form, these have an operand and write rdx:rax. Those of the x87 have the same tags.
         .mul => return switch (op) {
-            .r, .m => .first_ax_dx,
+            .r => if (data.r.fixes == ._ or data.r.fixes == .i_) .first_ax_dx else .unknown,
+            .m => if (data.x.fixes == ._ or data.x.fixes == .i_) .first_ax_dx else .unknown,
             // `mulx` writes two registers, but has three operands.
             .rr, .rm, .rri_s, .rri_u, .rmi_s, .rmi_u => .first,
             else => .unknown,
         },
         .div => return switch (op) {
-            .r, .m => .first_ax_dx,
+            .r => if (data.r.fixes == ._ or data.r.fixes == .i_) .first_ax_dx else .unknown,
+            .m => if (data.x.fixes == ._ or data.x.fixes == .i_) .first_ax_dx else .unknown,
             .rr, .rm, .rrr, .rrm => .first,
             else => .unknown,
         },

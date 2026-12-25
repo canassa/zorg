@@ -289,8 +289,9 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
         const dx = Slots.bit(.rdx);
         info.reads.regs = reads | bitOf(first) | if (tag == .div) ax | dx else ax;
         info.writes.regs = switch (tag) {
-            .cwd, .cdq, .cqo => dx,
-            .cbw, .cwde, .cdqe => 0,
+            .cdq, .cqo => dx,
+            // The other bytes of dx stay after `cwd`.
+            .cbw, .cwde, .cdqe, .cwd => 0,
             else => if (operandSize(dead.extra, op, data) >= 4) ax | dx else 0,
         };
         return;
@@ -360,3 +361,62 @@ const Mir = @import("Mir.zig");
 const Register = bits.Register;
 const Slots = @import("Slots.zig");
 const std = @import("std");
+
+test "a write of only some bytes of a register needs the others" {
+    const Case = struct { bool, Mir.Inst.Tag, Mir.Inst.Ops, Mir.Inst.Data };
+    const none: Mir.Inst.Data = .{ .none = .{} };
+    const slot = Mir.Memory.encode(.{ .base = .{ .frame = .stack_frame }, .mod = .{ .rm = .{ .size = .dword } } });
+    const extra = [_]u32{ @bitCast(slot.info), slot.base, slot.off, slot.extra };
+    // Whether edx is needed before the instruction if rdx is read after it.
+    for ([_]Case{
+        .{ true, .cwd, .none, none },
+        .{ false, .cdq, .none, none },
+        .{ false, .cqo, .none, none },
+        .{ true, .cbw, .none, none },
+        .{ true, .cwde, .none, none },
+        .{ true, .cdqe, .none, none },
+        .{ true, .mul, .r, .{ .r = .{ .r1 = .cl } } },
+        .{ true, .mul, .r, .{ .r = .{ .r1 = .cx } } },
+        .{ false, .mul, .r, .{ .r = .{ .r1 = .ecx } } },
+        .{ false, .mul, .r, .{ .r = .{ .fixes = .i_, .r1 = .rcx } } },
+        .{ false, .mul, .m, .{ .x = .{ .payload = 0 } } },
+        .{ true, .mul, .m, .{ .x = .{ .fixes = .f_, .payload = 0 } } },
+        .{ true, .mul, .r, .{ .r = .{ .fixes = .f_, .r1 = .st1 } } },
+        .{ true, .div, .r, .{ .r = .{ .r1 = .cx } } },
+        .{ true, .div, .r, .{ .r = .{ .r1 = .ecx } } },
+        .{ true, .mov, .rr, .{ .rr = .{ .r1 = .dl, .r2 = .cl } } },
+        .{ true, .mov, .rr, .{ .rr = .{ .r1 = .dh, .r2 = .cl } } },
+        .{ true, .mov, .rr, .{ .rr = .{ .r1 = .dx, .r2 = .cx } } },
+        .{ false, .mov, .rr, .{ .rr = .{ .r1 = .edx, .r2 = .ecx } } },
+        .{ true, .movzx, .rr, .{ .rr = .{ .r1 = .dx, .r2 = .cl } } },
+        .{ false, .movzx, .rr, .{ .rr = .{ .r1 = .edx, .r2 = .cl } } },
+        .{ true, .xor, .rr, .{ .rr = .{ .r1 = .dx, .r2 = .dx } } },
+        .{ false, .xor, .rr, .{ .rr = .{ .r1 = .edx, .r2 = .edx } } },
+        .{ true, .add, .rr, .{ .rr = .{ .r1 = .dl, .r2 = .cl } } },
+        .{ true, .set, .r, .{ .r = .{ .fixes = ._z, .r1 = .dl } } },
+        .{ true, .cmov, .rr, .{ .rr = .{ .fixes = ._z, .r1 = .edx, .r2 = .ecx } } },
+        .{ true, .lzcnt, .rr, .{ .rr = .{ .r1 = .dx, .r2 = .cx } } },
+        .{ false, .lzcnt, .rr, .{ .rr = .{ .r1 = .edx, .r2 = .ecx } } },
+        .{ true, .bs, .rr, .{ .rr = .{ .fixes = ._f, .r1 = .edx, .r2 = .ecx } } },
+        .{ true, .cmpxchg, .rr, .{ .rr = .{ .r1 = .edx, .r2 = .ecx } } },
+        .{ true, .xadd, .rr, .{ .rr = .{ .r1 = .edx, .r2 = .ecx } } },
+    }) |case| {
+        const is_needed, const tag, const op, const data = case;
+        var tags = [_]Mir.Inst.Tag{ .mov, tag, .ret };
+        var ops = [_]Mir.Inst.Ops{ .ri_u, op, .none };
+        var datas = [_]Mir.Inst.Data{ .{ .ri = .{ .r1 = .edx, .i = 1 } }, data, none };
+        var labels: [4]u32 = @splat(Slots.no_label);
+        var infos: [4]Info = undefined;
+        var slots: Slots = undefined;
+        slots.tags = &tags;
+        slots.ops = &ops;
+        slots.datas = &datas;
+        slots.extra = @constCast(&extra);
+        slots.labels = &labels;
+        var dead: DeadMoves = .init(&slots, &.{}, .{ .calls = &.{}, .ret = bitOf(.rdx), .cc = .auto }, &infos);
+        for (tags, ops, datas, 0..) |t, o, d, i| dead.add(@intCast(i), Slots.effectOf(t, o, d));
+        dead.run(&.{});
+        errdefer std.debug.print("{t} {t}\n", .{ tag, op });
+        try std.testing.expectEqual(is_needed, tags[0] == .mov);
+    }
+}

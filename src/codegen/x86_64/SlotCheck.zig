@@ -315,7 +315,8 @@ const State = struct {
         return @intCast(b.off + start);
     }
 
-    /// Gives the bytes of a slot the names that they have in the slots which it is a copy of.
+    /// Gives the bytes of a slot the names that they have in the slots which it is a copy of, and the other way
+    /// around. A load across two parts of a copy names bytes that the copied slot has no name for.
     fn spread(state: *State, gpa: Allocator, mem: Mem) Allocator.Error!void {
         if (mem.size == 0 or mem.size > 8) return;
         const count = state.slots.items.len;
@@ -325,10 +326,15 @@ const State = struct {
             if (b.frame == mem.frame and off == mem.off) continue;
             for (0..count) |k| {
                 const named = state.slots.items[k];
-                if (named.frame != b.frame or named.off != off or named.end < mem.size) continue;
+                if (named.end < mem.size) continue;
                 var slot = named;
-                slot.frame = mem.frame;
-                slot.off = mem.off;
+                if (named.frame == b.frame and named.off == off) {
+                    slot.frame = mem.frame;
+                    slot.off = mem.off;
+                } else if (named.frame == mem.frame and named.off == mem.off) {
+                    slot.frame = b.frame;
+                    slot.off = off;
+                } else continue;
                 slot.size = @intCast(@min(slot.size, mem.size));
                 slot.end = @intCast(mem.size);
                 for (state.slots.items) |old| {

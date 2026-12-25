@@ -11044,9 +11044,18 @@ fn flushInner(
     defer elf.mf.nodes_lock.unlock();
 
     if (elf.overflowed_reloc_count + elf.overflowed_plt_count > 0) {
-        diags.addUpdateError("failed to apply {d} relocations: overflow", .{
+        const end_vaddr = elf.imageEndVAddr();
+        // Otherwise the relocations have overflowed for another reason, such as a 16-bit relocation.
+        const too_large = elf.ehdrMachine() == .X86_64 and end_vaddr > 2 << 30;
+        var err = try diags.addErrorWithNotes(@intFromBool(too_large));
+        try err.addMsg("failed to apply {d} relocations: overflow", .{
             elf.overflowed_reloc_count + elf.overflowed_plt_count,
         });
+        if (too_large) err.addNote(
+            "the program does not fit into the 2 GiB which this code model can reach: it ends at address 0x{x}",
+            .{end_vaddr},
+        );
+        diags.msgs.items[err.index].until_next_update = true;
     }
     if (elf.misaligned_reloc_count > 0) {
         diags.addUpdateError("failed to apply {d} relocations: misaligned value", .{elf.misaligned_reloc_count});
@@ -12219,6 +12228,16 @@ fn packSegmentLoadAddresses(elf: *Elf) std.mem.Allocator.Error!bool {
             return true;
         },
     }
+}
+fn imageEndVAddr(elf: *Elf) u64 {
+    var end: u64 = 0;
+    switch (elf.phdrSlice()) {
+        inline else => |phdr| for (phdr) |*ph| {
+            if (elf.targetLoad(&ph.type) != .LOAD) continue;
+            end = @max(end, @as(u64, elf.targetLoad(&ph.vaddr)) + elf.targetLoad(&ph.memsz));
+        },
+    }
+    return end;
 }
 /// Gives back the space in loadable segments which nothing uses. It was reserved to let something grow,
 /// or something needed it before an earlier update. This moves many nodes, so only do it if the program

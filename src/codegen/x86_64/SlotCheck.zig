@@ -146,6 +146,55 @@ const Reg = struct {
     }
 };
 
+/// What an address is made from, so that it can be compared with one that other instructions compute.
+/// All of it wraps around at 64 bits, as the sums of the processor do.
+const Address = struct {
+    /// The sum of these, sorted, without values that are there twice.
+    terms: [4]Term = @splat(.{}),
+    /// A slot or a symbol.
+    base: Instruction.Memory.Base = .none,
+    disp: u64 = 0,
+    /// rsp and rbp, if `base` is a slot. `Emit` finds it through one of them.
+    frame: [2]Value = @splat(.unknown),
+
+    const Term = struct { value: Value = .unknown, factor: u64 = 0 };
+
+    /// Returns whether there was enough room.
+    fn add(address: *Address, value: Value, factor: u64) bool {
+        for (&address.terms) |*term| if (term.factor != 0 and std.meta.eql(term.value, value)) {
+            term.factor +%= factor;
+            if (term.factor == 0) term.* = .{};
+            address.sort();
+            return true;
+        };
+        for (&address.terms) |*term| if (term.factor == 0) {
+            term.* = .{ .value = value, .factor = factor };
+            address.sort();
+            return true;
+        };
+        return false;
+    }
+
+    fn sort(address: *Address) void {
+        std.mem.sortUnstable(Term, &address.terms, {}, struct {
+            fn lessThan(_: void, a: Term, b: Term) bool {
+                if ((a.factor == 0) != (b.factor == 0)) return b.factor == 0;
+                return std.mem.order(u32, &a.value.key(), &b.value.key()) == .lt;
+            }
+        }.lessThan);
+    }
+
+    /// Whether any part of it is `value`, or made from it.
+    fn uses(address: *const Address, value: Value) bool {
+        for (address.terms) |term| if (term.factor != 0 and term.value.isFrom(value)) return true;
+        for (address.frame) |reg| if (reg.isFrom(value)) return true;
+        return false;
+    }
+};
+
+/// The result of a `lea`.
+const Computed = struct { value: Value, address: Address };
+
 /// A slot can have several of these, for loads of different widths.
 const Slot = struct {
     frame: u32,
@@ -178,6 +227,8 @@ const State = struct {
     same_dwords: [16]u16 = @splat(0),
     same_flags: bool = true,
     slots: std.ArrayList(Slot) = .empty,
+    /// The addresses among the values, as far as what they are made from still has its name.
+    computed: std.ArrayList(Computed) = .empty,
 
     /// How many low bytes of the register `new` in the new code are those of `old` in the old code.
     fn sameBytes(state: *const State, old: u4, new: u4) u8 {
@@ -208,8 +259,10 @@ const State = struct {
 
     fn eql(a: *const State, b: *const State) bool {
         if (!std.meta.eql(a.regs, b.regs) or !std.meta.eql(a.new_regs, b.new_regs) or
-            !std.meta.eql(a.same, b.same) or !std.meta.eql(a.same_dwords, b.same_dwords) or a.same_flags != b.same_flags or a.slots.items.len != b.slots.items.len) return false;
+            !std.meta.eql(a.same, b.same) or !std.meta.eql(a.same_dwords, b.same_dwords) or a.same_flags != b.same_flags or a.slots.items.len != b.slots.items.len or
+            a.computed.items.len != b.computed.items.len) return false;
         for (a.slots.items, b.slots.items) |x, y| if (!std.meta.eql(x, y)) return false;
+        for (a.computed.items, b.computed.items) |x, y| if (!std.meta.eql(x, y)) return false;
         return true;
     }
 
@@ -223,6 +276,71 @@ const State = struct {
         while (i < state.slots.items.len) {
             if (state.slots.items[i].value.isFrom(value)) _ = state.slots.swapRemove(i) else i += 1;
         }
+        i = 0;
+        while (i < state.computed.items.len) {
+            const computed = &state.computed.items[i];
+            if (computed.value.isFrom(value) or computed.address.uses(value)) _ = state.computed.swapRemove(i) else i += 1;
+        }
+    }
+
+    /// Whether a register or a slot has this value.
+    fn has(state: *const State, value: Value) bool {
+        for ([_]*const [16]Reg{ &state.regs, &state.new_regs }) |regs| for (regs) |reg| {
+            if (std.meta.eql(reg.value, value) or std.meta.eql(reg.whole, value)) return true;
+        };
+        for (state.slots.items) |slot| if (std.meta.eql(slot.value, value)) return true;
+        return false;
+    }
+
+    /// Forgets the addresses that nothing holds.
+    fn dropComputed(state: *State) void {
+        var i: usize = 0;
+        while (i < state.computed.items.len) {
+            if (state.has(state.computed.items[i].value)) i += 1 else _ = state.computed.swapRemove(i);
+        }
+    }
+
+    /// The parts of an address in the old or in the new code. `off` is that of the symbol.
+    fn addressOf(state: *const State, regs: *const [16]Reg, mem: Instruction.Memory, off: i32) ?Address {
+        const sib = switch (mem) {
+            .sib => |sib| sib,
+            else => return null,
+        };
+        var address: Address = .{ .disp = @bitCast(@as(i64, sib.disp) + off) };
+        switch (sib.base) {
+            .none => {},
+            .reg => |reg| if (!state.addTo(&address, regs, reg, 1)) return null,
+            else => {
+                address.base = sib.base;
+                if (sib.base == .frame) address.frame = frameOf(regs) orelse return null;
+            },
+        }
+        if (sib.scale_index.scale != 0 and !state.addTo(&address, regs, sib.scale_index.index, sib.scale_index.scale)) return null;
+        return address;
+    }
+
+    fn frameOf(regs: *const [16]Reg) ?[2]Value {
+        const values: [2]Value = .{ regs[Register.rsp.id()].whole, regs[Register.rbp.id()].whole };
+        for (values) |value| if (value.kind == .unknown) return null;
+        return values;
+    }
+
+    fn addTo(state: *const State, address: *Address, regs: *const [16]Reg, reg: Register, factor: u64) bool {
+        if (reg.class() != .general_purpose or regBytes(reg) != 8) return false;
+        const value = regs[regId(.{ .reg = reg }).?].whole;
+        if (value.kind == .unknown) return false;
+        for (state.computed.items) |*computed| if (std.meta.eql(computed.value, value)) {
+            const parts = &computed.address;
+            if (parts.base != .none) {
+                if (address.base != .none or factor != 1) break;
+                address.base = parts.base;
+                address.frame = parts.frame;
+            }
+            for (parts.terms) |term| if (term.factor != 0 and !address.add(term.value, term.factor *% factor)) return false;
+            address.disp +%= parts.disp *% factor;
+            return true;
+        };
+        return address.add(value, factor);
     }
 
     /// The new code wrote the same `size` low bytes to a register as the old code. 8 if none are left as they were.
@@ -256,6 +374,27 @@ const State = struct {
             if (state.same[reg] == 8) state.new_regs[reg].whole = value;
         }
         return state.regs[reg].whole;
+    }
+
+    /// Finds names for the registers that a memory operand depends on.
+    fn nameAddress(state: *State, inst: Index, old: Instruction) void {
+        for (old.ops) |op| switch (op) {
+            .mem => |mem| {
+                switch (mem.base()) {
+                    .reg => |reg| if (regId(.{ .reg = reg })) |id| {
+                        _ = state.nameWhole(id, inst);
+                    },
+                    .frame => for ([_]Register{ .rsp, .rbp }) |reg| {
+                        _ = state.nameWhole(@intCast(reg.id()), inst);
+                    },
+                    else => {},
+                }
+                if (mem.scaleIndex()) |si| if (regId(.{ .reg = si.index })) |id| {
+                    _ = state.nameWhole(id, inst);
+                };
+            },
+            else => {},
+        };
     }
 
     /// Writes the low `size` bytes of `source` to a register of `dest_size` bytes.
@@ -520,13 +659,24 @@ fn isThreadLocal(check: *const SlotCheck, op: Operand) bool {
     };
 }
 
-fn lowered(check: *SlotCheck, lower: *Lower, index: Index) Error![]const Instruction {
-    return if (lower.lowerMir(index)) |result| result.insts else |_| check.fail(index, "can not lower");
+const Lowered = struct {
+    insts: []const Instruction,
+    relocs: []const Lower.Reloc,
+
+    /// What is added to the address of the symbol in an operand. It is not in the instruction.
+    fn offsetOf(code: Lowered, inst: usize, op: usize) i32 {
+        for (code.relocs) |reloc| if (reloc.lowered_inst_index == inst and reloc.op_index == op) return reloc.off;
+        return 0;
+    }
+};
+
+fn lowered(check: *SlotCheck, lower: *Lower, index: Index) Error!Lowered {
+    return if (lower.lowerMir(index)) |result| .{ .insts = result.insts, .relocs = result.relocs } else |_| check.fail(index, "can not lower");
 }
 
 fn findAddressed(check: *SlotCheck) Error!void {
     for (0..check.before.instructions.len) |index| {
-        for (try check.lowered(check.lower_before, @intCast(index))) |inst| {
+        for ((try check.lowered(check.lower_before, @intCast(index))).insts) |inst| {
             const is_address = inst.encoding.mnemonic == .lea;
             for (inst.ops) |op| if (check.slotOf(op)) |mem| {
                 if (is_address or mem.frame != 0 and mem.frame < bits.FrameIndex.named_count) try check.addressed.put(check.arena, mem.frame, {});
@@ -614,8 +764,12 @@ fn setEdge(check: *SlotCheck, edge: Edge, state: State) Error!bool {
     var slots: std.ArrayList(Slot) = if (gop.found_existing) gop.value_ptr.slots else .empty;
     slots.clearRetainingCapacity();
     try slots.appendSlice(check.arena, state.slots.items);
+    var computed: std.ArrayList(Computed) = if (gop.found_existing) gop.value_ptr.computed else .empty;
+    computed.clearRetainingCapacity();
+    try computed.appendSlice(check.arena, state.computed.items);
     gop.value_ptr.* = state;
     gop.value_ptr.slots = slots;
+    gop.value_ptr.computed = computed;
     return true;
 }
 
@@ -720,6 +874,19 @@ fn join(check: *SlotCheck, label: Index, preds: []const Index) Error!?State {
             return std.mem.order(u32, &a.value.key(), &b.value.key()) == .lt;
         }
     }.lessThan);
+    next: for (states.items[0].computed.items) |computed| {
+        for (states.items[1..]) |s| {
+            for (s.computed.items) |other| {
+                if (std.meta.eql(computed, other)) break;
+            } else continue :next;
+        }
+        // The names from this label are for other values now.
+        if (computed.value.kind == .phi and computed.value.inst == label) continue;
+        for (computed.address.terms) |term| if (term.factor != 0 and term.value.kind == .phi and term.value.inst == label) continue :next;
+        for (computed.address.frame) |reg| if (reg.kind == .phi and reg.inst == label) continue :next;
+        try result.computed.append(check.temp(), computed);
+    }
+    result.dropComputed();
     return result;
 }
 
@@ -766,6 +933,14 @@ fn kindOf(inst: Instruction) Kind {
     return .anything;
 }
 
+/// Whether the instruction changes rsp without naming it. A call puts it back.
+fn movesStack(inst: Instruction) bool {
+    return switch (inst.encoding.mnemonic) {
+        .push, .pop => true,
+        else => false,
+    };
+}
+
 fn regId(op: Operand) ?u4 {
     const reg = switch (op) {
         .reg => |reg| reg,
@@ -787,8 +962,10 @@ fn regBytes(reg: Register) u8 {
     };
 }
 
-fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction) Error!void {
+/// `symbol_off` is the offset of the symbol in the second operand.
+fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction, symbol_off: i32) Error!void {
     const kind = kindOf(inst);
+    if (movesStack(inst)) state.define(@intCast(Register.rsp.id()), index);
     switch (kind) {
         .nothing, .reads => return,
         .call => {
@@ -890,6 +1067,11 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction) Error
             return;
         };
     }
+    // Before the register has its new value, as the address can use the old one.
+    const address = if (mnemonic == .lea and dest_size == 8 and !check.isThreadLocal(inst.ops[1]))
+        state.addressOf(&state.regs, inst.ops[1].mem, symbol_off)
+    else
+        null;
     if (mnemonic == .movsx or mnemonic == .movsxd) if (check.slotOf(inst.ops[1])) |mem| if (mem.size > 0 and mem.size <= 4 and !check.addressed.contains(mem.frame)) {
         const size: u8 = @intCast(mem.size);
         state.unify(mem.frame, mem.off);
@@ -908,6 +1090,10 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction) Error
         }
     };
     state.define(id, index);
+    if (address) |parts| if (!parts.uses(state.regs[id].value)) {
+        if (state.computed.items.len >= 32) state.dropComputed();
+        try state.computed.append(check.temp(), .{ .value = state.regs[id].value, .address = parts });
+    };
     if (dest_size >= 4) switch (mnemonic) {
         .movzx => state.regs[id].zero_from = operandBytes(inst.ops[1]),
         .mov, .lea, .add, .sub, .@"and", .@"or", .xor, .movd, .vmovd => state.regs[id].zero_from = dest_size,
@@ -923,8 +1109,10 @@ fn writtenByCall(check: *const SlotCheck, index: Index) u16 {
 
 /// Goes over an instruction in the old and in the new code, with the state in front of it.
 fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!void {
-    const before = try check.lowered(check.lower_before, index);
-    const after = try check.lowered(check.lower_after, index);
+    const code_before = try check.lowered(check.lower_before, index);
+    const code_after = try check.lowered(check.lower_after, index);
+    const before = code_before.insts;
+    const after = code_after.insts;
     state.compare();
 
     if (verify) try check.verifyMir(index, before.len);
@@ -933,20 +1121,27 @@ fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!
         if (verify) try check.verifyMissing(index, old);
         check.is_kept = false;
         for (old.ops) |op| if (check.slotOf(op)) |mem| try state.spread(check.temp(), mem);
-        try check.step(index, state, old);
+        state.nameAddress(index, old);
+        try check.step(index, state, old, code_before.offsetOf(0, 1));
         if (!check.is_kept) if (regId(old.ops[0])) |id| {
             state.same[id] = 0;
         };
         if (flagsOf(old).writes != .none) state.same_flags = false;
     } else if (before.len == 1 and after.len == 1 and isExtendingLoad(before[0], after[0]) and !check.isThreadLocal(before[0].ops[1])) {
         for (before[0].ops) |op| if (check.slotOf(op)) |mem| try state.spread(check.temp(), mem);
-        if (verify) try check.verifyLoad(index, state, before[0].ops[1], after[0].ops[1]);
-        try check.stepExtendingLoad(index, state, before[0], after[0]);
+        if (verify) try check.verifyLoad(index, state, before[0].ops[1], after[0].ops[1], code_before.offsetOf(0, 1), code_after.offsetOf(0, 1));
+        try check.stepExtendingLoad(index, state, before[0], after[0], code_before.offsetOf(0, 1));
     } else {
         if (before.len != after.len) return check.fail(index, "another number of instructions");
-        for (before, after) |old, new| {
+        for (before, after, 0..) |old, new, i| {
             for (old.ops) |op| if (check.slotOf(op)) |mem| try state.spread(check.temp(), mem);
-            if (verify) try check.verifyReads(index, state, old, new);
+            state.nameAddress(index, old);
+            state.nameAddress(index, new);
+            if (verify) {
+                try check.verifyReads(index, state, old, new);
+                for (old.ops, new.ops, 0..) |old_op, new_op, op| if (old_op == .mem and new_op == .mem)
+                    try check.verifyMem(index, state, old_op, new_op, code_before.offsetOf(i, op), code_after.offsetOf(i, op));
+            }
             for (old.ops) |op| if (check.isThreadLocal(op)) {
                 // Becomes more instructions and maybe a call when it is emitted.
                 for (0..16) |id| {
@@ -955,7 +1150,7 @@ fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!
                     state.new_regs[id] = .{ .value = state.regs[id].value, .size = state.same[id] };
                 }
             };
-            try check.step(index, state, old);
+            try check.step(index, state, old, code_before.offsetOf(i, 1));
             stepNew(state, new, check.writtenByCall(index));
         }
     }
@@ -991,11 +1186,11 @@ fn isExtendingLoad(old: Instruction, new: Instruction) bool {
 
 /// Another register can have the result in the new code, and the one from the old code is not written there.
 /// An extension of the result in the old code gets the same name as this.
-fn stepExtendingLoad(check: *SlotCheck, index: Index, state: *State, old: Instruction, new: Instruction) Error!void {
+fn stepExtendingLoad(check: *SlotCheck, index: Index, state: *State, old: Instruction, new: Instruction, symbol_off: i32) Error!void {
     const old_id = regId(old.ops[0]).?;
     const new_id = regId(new.ops[0]).?;
     check.is_kept = false;
-    try check.step(index, state, old);
+    try check.step(index, state, old, symbol_off);
     if (!check.is_kept) state.same[old_id] = 0;
 
     _ = state.nameWhole(old_id, index);
@@ -1017,6 +1212,7 @@ fn stepExtendingLoad(check: *SlotCheck, index: Index, state: *State, old: Instru
 fn stepNew(state: *State, inst: Instruction, written_by_call: u16) void {
     const flags = flagsOf(inst);
     if (flags.writes == .all) state.same_flags = true;
+    if (movesStack(inst)) state.wrote(@intCast(Register.rsp.id()), 8);
     const rax: u4 = @intCast(Register.rax.id());
     const rdx: u4 = @intCast(Register.rdx.id());
     switch (kindOf(inst)) {
@@ -1203,14 +1399,16 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
                     else => if (old_reg.class() == .gphi) 2 else regBytes(old_reg),
                 });
             },
-            .mem => |old_mem| switch (new_op) {
-                .mem => |new_mem| if (is_written or kind == .anything or kind == .call) {
+            .mem => switch (new_op) {
+                // `verifyMem` compares them if they are not slots.
+                .mem => {
                     const old_slot = check.slotOf(old_op);
                     const new_slot = check.slotOf(new_op);
-                    if (old_slot != null and new_slot != null and !std.meta.eql(old_slot, new_slot))
-                        return check.fail(index, "a write to another slot");
-                    try check.verifyMem(index, state, old_mem, new_mem);
-                } else try check.verifyLoad(index, state, old_op, new_op),
+                    if (old_slot != null and new_slot != null and !std.meta.eql(old_slot, new_slot)) {
+                        if (is_written or kind == .anything or kind == .call) return check.fail(index, "a write to another slot");
+                        try check.verifySlots(index, state, old_slot.?, new_slot.?);
+                    }
+                },
                 .reg => |new_reg| {
                     const mem = check.slotOf(old_op) orelse return check.fail(index, "a register instead of memory that is not a slot");
                     if (new_reg.class() != .general_purpose or regBytes(new_reg) != mem.size) return check.fail(index, "a register of another size");
@@ -1224,11 +1422,11 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
 }
 
 /// Checks that an operand in memory which is only read has the same bytes as before.
-fn verifyLoad(check: *SlotCheck, index: Index, state: *const State, old: Operand, new: Operand) Error!void {
+fn verifyLoad(check: *SlotCheck, index: Index, state: *const State, old: Operand, new: Operand, old_off: i32, new_off: i32) Error!void {
     if (check.slotOf(old)) |old_slot| if (check.slotOf(new)) |new_slot| {
         if (!std.meta.eql(old_slot, new_slot)) return check.verifySlots(index, state, old_slot, new_slot);
     };
-    try check.verifyMem(index, state, old.mem, new.mem);
+    try check.verifyMem(index, state, old, new, old_off, new_off);
 }
 
 /// Checks that a read of `new` gets the same bytes as one of `old` did.
@@ -1248,14 +1446,25 @@ fn verifySlots(check: *SlotCheck, index: Index, state: *const State, old: Mem, n
     return check.fail(index, "another slot with another value");
 }
 
-fn verifyMem(check: *SlotCheck, index: Index, state: *const State, old: Instruction.Memory, new: Instruction.Memory) Error!void {
+/// Checks that both operands are the same memory. `verifySlots` did so for two different slots.
+fn verifyMem(check: *SlotCheck, index: Index, state: *const State, old_op: Operand, new_op: Operand, old_off: i32, new_off: i32) Error!void {
+    if (check.slotOf(old_op)) |old_slot| if (check.slotOf(new_op)) |new_slot| {
+        if (!std.meta.eql(old_slot, new_slot)) return;
+    };
+    const old = old_op.mem;
+    const new = new_op.mem;
     if (std.meta.activeTag(old) != std.meta.activeTag(new)) return check.fail(index, "another kind of address");
     const old_sib = switch (old) {
         .sib => |sib| sib,
         else => return if (!std.meta.eql(old, new)) check.fail(index, "another address"),
     };
     const new_sib = new.sib;
-    if (old_sib.ptr_size != new_sib.ptr_size or old_sib.disp != new_sib.disp or old_sib.scale_index.scale != new_sib.scale_index.scale or
+    if (old_sib.ptr_size != new_sib.ptr_size) return check.fail(index, "memory of another size");
+    if (state.addressOf(&state.regs, old, old_off)) |old_address| if (state.addressOf(&state.new_regs, new, new_off)) |new_address| {
+        if (std.meta.eql(old_address, new_address)) return;
+    };
+    // The registers can have no name in common and still be the same.
+    if (old_sib.disp != new_sib.disp or old_off != new_off or old_sib.scale_index.scale != new_sib.scale_index.scale or
         std.meta.activeTag(old_sib.base) != std.meta.activeTag(new_sib.base)) return check.fail(index, "another address");
     switch (old_sib.base) {
         .reg => |reg| try check.verifyAddressReg(index, state, reg, new_sib.base.reg),
@@ -1355,7 +1564,7 @@ fn findUses(check: *SlotCheck) Error!void {
             },
             else => {},
         }
-        for (try check.lowered(check.lower_after, @intCast(index))) |inst| for (inst.ops, 0..) |inst_op, i| {
+        for ((try check.lowered(check.lower_after, @intCast(index))).insts) |inst| for (inst.ops, 0..) |inst_op, i| {
             const mem = check.slotOf(inst_op) orelse continue;
             const name = @tagName(inst.encoding.mnemonic);
             const writes = i == 0 and inst.prefix == .none and kindOf(inst) == .writes_first and mem.size > 0;
@@ -1409,7 +1618,10 @@ const Lower = @import("Lower.zig");
 const Mir = @import("Mir.zig");
 const Slots = @import("Slots.zig");
 const std = @import("std");
-const print = std.debug.print;
+/// The tests expect errors.
+const print = if (@import("builtin").is_test) ignore else std.debug.print;
+
+fn ignore(comptime _: []const u8, _: anytype) void {}
 
 const Test = struct {
     insts: std.MultiArrayList(Mir.Inst) = .empty,
@@ -1422,11 +1634,15 @@ const Test = struct {
     const Line = union(enum) {
         load: struct { Register, bits.Memory },
         store: struct { bits.Memory, Register },
+        /// Stores this number.
+        fill: struct { bits.Memory, u32 },
         load_extended: struct { Mir.Inst.Tag, Register, bits.Memory },
         extend: struct { Mir.Inst.Tag, Register, Register },
-        load_address: struct { Register, bits.Memory },
+        lea: struct { Register, bits.Memory },
         move: struct { Register, Register },
         number: struct { Mir.Inst.Tag, Register, u32 },
+        push: Register,
+        pop: Register,
         /// Goes to this line if a flag is set, or always.
         jump: struct { Mir.Inst.Fixes, Index },
         call,
@@ -1441,11 +1657,19 @@ const Test = struct {
         for (lines) |line| try code.insts.append(gpa, switch (line) {
             .load => |x| .{ .tag = .mov, .ops = .rm, .data = .{ .rx = .{ .r1 = x[0], .payload = try code.add(x[1]) } } },
             .store => |x| .{ .tag = .mov, .ops = .mr, .data = .{ .rx = .{ .r1 = x[1], .payload = try code.add(x[0]) } } },
+            .fill => |x| fill: {
+                const payload: u32 = @intCast(code.extra.items.len);
+                try code.extra.append(gpa, x[1]);
+                _ = try code.add(x[0]);
+                break :fill .{ .tag = .mov, .ops = .mi_u, .data = .{ .x = .{ .payload = payload } } };
+            },
             .load_extended => |x| .{ .tag = x[0], .ops = .rm, .data = .{ .rx = .{ .fixes = extensionFixes(x[0], byteSize(x[2])), .r1 = x[1], .payload = try code.add(x[2]) } } },
             .extend => |x| .{ .tag = x[0], .ops = .rr, .data = .{ .rr = .{ .fixes = extensionFixes(x[0], Slots.byteSize(x[2].size())), .r1 = x[1], .r2 = x[2] } } },
-            .load_address => |x| .{ .tag = .lea, .ops = .rm, .data = .{ .rx = .{ .r1 = x[0], .payload = try code.add(x[1]) } } },
+            .lea => |x| .{ .tag = .lea, .ops = .rm, .data = .{ .rx = .{ .r1 = x[0], .payload = try code.add(x[1]) } } },
             .move => |x| .{ .tag = .mov, .ops = .rr, .data = .{ .rr = .{ .r1 = x[0], .r2 = x[1] } } },
             .number => |x| .{ .tag = x[0], .ops = .ri_u, .data = .{ .ri = .{ .r1 = x[1], .i = x[2] } } },
+            .push => |reg| .{ .tag = .push, .ops = .r, .data = .{ .r = .{ .r1 = reg } } },
+            .pop => |reg| .{ .tag = .pop, .ops = .r, .data = .{ .r = .{ .r1 = reg } } },
             .jump => |x| .{ .tag = .j, .ops = .inst, .data = .{ .inst = .{ .fixes = x[0], .inst = x[1] } } },
             .call => .{ .tag = .call, .ops = .r, .data = .{ .r = .{ .r1 = .r12 } } },
             .variable => |reg| .{ .tag = .pseudo, .ops = .pseudo_dbg_var_ro, .data = .{ .ro = .{ .reg = reg, .off = 0 } } },
@@ -1489,6 +1713,14 @@ const Test = struct {
 
     fn at(base: bits.Memory.Base, disp: i32, size: bits.Memory.Size) bits.Memory {
         return .{ .base = base, .mod = .{ .rm = .{ .size = size, .disp = disp } } };
+    }
+
+    fn qword(base: bits.Memory.Base, disp: i32) bits.Memory {
+        return at(base, disp, .qword);
+    }
+
+    fn indexed(base: bits.Memory.Base, disp: i32, index: Register, scale: bits.Memory.Scale) bits.Memory {
+        return .{ .base = base, .mod = .{ .rm = .{ .size = .qword, .index = index, .scale = scale, .disp = disp } } };
     }
 
     fn callsOf(lines: []const Line) ![]DeadMoves.Call {
@@ -1540,7 +1772,7 @@ const extensions = struct {
     const signed: Test.Line = .{ .extend = .{ .movsx, .eax, .cx } };
     const merged: Test.Line = .{ .load_extended = .{ .movsx, .eax, at(rbx, 8, .word) } };
     const store: Test.Line = .{ .store = .{ at(rbx, 0, .dword), .ecx } };
-    const get_address: Test.Line = .{ .load_address = .{ .rdx, at(slot, 8, .qword) } };
+    const get_address: Test.Line = .{ .lea = .{ .rdx, at(slot, 8, .qword) } };
 
     const load_dx: Test.Line = .{ .load = .{ .dx, at(rbx, 8, .word) } };
     const paths = [_]Test.Line{
@@ -1624,5 +1856,158 @@ test "loads are merged with extensions if nothing else reads them" {
         const name, _, const expected, const before, _ = case;
         errdefer std.debug.print("{s}\n", .{name});
         try std.testing.expectEqual(expected, try Test.extensionsAfterPass(before));
+    }
+}
+
+test "an address that is part of the instruction instead of a `lea`" {
+    const at = Test.qword;
+    const indexed = Test.indexed;
+    const rbx: bits.Memory.Base = .{ .reg = .rbx };
+    const rcx: bits.Memory.Base = .{ .reg = .rcx };
+    const rsp: bits.Memory.Base = .{ .reg = .rsp };
+    const slot: bits.Memory.Base = .{ .frame = Test.slot };
+    const other_slot: bits.Memory.Base = .{ .frame = Test.other_slot };
+    const symbol: bits.Memory.Base = .{ .uav = .{ .val = @fromBackingInt(500), .orig_ty = @fromBackingInt(501) } };
+    const other_symbol: bits.Memory.Base = .{ .uav = .{ .val = @fromBackingInt(502), .orig_ty = @fromBackingInt(501) } };
+    const lea: Test.Line = .{ .lea = .{ .rcx, at(rbx, 8) } };
+    const load: Test.Line = .{ .load = .{ .rax, at(rcx, 16) } };
+    const folded: Test.Line = .{ .load = .{ .rax, at(rbx, 24) } };
+
+    const narrow: bits.Memory = .{ .base = rbx, .mod = .{ .rm = .{ .size = .dword, .disp = 24 } } };
+
+    const Case = struct { []const u8, bool, []const Test.Line, []const Test.Line };
+    for ([_]Case{
+        .{ "base and offset", true, &.{ lea, load, .ret }, &.{ .dead, folded, .ret } },
+        .{ "another offset", false, &.{ lea, load, .ret }, &.{ .dead, .{ .load = .{ .rax, at(rbx, 16) } }, .ret } },
+        .{ "another size", false, &.{ lea, .{ .fill = .{ at(rcx, 16), 1 } }, .ret }, &.{ .dead, .{ .fill = .{ narrow, 1 } }, .ret } },
+        .{ "a number", true, &.{ lea, .{ .fill = .{ at(rcx, 16), 1 } }, .ret }, &.{ .dead, .{ .fill = .{ at(rbx, 24), 1 } }, .ret } },
+        .{ "two uses", true, &.{ lea, load, .{ .store = .{ at(rcx, 0), .rax } }, .ret }, &.{ .dead, folded, .{ .store = .{ at(rbx, 8), .rax } }, .ret } },
+        .{ "a use that is left", false, &.{ lea, load, .{ .store = .{ at(rcx, 0), .rax } }, .ret }, &.{ .dead, folded, .{ .store = .{ at(rcx, 0), .rax } }, .ret } },
+        .{ "a copy of the address", true, &.{ lea, .{ .move = .{ .rdx, .rcx } }, .{ .load = .{ .rax, at(.{ .reg = .rdx }, 16) } }, .ret }, &.{ .dead, .dead, folded, .ret } },
+        .{ "two after each other", true, &.{ lea, .{ .lea = .{ .rdx, at(rcx, 8) } }, .{ .load = .{ .rax, at(.{ .reg = .rdx }, 8) } }, .ret }, &.{ .dead, .dead, folded, .ret } },
+        .{
+            "the index",
+            true,
+            &.{ .{ .lea = .{ .rcx, indexed(rbx, 8, .rdx, .@"4") } }, load, .ret },
+            &.{ .dead, .{ .load = .{ .rax, indexed(rbx, 24, .rdx, .@"4") } }, .ret },
+        },
+        .{
+            "another scale",
+            false,
+            &.{ .{ .lea = .{ .rcx, indexed(rbx, 8, .rdx, .@"4") } }, load, .ret },
+            &.{ .dead, .{ .load = .{ .rax, indexed(rbx, 24, .rdx, .@"2") } }, .ret },
+        },
+        .{
+            "the index of the use",
+            true,
+            &.{ lea, .{ .load = .{ .rax, indexed(rcx, 16, .rdx, .@"8") } }, .ret },
+            &.{ .dead, .{ .load = .{ .rax, indexed(rbx, 24, .rdx, .@"8") } }, .ret },
+        },
+        .{
+            "one index of two",
+            false,
+            &.{ .{ .lea = .{ .rcx, indexed(rbx, 8, .rsi, .@"1") } }, .{ .load = .{ .rax, indexed(rcx, 16, .rdx, .@"8") } }, .ret },
+            &.{ .dead, .{ .load = .{ .rax, indexed(rbx, 24, .rdx, .@"8") } }, .ret },
+        },
+        .{
+            "a scaled address",
+            true,
+            &.{ lea, .{ .load = .{ .rax, indexed(.{ .reg = .rdx }, 0, .rcx, .@"2") } }, .ret },
+            &.{ .dead, .{ .load = .{ .rax, indexed(.{ .reg = .rdx }, 16, .rbx, .@"2") } }, .ret },
+        },
+        .{
+            "the scale only for the base",
+            false,
+            &.{ lea, .{ .load = .{ .rax, indexed(.{ .reg = .rdx }, 0, .rcx, .@"2") } }, .ret },
+            &.{ .dead, .{ .load = .{ .rax, indexed(.{ .reg = .rdx }, 8, .rbx, .@"2") } }, .ret },
+        },
+        .{
+            "the scale only for the offset",
+            false,
+            &.{ lea, .{ .load = .{ .rax, indexed(.{ .reg = .rdx }, 0, .rcx, .@"2") } }, .ret },
+            &.{ .dead, .{ .load = .{ .rax, indexed(.{ .reg = .rdx }, 16, .rbx, .@"1") } }, .ret },
+        },
+        .{
+            "an offset that wraps around",
+            false,
+            &.{ .{ .lea = .{ .rcx, at(rbx, std.math.maxInt(i32)) } }, load, .ret },
+            &.{ .dead, .{ .load = .{ .rax, at(rbx, std.math.minInt(i32) + 15) } }, .ret },
+        },
+        .{ "an address of 32 bits", false, &.{ .{ .lea = .{ .ecx, at(rbx, 8) } }, load, .ret }, &.{ .dead, folded, .ret } },
+
+        .{ "a new base", false, &.{ lea, .{ .number = .{ .mov, .ebx, 1 } }, load, .ret }, &.{ .dead, .{ .number = .{ .mov, .ebx, 1 } }, folded, .ret } },
+        .{ "a new low byte of the base", false, &.{ lea, .{ .number = .{ .mov, .bl, 1 } }, load, .ret }, &.{ .dead, .{ .number = .{ .mov, .bl, 1 } }, folded, .ret } },
+        .{
+            "a new index",
+            false,
+            &.{ .{ .lea = .{ .rcx, indexed(rbx, 8, .rdx, .@"4") } }, .{ .number = .{ .add, .rdx, 1 } }, load, .ret },
+            &.{ .dead, .{ .number = .{ .add, .rdx, 1 } }, .{ .load = .{ .rax, indexed(rbx, 24, .rdx, .@"4") } }, .ret },
+        },
+        .{ "a base that a call writes", false, &.{ .{ .lea = .{ .r13, at(rcx, 8) } }, .call, .{ .load = .{ .rax, at(.{ .reg = .r13 }, 0) } }, .ret }, &.{ .dead, .call, .{ .load = .{ .rax, at(rcx, 8) } }, .ret } },
+        .{ "a base that is made from itself", false, &.{ .{ .lea = .{ .rbx, at(rbx, 8) } }, .{ .load = .{ .rax, at(rbx, 16) } }, .ret }, &.{ .{ .lea = .{ .rbx, at(rbx, 8) } }, folded, .ret } },
+
+        .{ "an argument of a call", false, &.{ .{ .lea = .{ .rdi, at(rbx, 8) } }, .{ .load = .{ .rax, at(.{ .reg = .rdi }, 16) } }, .call, .ret }, &.{ .dead, folded, .call, .ret } },
+        .{ "the result", false, &.{ .{ .lea = .{ .rax, at(rbx, 8) } }, .{ .store = .{ at(.{ .reg = .rax }, 16), .rdx } }, .ret }, &.{ .dead, .{ .store = .{ at(rbx, 24), .rdx } }, .ret } },
+        .{ "a variable", false, &.{ .{ .variable = .rcx }, lea, load, .ret }, &.{ .{ .variable = .rcx }, .dead, folded, .ret } },
+        .{ "a variable whose `lea` stays", true, &.{ .{ .variable = .rcx }, lea, load, .ret }, &.{ .{ .variable = .rcx }, lea, folded, .ret } },
+
+        .{ "a use behind a jump", false, &.{ lea, .{ .jump = .{ ._z, 3 } }, load, load, .ret }, &.{ .dead, .{ .jump = .{ ._z, 3 } }, folded, load, .ret } },
+        .{ "all uses behind a jump", true, &.{ lea, .{ .jump = .{ ._z, 3 } }, load, load, .ret }, &.{ .dead, .{ .jump = .{ ._z, 3 } }, folded, folded, .ret } },
+        .{
+            "another address on one path",
+            false,
+            &.{ lea, .{ .jump = .{ ._z, 3 } }, .{ .lea = .{ .rcx, at(rbx, 0) } }, load, .ret },
+            &.{ .dead, .{ .jump = .{ ._z, 3 } }, .{ .lea = .{ .rcx, at(rbx, 0) } }, folded, .ret },
+        },
+        .{
+            "a base that a loop changes",
+            false,
+            &.{ lea, load, .{ .number = .{ .add, .rbx, 8 } }, .{ .jump = .{ ._z, 1 } }, .ret },
+            &.{ .dead, folded, .{ .number = .{ .add, .rbx, 8 } }, .{ .jump = .{ ._z, 1 } }, .ret },
+        },
+        .{
+            "a loop that computes the address again",
+            true,
+            &.{ lea, load, .{ .number = .{ .add, .rbx, 8 } }, .{ .jump = .{ ._z, 0 } }, .ret },
+            &.{ .dead, folded, .{ .number = .{ .add, .rbx, 8 } }, .{ .jump = .{ ._z, 0 } }, .ret },
+        },
+
+        .{ "rsp behind a push", false, &.{ .{ .lea = .{ .rcx, at(rsp, 8) } }, .{ .push = .rdx }, load, .ret }, &.{ .dead, .{ .push = .rdx }, .{ .load = .{ .rax, at(rsp, 24) } }, .ret } },
+        .{ "rsp behind a pop", false, &.{ .{ .lea = .{ .rcx, at(rsp, 8) } }, .{ .pop = .rdx }, load, .ret }, &.{ .dead, .{ .pop = .rdx }, .{ .load = .{ .rax, at(rsp, 24) } }, .ret } },
+        .{ "rsp behind a change of the frame", false, &.{ .{ .lea = .{ .rcx, at(rsp, 8) } }, .{ .number = .{ .sub, .rsp, 16 } }, load, .ret }, &.{ .dead, .{ .number = .{ .sub, .rsp, 16 } }, .{ .load = .{ .rax, at(rsp, 24) } }, .ret } },
+        .{ "a slot", true, &.{ .{ .lea = .{ .rcx, at(slot, 8) } }, load, .ret }, &.{ .dead, .{ .load = .{ .rax, at(slot, 24) } }, .ret } },
+        .{ "a slot behind a push", false, &.{ .{ .lea = .{ .rcx, at(slot, 8) } }, .{ .push = .rdx }, load, .ret }, &.{ .dead, .{ .push = .rdx }, .{ .load = .{ .rax, at(slot, 24) } }, .ret } },
+        .{ "a slot behind a pop", false, &.{ .{ .lea = .{ .rcx, at(slot, 8) } }, .{ .pop = .rdx }, load, .ret }, &.{ .dead, .{ .pop = .rdx }, .{ .load = .{ .rax, at(slot, 24) } }, .ret } },
+        .{ "a slot behind a change of the frame", false, &.{ .{ .lea = .{ .rcx, at(slot, 8) } }, .{ .number = .{ .sub, .rsp, 16 } }, load, .ret }, &.{ .dead, .{ .number = .{ .sub, .rsp, 16 } }, .{ .load = .{ .rax, at(slot, 24) } }, .ret } },
+        .{ "another slot", false, &.{ .{ .lea = .{ .rcx, at(slot, 8) } }, load, .ret }, &.{ .dead, .{ .load = .{ .rax, at(other_slot, 24) } }, .ret } },
+
+        .{
+            "a store to a slot that a pointer reads",
+            false,
+            &.{ .{ .lea = .{ .rdi, at(slot, 0) } }, .{ .lea = .{ .rcx, at(slot, 0) } }, .{ .store = .{ at(rcx, 0), .rdx } }, .call, .ret },
+            &.{ .{ .lea = .{ .rdi, at(slot, 0) } }, .dead, .dead, .call, .ret },
+        },
+        .{
+            "a slot that changed through a pointer",
+            false,
+            &.{ .{ .lea = .{ .rcx, at(slot, 0) } }, .{ .lea = .{ .rsi, at(slot, 0) } }, .{ .store = .{ at(rcx, 0), .rdx } }, .{ .store = .{ at(.{ .reg = .rsi }, 0), .rbx } }, .{ .load = .{ .rax, at(rcx, 0) } }, .ret },
+            &.{ .dead, .{ .lea = .{ .rsi, at(slot, 0) } }, .{ .store = .{ at(slot, 0), .rdx } }, .{ .store = .{ at(.{ .reg = .rsi }, 0), .rbx } }, .{ .move = .{ .rax, .rdx } }, .ret },
+        },
+        .{
+            "a slot that is loaded again",
+            true,
+            &.{ .{ .lea = .{ .rcx, at(slot, 0) } }, .{ .lea = .{ .rsi, at(slot, 0) } }, .{ .store = .{ at(rcx, 0), .rdx } }, .{ .store = .{ at(.{ .reg = .rsi }, 0), .rbx } }, .{ .load = .{ .rax, at(rcx, 0) } }, .ret },
+            &.{ .dead, .{ .lea = .{ .rsi, at(slot, 0) } }, .{ .store = .{ at(slot, 0), .rdx } }, .{ .store = .{ at(.{ .reg = .rsi }, 0), .rbx } }, .{ .load = .{ .rax, at(slot, 0) } }, .ret },
+        },
+
+        .{ "a symbol", true, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, load, .ret }, &.{ .dead, .{ .load = .{ .rax, at(symbol, 24) } }, .ret } },
+        .{ "another offset of a symbol", false, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, load, .ret }, &.{ .dead, .{ .load = .{ .rax, at(symbol, 16) } }, .ret } },
+        .{ "another symbol", false, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, load, .ret }, &.{ .dead, .{ .load = .{ .rax, at(other_symbol, 24) } }, .ret } },
+        .{ "another offset without a `lea`", false, &.{ .{ .load = .{ .rax, at(symbol, 8) } }, .ret }, &.{ .{ .load = .{ .rax, at(symbol, 16) } }, .ret } },
+        .{ "a symbol and an index", true, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .load = .{ .rax, indexed(rcx, 16, .rdx, .@"8") } }, .ret }, &.{ .dead, .{ .load = .{ .rax, indexed(symbol, 24, .rdx, .@"8") } }, .ret } },
+    }) |case| {
+        const name, const is_right, const before, const after = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        if (is_right) try Test.check(before, after) else try std.testing.expectError(error.SlotCheckFailed, Test.check(before, after));
     }
 }

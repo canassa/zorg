@@ -365,3 +365,81 @@ test "checks after conditions" {
     try expectEqual(8 + 5 + 2, Conditions.optional(8));
     try expectEqual(3 + 40 + 6, Conditions.states(&.{ 3, 4, 100, 5, 6 }));
 }
+
+/// None of these sums needs its check.
+const Sums = struct {
+    noinline fn below(comptime T: type, x: T, y: T) T {
+        return if (x < y) x + 1 else y;
+    }
+
+    noinline fn above(comptime T: type, x: T, y: T) T {
+        return if (x > y) x - 1 else y;
+    }
+
+    noinline fn distance(comptime T: type, x: T, y: T) T {
+        return if (x >= y) x - y else y - x;
+    }
+
+    noinline fn countDown(items: []const u8) u32 {
+        var sum: u32 = 0;
+        var i = items.len;
+        while (i != 0) {
+            i -= 1;
+            sum = sum *% 3 +% items[i];
+        }
+        return sum;
+    }
+
+    noinline fn step(comptime T: type, x: T) T {
+        return if (x != std.math.maxInt(T)) x + 1 else std.math.minInt(T);
+    }
+
+    noinline fn digits(byte: u8) u16 {
+        return @as(u16, byte) + 65280;
+    }
+
+    inline fn checked(items: []const u8, i: usize) u8 {
+        return items[i];
+    }
+
+    noinline fn afterCall(items: []const u8, i: usize) u32 {
+        const first: u32 = checked(items, i);
+        return first * 256 + items[i];
+    }
+
+    noinline fn last(text: []const u8, part: []const u8) ?usize {
+        if (part.len > text.len) return null;
+        var i = text.len - part.len;
+        while (true) : (i -= 1) {
+            if (std.mem.eql(u8, text[i..][0..part.len], part)) return i;
+            if (i == 0) return null;
+        }
+    }
+};
+
+test "sums after conditions" {
+    inline for (.{ u7, u8, i8, u32, i32, u63, u64, i64, u65, u128, i128 }) |T| {
+        const max = std.math.maxInt(T);
+        const min = std.math.minInt(T);
+        try expectEqual(max, Sums.below(T, max - 1, max));
+        try expectEqual(min + 1, Sums.below(T, min, max));
+        try expectEqual(max, Sums.below(T, max, max));
+        try expectEqual(min, Sums.above(T, min + 1, min));
+        try expectEqual(max - 1, Sums.above(T, max, min));
+        try expectEqual(min, Sums.above(T, min, min));
+        try expectEqual(max, Sums.distance(T, max, 0));
+        try expectEqual(max, Sums.distance(T, 0, max));
+        try expectEqual(min, Sums.step(T, max));
+        try expectEqual(max, Sums.step(T, max - 1));
+        try expectEqual(min + 1, Sums.step(T, min));
+    }
+    try expectEqual(65535, Sums.digits(255));
+    try expectEqual(0, Sums.countDown(""));
+    try expectEqual((('c' * 3) + 'b') * 3 + 'a', Sums.countDown("abc"));
+    try expectEqual('b' * 256 + 'b', Sums.afterCall("abc", 1));
+    try expectEqual(4, Sums.last("abcdab", "ab"));
+    try expectEqual(0, Sums.last("abcdab", "abc"));
+    try expectEqual(6, Sums.last("abcdab", ""));
+    try expectEqual(null, Sums.last("abcdab", "ac"));
+    try expectEqual(null, Sums.last("ab", "abc"));
+}

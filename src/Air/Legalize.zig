@@ -404,6 +404,13 @@ fn extraData(l: *const Legalize, comptime T: type, index: usize) @TypeOf(Air.ext
     return l.getTmpAir().extraData(T, index);
 }
 
+/// Whether it is known before the current instruction that the sum or difference that it computes does not overflow.
+fn fits(l: *Legalize, inst: Air.Inst.Index, op: @EnumLiteral()) bool {
+    if (!l.features.has(.remove_proven_checks)) return false;
+    const bin_op = l.air_instructions.items(.data)[@backingInt(inst)].bin_op;
+    return l.proven.fits(&l.getTmpAir(), l.pt.zcu, op, bin_op.lhs, bin_op.rhs);
+}
+
 fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
     // In zig1, this function needs a lot of eval branch quota, because all of the inlined feature
     // checks are comptime-evaluated (to ensure unused features are not included in the binary).
@@ -412,7 +419,10 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
     const zcu = l.pt.zcu;
     const ip = &zcu.intern_pool;
     const proven_scope = l.proven.len;
-    defer l.proven.len = proven_scope;
+    defer {
+        l.proven.last_len = l.proven.len;
+        l.proven.len = proven_scope;
+    }
     for (0..body_len) |body_index| {
         const inst: Air.Inst.Index = @fromBackingInt(@intCast(l.air_extra.items[body_start + body_index]));
         inst: switch (l.air_instructions.items(.tag)[@backingInt(inst)]) {
@@ -535,7 +545,9 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                     continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .bin_op));
                 }
             },
-            .add_safe => if (l.features.has(.expand_add_safe)) {
+            .add_safe => if (l.fits(inst, .add)) {
+                continue :inst l.replaceInst(inst, .add, .{ .bin_op = l.air_instructions.items(.data)[@backingInt(inst)].bin_op });
+            } else if (l.features.has(.expand_add_safe)) {
                 assert(!l.features.has(.scalarize_add_safe)); // it doesn't make sense to do both
                 continue :inst l.replaceInst(inst, .block, try l.safeArithmeticBlockPayload(inst, .add_with_overflow));
             } else if (l.features.has(.scalarize_add_safe)) {
@@ -544,7 +556,9 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                     continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .bin_op));
                 }
             },
-            .sub_safe => if (l.features.has(.expand_sub_safe)) {
+            .sub_safe => if (l.fits(inst, .sub)) {
+                continue :inst l.replaceInst(inst, .sub, .{ .bin_op = l.air_instructions.items(.data)[@backingInt(inst)].bin_op });
+            } else if (l.features.has(.expand_sub_safe)) {
                 assert(!l.features.has(.scalarize_sub_safe)); // it doesn't make sense to do both
                 continue :inst l.replaceInst(inst, .block, try l.safeArithmeticBlockPayload(inst, .sub_with_overflow));
             } else if (l.features.has(.scalarize_sub_safe)) {
@@ -852,7 +866,11 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 }
                 if (air_tag == .loop) l.proven.startLoop();
                 try l.legalizeBody(extra.end, extra.data.body_len);
-                if (air_tag == .block and l.features.has(.remove_proven_checks)) l.proven.addAfter(&l.getTmpAir(), zcu, inst);
+                if (air_tag == .block and l.features.has(.remove_proven_checks)) {
+                    const air = l.getTmpAir();
+                    if (ProvenChecks.runsToEnd(&air, inst)) l.proven.len = l.proven.last_len;
+                    l.proven.addAfter(&air, zcu, inst);
+                }
             },
             .repeat,
             .br,

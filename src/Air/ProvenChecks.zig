@@ -8,6 +8,8 @@
 conditions: [capacity]Condition = undefined,
 /// How many conditions hold here. Those that no longer fit in `conditions` are forgotten.
 len: u32 = 0,
+/// `len` at the end of the body that was left last.
+last_len: u32 = 0,
 /// No condition below this is in `conditions` anymore.
 first: u32 = 0,
 
@@ -240,6 +242,13 @@ pub fn addAfter(proven: *ProvenChecks, air: *const Air, zcu: *const Zcu, block: 
     if (then_leaves != else_leaves) proven.add(air, zcu, cond_br.condition, else_leaves);
 }
 
+/// Whether all of `block` runs before what comes after it, so that its conditions hold there too. The body of
+/// a function that was inlined often is like that.
+pub fn runsToEnd(air: *const Air, block: Air.Inst.Index) bool {
+    const body = air.unwrapBlock(block).body;
+    return body.len > 1 and resultOf(air, body, block) != null;
+}
+
 /// Whether it is certain that no path through `body` gets to the end of `block`.
 fn neverReaches(air: *const Air, body: []const Air.Inst.Index, block: Air.Inst.Index) bool {
     if (body.len == 0 or !isSimple(air, body[0 .. body.len - 1], max_depth)) return false;
@@ -299,30 +308,55 @@ fn isClosed(air: *const Air, block: Air.Inst.Index, depth: u32) bool {
 
 /// Whether the condition of a check is true.
 pub fn contains(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, condition: Air.Inst.Index) bool {
-    const goal: ?Less = .init(proven, air, zcu, condition, true);
+    if (Less.init(proven, air, zcu, condition, true)) |goal| if (proven.implied(air, zcu, goal)) return true;
     var index = proven.len;
     while (index > proven.first) {
         index -= 1;
         const known = &proven.conditions[index % capacity];
         if (known.holds and proven.sameInst(air, known.inst, condition, max_depth)) return true;
-        if (goal) |g| if (known.less) |less| if (less.implies(g, proven, air)) return true;
     }
     return false;
 }
 
 /// Whether the integer `operand` is at least or at most `limit`.
 pub fn isInRange(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, operand: Air.Inst.Ref, side: enum { min, max }, limit: Air.Inst.Ref) bool {
-    if (proven.len == proven.first) return false;
     const value: Less.Side = .init(proven, air, zcu, operand);
     const bound: Less.Side = .init(proven, air, zcu, limit);
-    const goal: Less = switch (side) {
+    return proven.implied(air, zcu, switch (side) {
         .min => .{ .lhs = bound, .rhs = value, .strict = false },
         .max => .{ .lhs = value, .rhs = bound, .strict = false },
+    });
+}
+
+/// Whether `lhs + rhs` or `lhs - rhs` of integers fits in their type. LLVM finds that out in
+/// `CorrelatedValuePropagation` and `ConstraintElimination`, for sums and ranges of any form.
+pub fn fits(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, op: enum { add, sub }, lhs: Air.Inst.Ref, rhs: Air.Inst.Ref) bool {
+    const range = Less.Range.ofType(air, zcu, lhs) orelse return false;
+    const a: Less.Side = .init(proven, air, zcu, lhs);
+    const b: Less.Side = .init(proven, air, zcu, rhs);
+    const value, const change = switch (op) {
+        .add => if (b == .number) .{ a, b.number } else if (a == .number) .{ b, a.number } else return false,
+        .sub => if (b == .number)
+            .{ a, -b.number }
+        else
+            // `rhs <= lhs` is all it takes if neither is negative.
+            return range.min == 0 and proven.implied(air, zcu, .{ .lhs = b, .rhs = a, .strict = false }),
+    };
+    return proven.implied(air, zcu, if (change >= 0)
+        .{ .lhs = value, .rhs = .{ .number = range.max - change }, .strict = false }
+    else
+        .{ .lhs = .{ .number = range.min - change }, .rhs = value, .strict = false });
+}
+
+fn implied(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, goal: Less) bool {
+    if (!goal.strict and goal.lhs.eql(goal.rhs, proven, air)) return true;
+    if (goal.lhs.range(air, zcu)) |lhs| if (goal.rhs.range(air, zcu)) |rhs| {
+        if (lhs.max + @intFromBool(goal.strict) <= rhs.min) return true;
     };
     var index = proven.len;
     while (index > proven.first) {
         index -= 1;
-        if (proven.conditions[index % capacity].less) |less| if (less.implies(goal, proven, air)) return true;
+        if (proven.conditions[index % capacity].less) |less| if (less.implies(goal, proven, air, zcu)) return true;
     }
     return false;
 }
@@ -332,6 +366,24 @@ const Less = struct {
     lhs: Side,
     rhs: Side,
     strict: bool,
+
+    /// The smallest and the largest value.
+    const Range = struct {
+        min: i128,
+        max: i128,
+
+        fn ofType(air: *const Air, zcu: *const Zcu, ref: Air.Inst.Ref) ?Range {
+            const ty = air.typeOf(ref, &zcu.intern_pool);
+            if (ty.zigTypeTag(zcu) != .int) return null;
+            const info = ty.intInfo(zcu);
+            if (info.bits == 0 or info.bits > 64) return null;
+            const one: i128 = 1;
+            return switch (info.signedness) {
+                .unsigned => .{ .min = 0, .max = (one << @intCast(info.bits)) - 1 },
+                .signed => .{ .min = -(one << @intCast(info.bits - 1)), .max = (one << @intCast(info.bits - 1)) - 1 },
+            };
+        }
+    };
 
     const Side = union(enum) {
         number: i128,
@@ -371,6 +423,13 @@ const Less = struct {
             return .{ .ref = ref };
         }
 
+        fn range(side: Side, air: *const Air, zcu: *const Zcu) ?Range {
+            return switch (side) {
+                .number => |number| .{ .min = number, .max = number },
+                .ref => |ref| .ofType(air, zcu, ref),
+            };
+        }
+
         fn eql(a: Side, b: Side, proven: *const ProvenChecks, air: *const Air) bool {
             return switch (a) {
                 .number => |number| b == .number and b.number == number,
@@ -386,6 +445,7 @@ const Less = struct {
             .cmp_lte => .{ false, false },
             .cmp_gt => .{ true, true },
             .cmp_gte => .{ true, false },
+            .cmp_eq, .cmp_neq => |tag| return if (holds == (tag == .cmp_neq)) .initUnequal(proven, air, zcu, condition) else null,
             else => return null,
         };
         const bin_op = air.instructions.items(.data)[@backingInt(condition)].bin_op;
@@ -399,15 +459,32 @@ const Less = struct {
             .{ .lhs = lhs, .rhs = rhs, .strict = strict == holds };
     }
 
-    fn implies(less: Less, goal: Less, proven: *const ProvenChecks, air: *const Air) bool {
+    /// A value that is not the smallest one of its type is larger than that, and the same for the largest one.
+    fn initUnequal(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, condition: Air.Inst.Index) ?Less {
+        const bin_op = air.instructions.items(.data)[@backingInt(condition)].bin_op;
+        const range = Range.ofType(air, zcu, bin_op.lhs) orelse return null;
+        const lhs: Side = .init(proven, air, zcu, bin_op.lhs);
+        const rhs: Side = .init(proven, air, zcu, bin_op.rhs);
+        const value, const number = if (rhs == .number) .{ lhs, rhs.number } else if (lhs == .number) .{ rhs, lhs.number } else return null;
+        if (number == range.min) return .{ .lhs = .{ .number = number }, .rhs = value, .strict = true };
+        if (number == range.max) return .{ .lhs = value, .rhs = .{ .number = number }, .strict = true };
+        return null;
+    }
+
+    fn implies(less: Less, goal: Less, proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu) bool {
         const difference = @as(i128, @intFromBool(less.strict)) - @intFromBool(goal.strict);
-        // `lhs + strict <= rhs` says the same for both.
+        // `lhs + strict <= rhs` says the same for both. A side that differs is at most or at least the limit of its type.
         if (less.lhs.eql(goal.lhs, proven, air)) {
-            if (less.rhs == .number and goal.rhs == .number) return less.rhs.number - difference <= goal.rhs.number;
-            return difference >= 0 and less.rhs.eql(goal.rhs, proven, air);
+            if (difference >= 0 and less.rhs.eql(goal.rhs, proven, air)) return true;
+            const known = less.rhs.range(air, zcu) orelse return false;
+            const wanted = goal.rhs.range(air, zcu) orelse return false;
+            return known.max - difference <= wanted.min;
         }
-        if (less.lhs == .number and goal.lhs == .number and less.rhs.eql(goal.rhs, proven, air))
-            return less.lhs.number + difference >= goal.lhs.number;
+        if (less.rhs.eql(goal.rhs, proven, air)) {
+            const known = less.lhs.range(air, zcu) orelse return false;
+            const wanted = goal.lhs.range(air, zcu) orelse return false;
+            return known.min + difference >= wanted.max;
+        }
         return false;
     }
 };

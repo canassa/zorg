@@ -40,6 +40,7 @@ const cases = cases: {
         list = list ++ .{ mul(T, max / factor + 1, factor), mul(T, max, factor) };
     };
     const oob = "index out of bounds";
+    const overflow = "integer overflow";
     const no_fit = "integer does not fit in destination type";
     list = list ++ .{
         Case{ .message = oob, .run = &secondIndex },
@@ -97,6 +98,33 @@ const cases = cases: {
         condition(no_fit, conditions.narrow, .{ i64, u64, .{ -1, 5 }, -1 }),
         condition(no_fit, conditions.narrow, .{ i128, u64, .{ -1, 5 }, -1 }),
         condition(no_fit, conditions.narrow, .{ u128, u64, .{ 0, 1 << 64 }, 1 << 64 }),
+        condition(overflow, sums.belowPlus, .{ u64, 2, max - 1, max }),
+        condition(overflow, sums.belowPlus, .{ u8, 2, 254, 255 }),
+        condition(overflow, sums.belowPlus, .{ i32, 2, std.math.maxInt(i32) - 1, std.math.maxInt(i32) }),
+        condition(overflow, sums.belowPlus, .{ i8, -1, -128, 5 }),
+        condition(overflow, sums.belowPlus, .{ u128, 2, std.math.maxInt(u128) - 1, std.math.maxInt(u128) }),
+        condition(overflow, sums.atMostPlusOne, .{ max, max }),
+        condition(overflow, sums.belowWider, .{ 255, 1000 }),
+        condition(overflow, sums.aboveMinus, .{ i8, 2, -127, -128 }),
+        condition(overflow, sums.aboveMinus, .{ u8, 2, 1, 0 }),
+        condition(overflow, sums.notEqualMinusOne, .{ u8, 1, 0 }),
+        condition(overflow, sums.notEqualMinusOne, .{ i8, 0, -128 }),
+        condition(overflow, sums.notEqualPlusOne, .{ u8, 254, 255 }),
+        condition(overflow, sums.notEqualPlusOne, .{ i8, -1, 127 }),
+        condition(overflow, sums.zeroMinusOne, .{0}),
+        condition(overflow, sums.minusLarger, .{ 3, 2 }),
+        condition(overflow, sums.minusNegative, .{ 100, -100 }),
+        condition(overflow, sums.twice, .{ max - 1, max }),
+        condition(overflow, sums.inLoop, .{ 3, 5 }),
+        condition(overflow, sums.afterCast, .{255}),
+        condition(overflow, sums.wideByte, .{ 65281, 255 }),
+        condition(overflow, sums.negativeSum, .{-1}),
+        condition(overflow, sums.fromConstant, .{ 5, 6 }),
+        condition(overflow, sums.belowMinusOne, .{ u8, 200, 0 }),
+        condition(overflow, sums.belowMinusOne, .{ i8, 100, -128 }),
+        condition(oob, sums.atLength, .{three}),
+        condition(oob, sums.afterEarlyExit, .{ three, 3, true }),
+        condition(oob, sums.afterBranchInBlock, .{ three, 3, true }),
     };
     break :cases list[0..list.len].*;
 };
@@ -456,6 +484,110 @@ const conditions = struct {
 fn divide() void {
     consume(u32, 100 / opaqueValue(u32, 0));
 }
+
+/// Sums that overflow although a condition looks as if it were enough.
+const sums = struct {
+    /// An upper bound says nothing about the lower one.
+    noinline fn belowMinusOne(comptime T: type, comptime limit: T, value: T) T {
+        if (value > limit) return 0;
+        return value - 1;
+    }
+
+    /// The index and the length are the same, which is not less.
+    noinline fn atLength(items: []const u32) u32 {
+        return items[items.len];
+    }
+
+    noinline fn belowPlus(comptime T: type, comptime change: T, x: T, y: T) T {
+        return if (x < y) x + change else 0;
+    }
+
+    noinline fn atMostPlusOne(x: usize, y: usize) usize {
+        return if (x <= y) x + 1 else 0;
+    }
+
+    noinline fn belowWider(x: u8, y: u32) u8 {
+        return if (x < y) x + 1 else 0;
+    }
+
+    noinline fn aboveMinus(comptime T: type, comptime change: T, x: T, y: T) T {
+        return if (x > y) x - change else 0;
+    }
+
+    noinline fn notEqualMinusOne(comptime T: type, comptime other: T, x: T) T {
+        return if (x != other) x - 1 else 0;
+    }
+
+    noinline fn notEqualPlusOne(comptime T: type, comptime other: T, x: T) T {
+        return if (x != other) x + 1 else 0;
+    }
+
+    noinline fn zeroMinusOne(x: u32) u32 {
+        return if (x == 0) x - 1 else 0;
+    }
+
+    noinline fn minusLarger(x: u32, y: u32) u32 {
+        return if (x >= y) y - x else 0;
+    }
+
+    noinline fn minusNegative(x: i8, y: i8) i8 {
+        return if (y <= x) x - y else 0;
+    }
+
+    noinline fn twice(start: usize, end: usize) usize {
+        var i = start;
+        while (i < end) {
+            i += 1;
+            i += 1;
+        }
+        return i;
+    }
+
+    noinline fn inLoop(start: u8, end: u8) u8 {
+        var i = start;
+        if (i < end) while (true) {
+            i += 1;
+            if (i == 0) break;
+        };
+        return i;
+    }
+
+    noinline fn afterCast(x: u64) u8 {
+        return if (x < 256) @as(u8, @intCast(x)) + 1 else 0;
+    }
+
+    noinline fn wideByte(comptime change: u16, x: u8) u16 {
+        return @as(u16, x) + change;
+    }
+
+    noinline fn negativeSum(x: i32) i32 {
+        return if (x > -2) x + std.math.minInt(i32) else 0;
+    }
+
+    noinline fn fromConstant(comptime limit: u32, x: u32) u32 {
+        return if (x <= limit + 1) limit - x else 0;
+    }
+
+    noinline fn afterEarlyExit(a: []const u32, i: usize, flag: bool) u32 {
+        check: {
+            if (flag) break :check;
+            if (i >= a.len) return 0;
+        }
+        return a[i];
+    }
+
+    noinline fn afterBranchInBlock(a: []const u32, i: usize, flag: bool) u32 {
+        var x: u32 = 1;
+        block: {
+            if (!flag) {
+                x = a[i];
+                break :block;
+            }
+            x = 2;
+        }
+        return x + a[i];
+    }
+};
 
 // run
 // backend=selfhosted,llvm

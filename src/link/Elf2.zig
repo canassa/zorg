@@ -1851,7 +1851,7 @@ const SymbolReloc = struct {
                     break :type reloc.target.value(elf) +% addend -% tls_size;
                 },
             },
-            .size => reloc.target.size(elf),
+            .size => reloc.target.size(elf) +% addend,
             .special => return reloc.type.action.special.applyInner(
                 elf,
                 reloc.target,
@@ -4331,7 +4331,7 @@ const Symbol = struct {
 
         fn size(s: Symbol.Id, elf: *Elf) u64 {
             return switch (elf.symPtr(s.resolveAlias(elf).index(elf))) {
-                inline else => |sym| elf.targetLoad(&sym.value),
+                inline else => |sym| elf.targetLoad(&sym.size),
             };
         }
 

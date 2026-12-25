@@ -24,6 +24,12 @@ export var gap_b: u64 align(64) linksection("gaps") = 0xff;
 export var gap_c: u8 linksection("gaps") = 0xff;
 export var gap_d: u64 align(64) linksection("gaps") = 0xff;
 
+export threadlocal var tls_a: u8 linksection("tls") = 0xff;
+export threadlocal var tls_b: u64 align(64) linksection("tls") = 0xff;
+export threadlocal var tls_c: u8 linksection("tls") = 0xff;
+export threadlocal var tls_d: u64 align(64) linksection("tls") = 0xff;
+threadlocal var tls_normal: u32 = 5;
+
 fn Section(comptime name: []const u8, comptime T: type) type {
     return struct {
         const start = @extern([*]const T, .{ .name = "__start_" ++ name });
@@ -56,12 +62,29 @@ pub fn main() void {
     check("words", Section("words", u64).entries(), 6, 3);
     check("triples", Section("triples", Triple).entries(), 6, 3);
 
-    const gaps = Section("gaps", u8).entries();
+    checkGaps("gaps");
+    // The section contains the initial values for each thread.
+    checkGaps("tls");
+    checkThread();
+    const thread = std.Thread.spawn(.{}, checkThread, .{}) catch |err| std.debug.panic("{t}", .{err});
+    thread.join();
+}
+
+fn checkGaps(comptime name: []const u8) void {
+    const bytes = Section(name, u8).entries();
     var used: usize = 0;
-    for (gaps) |byte| switch (byte) {
+    for (bytes) |byte| switch (byte) {
         0 => {},
         0xff => used += 1,
-        else => std.debug.panic("gaps: byte {x}", .{byte}),
+        else => std.debug.panic("{s}: byte {x}", .{ name, byte }),
     };
-    if (used != 4 or gaps.len > 4 * 64) std.debug.panic("gaps: {d} bytes, {d} used", .{ gaps.len, used });
+    if (used != 4 or bytes.len > 4 * 64) std.debug.panic("{s}: {d} bytes, {d} used", .{ name, bytes.len, used });
+}
+
+fn checkThread() void {
+    if (tls_a != 0xff or tls_b != 0xff or tls_c != 0xff or tls_d != 0xff or tls_normal != 5)
+        std.debug.panic("wrong thread-local variable", .{});
+    tls_a = 1;
+    tls_d = 2;
+    tls_normal = 3;
 }

@@ -1162,9 +1162,12 @@ fn getNavShdrIndex(
             }
             return osec;
         }
+        const is_threadlocal = nav.resolved.?.@"threadlocal" and
+            elf_file.base.comp.config.any_non_single_threaded;
         const osec = try elf_file.addSection(.{
             .type = elf.SHT_PROGBITS,
-            .flags = elf.SHF_ALLOC | @as(u64, if (is_func) elf.SHF_EXECINSTR else elf.SHF_WRITE),
+            .flags = elf.SHF_ALLOC | @as(u64, if (is_func) elf.SHF_EXECINSTR else elf.SHF_WRITE) |
+                @as(u64, if (is_threadlocal) elf.SHF_TLS else 0),
             .name = try elf_file.insertShString(section_name),
             .addralign = 1,
         });
@@ -1530,6 +1533,8 @@ fn updateTlv(
             file_offset,
             file_offset + code.len,
         });
+        if (nav.resolved.?.@"linksection" != .none) atom_ptr.clearAlignmentGap(elf_file) catch |err|
+            return elf_file.base.cgFail(nav_index, "failed to write to output file: {t}", .{err});
     }
 }
 

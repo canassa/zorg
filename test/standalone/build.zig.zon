@@ -147,6 +147,9 @@
         .noreturn_arguments = .{
             .path = "noreturn_arguments",
         },
+        .symbol_operands = .{
+            .path = "symbol_operands",
+        },
         .strip_empty_loop = .{
             .path = "strip_empty_loop",
         },

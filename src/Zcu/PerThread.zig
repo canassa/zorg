@@ -2535,8 +2535,8 @@ fn inlineCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, mode:
     var inlined: std.ArrayList(InternPool.Index) = .empty;
     defer inlined.deinit(gpa);
     const target = &zcu.navFileScope(zcu.funcInfo(func_index).owner_nav).mod.?.resolved_target.result;
-    const preserve_original = target_util.zigBackend(target, comp.config.use_llvm) == .stage2_x86_64;
-    var original = try Air.Inline.run(pt, func_index, air, &zcu.inline_cache, mode, stats, &inlined, preserve_original);
+    const limit_frame = target_util.zigBackend(target, comp.config.use_llvm) == .stage2_x86_64;
+    var original = try Air.Inline.run(pt, func_index, air, &zcu.inline_cache, mode, stats, &inlined, limit_frame);
     errdefer if (original) |*backup| backup.deinit(gpa);
     if (comp.config.incremental) {
         const unit: AnalUnit = .wrap(.{ .func = func_index });
@@ -4743,9 +4743,9 @@ pub fn runCodegen(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, un
     var codegen_result = runCodegenInner(pt, func_index, air);
     if (comptime dev.env.supports(.x86_64_backend)) {
         if (uninlined_air) |original| if (codegen_result) |*mir| {
-            // Keep the original calls when inlining would put a probed stack
-            // allocation in the caller. That allocation would stay live across
-            // calls, including every level of a recursive path.
+            // Inlining limits the frame, see `Air.Inline.max_frame`, but only
+            // from the size of the locals. Keep the original calls if the frame
+            // needs a stack probe nevertheless.
             if (mir.x86_64.requires_stack_probe) {
                 mir.deinit(zcu);
                 codegen_result = runCodegenInner(pt, func_index, original);

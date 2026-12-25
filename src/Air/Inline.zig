@@ -23,6 +23,17 @@ pub const optimized_leaf_threshold = 35;
 /// from hundreds of places would cost more compile time than all others together.
 pub const max_leaf_copies = 64;
 
+/// A frame of more than this many bytes needs a stack probe. Inlining must not give a function such a
+/// frame: the locals of a callee would then stay allocated during all other calls, at every level of a
+/// recursion. So `run` leaves a call alone if the locals of its callee do not fit any more.
+pub const max_frame = 4096;
+/// Callees may only fill the frame up to this sum of `frameBytes`. The rest is for what these do not count.
+pub const max_filled_frame = max_frame / 4 * 3;
+/// How many bytes, by the estimate in `run`, the callees may add to a frame that is over `max_frame` on
+/// its own. LLVM accepts this much from one callee if the caller is recursive
+/// (`InlineConstants::TotalAllocaSizeRecursiveCaller`).
+pub const max_frame_growth = 1024;
+
 /// The `-f[no-]auto-inline` or `--debug-auto-inline` setting, which overrides whether and how the
 /// pass runs. The pass still only runs for the backends that `Mode.init` lists.
 pub const Override = union(enum) {
@@ -159,7 +170,9 @@ pub const Cached = struct {
     leaf: bool,
     /// The size estimate the heuristic compares with `Mode.threshold`. See `bodyCost`.
     cost: u32,
-    /// Changes whenever the AIR changes. Incremental compilation compares it to decide whether
+    /// The bytes that this function adds to the frame of a caller. See `frameBytes`.
+    frame: u64,
+    /// Changes whenever the AIR or `frame` changes. Incremental compilation compares it to decide whether
     /// the callers that inlined this function must be analyzed again.
     hash: u64,
     /// How many calls were inlined only because of `optimized_leaf_threshold`.
@@ -220,6 +233,8 @@ pub const Stats = struct {
         too_costly: u32 = 0,
         /// Sites the caller's growth budget did not allow.
         budget: u32 = 0,
+        /// Sites where the locals of the callee are too large for the frame of the caller.
+        frame: u32 = 0,
         /// Sites whose caller is compiled with different code generation options.
         incompatible: u32 = 0,
     };
@@ -238,7 +253,7 @@ pub const Stats = struct {
         const ip = &zcu.intern_pool;
         var totals: Func = .{};
         for (stats.funcs.keys(), stats.funcs.values()) |func, s| {
-            try w.print("inline-stats: {f} verdict={s} cost={d} sites={d} inlined={d} uncached={d} cold={d} too_costly={d} budget={d} incompatible={d}\n", .{
+            try w.print("inline-stats: {f} verdict={s} cost={d} sites={d} inlined={d} uncached={d} cold={d} too_costly={d} budget={d} frame={d} incompatible={d}\n", .{
                 ip.getNav(zcu.funcInfo(func).owner_nav).fqn.fmt(ip),
                 if (s.verdict) |verdict| switch (verdict) {
                     .instruction => |tag| @tagName(tag),
@@ -251,6 +266,7 @@ pub const Stats = struct {
                 s.cold,
                 s.too_costly,
                 s.budget,
+                s.frame,
                 s.incompatible,
             });
             inline for (@typeInfo(Func).@"struct".field_names) |name| switch (@FieldType(Func, name)) {
@@ -258,7 +274,7 @@ pub const Stats = struct {
                 else => {},
             };
         }
-        try w.print("inline-stats: total functions={d} sites={d} inlined={d} uncached={d} cold={d} too_costly={d} budget={d} incompatible={d}\n", .{
+        try w.print("inline-stats: total functions={d} sites={d} inlined={d} uncached={d} cold={d} too_costly={d} budget={d} frame={d} incompatible={d}\n", .{
             stats.funcs.count(),
             totals.sites,
             totals.inlined,
@@ -266,6 +282,7 @@ pub const Stats = struct {
             totals.cold,
             totals.too_costly,
             totals.budget,
+            totals.frame,
             totals.incompatible,
         });
     }
@@ -357,6 +374,9 @@ pub fn cache(
     };
     errdefer gpa.free(params);
 
+    // The memory for the result is a local of whoever inlines the function.
+    var frame = if (ret_ptr_ty == .none) 0 else Type.fromInterned(ret_ptr_ty).childType(zcu).abiSize(zcu);
+    for (0..compact.instructions.len) |inst| frame +|= frameBytes(zcu, &compact, @fromBackingInt(@intCast(inst)));
     const cached = try gpa.create(Cached);
     cached.* = .{
         .func = func,
@@ -369,7 +389,8 @@ pub fn cache(
         .cold = analysis.branch_hint == .cold,
         .leaf = leaf,
         .cost = cost,
-        .hash = hashAir(&compact),
+        .frame = frame,
+        .hash = std.hash.Wyhash.hash(hashAir(&compact), std.mem.asBytes(&frame)),
     };
     compact_owned = false;
     if (stat) |s| s.verdict = .cached;
@@ -465,7 +486,9 @@ pub fn directCallees(gpa: Allocator, ip: *const InternPool, air: *const Air, mod
 }
 
 /// Inlines calls in `air`, the AIR of `caller`. Appends each function it inlined to `inlined`,
-/// once. When requested, returns the original AIR for the caller to free or use for codegen.
+/// once. With `limit_frame`, keeps the frame small (see `max_frame`). If the frame of `air` alone is
+/// clearly smaller than that, also returns the original AIR, for the case that the frame gets too
+/// large nevertheless. The caller has to free it.
 pub fn run(
     pt: Zcu.PerThread,
     caller: InternPool.Index,
@@ -474,7 +497,7 @@ pub fn run(
     mode: Mode,
     stats: ?*Stats,
     inlined: *std.ArrayList(InternPool.Index),
-    preserve_original: bool,
+    limit_frame: bool,
 ) Error!?Air {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
@@ -485,11 +508,21 @@ pub fn run(
     // `@disableInstrumentation` only changes the code of instrumented modules.
     const instrumented = caller_module.fuzz or caller_module.sanitize_thread;
 
-    var survey: Survey = .{ .air = air, .ip = ip };
+    var survey: Survey = .{ .air = air, .ip = ip, .zcu = if (limit_frame) zcu else null };
     defer survey.sites.deinit(gpa);
     try survey.body(gpa, air.getMainBody(), .{ .in_loop = false, .cold = false });
     if (survey.sites.items.len == 0) return null;
 
+    // Such a caller is mostly long code that runs once, such as `main` or a test. Callees that are larger
+    // than their call would make the program and the compile time larger for little.
+    // They also need some bytes that `frameBytes` does not count, which adds up over many calls.
+    const large_frame = limit_frame and survey.frame > max_filled_frame;
+    var frame_budget: u64 = if (!limit_frame)
+        std.math.maxInt(u64)
+    else if (survey.frame > max_frame)
+        max_frame_growth
+    else
+        max_filled_frame -| survey.frame;
     var budget: u32 = @max(Mode.min_budget, bodyCost(air, air.getMainBody()));
     var chosen: std.ArrayList(struct { Air.Inst.Index, *const Cached }) = .empty;
     defer chosen.deinit(gpa);
@@ -512,13 +545,21 @@ pub fn run(
         }
         // Substituting an undefined argument can bypass its materialization
         // at the call or at a safe return.
+        var frame = cached.frame;
         for (air.unwrapCall(site.inst).args) |arg| {
             if (arg.toInterned()) |index| {
                 if (ip.isUndef(index)) {
                     if (stat) |s| s.incompatible += 1;
                     continue :sites;
                 }
+            } else if (air.instructions.items(.tag)[@backingInt(arg.toIndex().?)] == .load) {
+                // After inlining, `Air.Forward` usually removes the copy that this loads for the call.
+                frame -|= valueBytes(zcu, air.typeOf(arg, ip));
             }
+        }
+        if (frame > frame_budget) {
+            if (stat) |s| s.frame += 1;
+            continue;
         }
         switch (mode) {
             .all => {},
@@ -532,8 +573,13 @@ pub fn run(
                     .optimized => optimized_threshold,
                     .all => unreachable,
                 };
-                const limit = if (site.in_loop) threshold *| Mode.loop_factor else threshold;
-                const costly_leaf = mode == .optimized and cached.cost > limit and cached.leaf and
+                const limit = if (large_frame)
+                    @min(threshold, call_cost)
+                else if (site.in_loop)
+                    threshold *| Mode.loop_factor
+                else
+                    threshold;
+                const costly_leaf = mode == .optimized and !large_frame and cached.cost > limit and cached.leaf and
                     cached.cost <= optimized_leaf_threshold and cached.leaf_copies < max_leaf_copies;
                 if ((cached.cost > limit and !costly_leaf) or (mode == .tiny and !cached.leaf)) {
                     if (stat) |s| s.too_costly += 1;
@@ -547,6 +593,7 @@ pub fn run(
                 cached.leaf_copies += @intFromBool(costly_leaf);
             },
         }
+        frame_budget -= frame;
         if (stat) |s| s.inlined += 1;
         try chosen.append(gpa, .{ site.inst, cached });
     }
@@ -554,7 +601,7 @@ pub fn run(
 
     var original: ?Air = null;
     errdefer if (original) |*backup| backup.deinit(gpa);
-    if (preserve_original) {
+    if (limit_frame and !large_frame) {
         var copy = try air.instructions.toMultiArrayList().clone(gpa);
         errdefer copy.deinit(gpa);
         const extra = try air.extra.clone(gpa);
@@ -680,6 +727,9 @@ const Survey = struct {
     air: *const Air,
     ip: *const InternPool,
     sites: std.ArrayList(Site) = .empty,
+    /// If not null, `frame` gets the sum of `frameBytes`.
+    zcu: ?*const Zcu = null,
+    frame: u64 = 0,
 
     const Site = struct {
         inst: Air.Inst.Index,
@@ -700,6 +750,9 @@ const Survey = struct {
         const air = survey.air;
         const tags = air.instructions.items(.tag);
         const datas = air.instructions.items(.data);
+        if (survey.zcu) |zcu| for (insts) |inst| {
+            survey.frame +|= frameBytes(zcu, air, inst);
+        };
         for (insts) |inst| switch (tags[@backingInt(inst)]) {
             .call, .call_never_tail => {
                 const callee = datas[@backingInt(inst)].pl_op.operand.toInterned() orelse continue;
@@ -732,6 +785,38 @@ const Survey = struct {
         };
     }
 };
+
+/// The bytes of the frame that `inst` needs. No two instructions share a stack slot, not even in
+/// different branches, so the sum of all instructions is close to the size of the frame. Only
+/// spilled registers and values that fit in registers come on top.
+fn frameBytes(zcu: *const Zcu, air: *const Air, inst: Air.Inst.Index) u64 {
+    const ty = switch (air.instructions.items(.tag)[@backingInt(inst)]) {
+        .alloc => return air.instructions.items(.data)[@backingInt(inst)].ty.childType(zcu).abiSize(zcu),
+        .load,
+        .aggregate_init,
+        .union_init,
+        .wrap_optional,
+        .wrap_errunion_payload,
+        .wrap_errunion_err,
+        .call,
+        .call_never_tail,
+        .call_never_inline,
+        .block,
+        .dbg_inline_block,
+        .@"try",
+        .try_cold,
+        => air.typeOfIndex(inst, &zcu.intern_pool),
+        else => return 0,
+    };
+    return valueBytes(zcu, ty);
+}
+
+/// The bytes of the stack slot for a value of type `ty`, or 0 if it fits in registers.
+fn valueBytes(zcu: *const Zcu, ty: Type) u64 {
+    if (!ty.hasRuntimeBits(zcu)) return 0;
+    const size = ty.abiSize(zcu);
+    return if (size > 16) size else 0;
+}
 
 /// The size estimate of `body`, in roughly the number of machine instructions it adds to a caller.
 /// Instructions that generate no code (debug info, blocks, breaks, returns, allocations) are free,

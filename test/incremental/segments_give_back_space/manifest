@@ -1,0 +1,105 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+
+#exe {
+--image-base
+0x7c000000
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var data: [20 << 20]u8 = @splat(0);
+const table: [12 << 20]u8 linksection(".rodata") = @splat(3);
+var i: usize = 5;
+pub fn main() !void {
+    data[data.len - 1] = table[table.len - 1];
+    data[i] = table[i];
+    try std.Io.File.stdout().writeStreamingAll(io, if (data[i] == 3 and data[data.len - 1] == 3) "3\n" else "wrong\n");
+}
+#}
+#update {
+fits below 2 GiB, but not with the room which the sections have to grow
+#}
+#check stdout {
+3
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var data: [44 << 20]u8 = @splat(0);
+const table: [1 << 20]u8 linksection(".rodata") = @splat(4);
+var i: usize = 5;
+pub fn main() !void {
+    data[data.len - 1] = table[table.len - 1];
+    data[i] = table[i];
+    try std.Io.File.stdout().writeStreamingAll(io, if (data[i] == 4 and data[data.len - 1] == 4) "4\n" else "wrong\n");
+}
+#}
+#update {
+the data becomes larger
+#}
+#check stdout {
+4
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var data: [1 << 20]u8 = @splat(0);
+const table: [44 << 20]u8 linksection(".rodata") = @splat(5);
+var i: usize = 5;
+pub fn main() !void {
+    data[data.len - 1] = table[table.len - 1];
+    data[i] = table[i];
+    try std.Io.File.stdout().writeStreamingAll(io, if (data[i] == 5 and data[data.len - 1] == 5) "5\n" else "wrong\n");
+}
+#}
+#update {
+fits only if the data gives back its space
+#}
+#check stdout {
+5
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var data: [44 << 20]u8 = @splat(0);
+const table: [1 << 20]u8 linksection(".rodata") = @splat(6);
+var i: usize = 5;
+pub fn main() !void {
+    data[data.len - 1] = table[table.len - 1];
+    data[i] = table[i];
+    try std.Io.File.stdout().writeStreamingAll(io, if (data[i] == 6 and data[data.len - 1] == 6) "6\n" else "wrong\n");
+}
+#}
+#update {
+the same for the table
+#}
+#check stdout {
+6
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var data: [20 << 20]u8 = @splat(0);
+const table: [12 << 20]u8 linksection(".rodata") = @splat(7);
+var i: usize = 5;
+pub fn main() !void {
+    data[data.len - 1] = table[table.len - 1];
+    data[i] = table[i];
+    try std.Io.File.stdout().writeStreamingAll(io, if (data[i] == 7 and data[data.len - 1] == 7) "7\n" else "wrong\n");
+}
+#}
+#update {
+both
+#}
+#check stdout {
+7
+#}

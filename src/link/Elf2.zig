@@ -11023,8 +11023,11 @@ fn flushInner(
     try elf.prepareDynamic();
 
     while (try elf.idle()) {}
-    // Every call which returns true makes the image end earlier, so this ends.
-    while (elf.overflowed_reloc_count + elf.overflowed_plt_count > 0 and try elf.packSegmentLoadAddresses()) {
+    // Every call which returns true makes the image end earlier, a node smaller, or a gap between nodes
+    // smaller, so this ends.
+    while (elf.overflowed_reloc_count + elf.overflowed_plt_count > 0 and
+        (try elf.packSegmentLoadAddresses() or try elf.compactSegments()))
+    {
         while (try elf.idle()) {}
     }
 
@@ -12216,6 +12219,47 @@ fn packSegmentLoadAddresses(elf: *Elf) std.mem.Allocator.Error!bool {
             return true;
         },
     }
+}
+/// Gives back the space in loadable segments which nothing uses. It was reserved to let something grow,
+/// or something needed it before an earlier update. This moves many nodes, so only do it if the program
+/// does not fit otherwise. Returns false if there is no such space.
+fn compactSegments(elf: *Elf) Error!bool {
+    var changed = false;
+    for (elf.phdrs.items, 0..) |segment_oni, phndx| {
+        // Not outside of the loop, because this moves the program headers too.
+        const @"type" = switch (elf.phdrSlice()) {
+            inline else => |phdr| elf.targetLoad(&phdr[phndx].type),
+        };
+        switch (@"type") {
+            .NULL, .LOAD => if (try elf.compactNode(segment_oni.unwrap().?)) {
+                changed = true;
+            },
+            else => {},
+        }
+    }
+    return changed;
+}
+fn compactNode(elf: *Elf, ni: MappedFile.Node.Index) Error!bool {
+    const gpa = elf.base.comp.gpa;
+    switch (elf.getNode(ni)) {
+        .segment, .section => {},
+        // The node of a value or a function keeps its size if an update makes the contents smaller.
+        inline .nav, .uav, .lazy_code, .lazy_const_data => |i| {
+            _, const old_size = ni.location(&elf.mf).resolve(&elf.mf);
+            const new_size = ni.alignment(&elf.mf).forward(Symbol.Id.local(i.symbol(elf)).size(elf));
+            if (new_size == 0 or new_size >= old_size) return false;
+            try ni.resizeLeaf(gpa, &elf.mf, new_size);
+            return true;
+        },
+        // These have a fixed size, or their size does not depend on the values in the program much.
+        else => return false,
+    }
+    var changed = false;
+    var child_oni = ni.first(&elf.mf);
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(&elf.mf)) {
+        if (try elf.compactNode(child_ni)) changed = true;
+    }
+    return try ni.compact(gpa, &elf.mf) or changed;
 }
 /// Returns the end of the last segment. Only changes the addresses if `store` is set.
 fn layOutSegments(elf: *Elf, load: anytype, room: u64, store: bool) u64 {

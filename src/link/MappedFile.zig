@@ -696,6 +696,54 @@ pub const Node = extern struct {
             mf.updateWriters();
         }
 
+        /// Moves the floating children of `ni` as close to its start as possible, in their current
+        /// order. Then gives back the unused space at the end, if no header or footer has to follow it.
+        ///
+        /// Does nothing if `ni` has footers. Returns `false` if nothing has changed.
+        pub fn compact(ni: Node.Index, gpa: Allocator, mf: *MappedFile) Error!bool {
+            mf.nodes_lock.assertUnlocked();
+            const last_ni = ni.last(mf).unwrap() orelse return false;
+            if (last_ni.position(mf) == .footer) return false;
+
+            var changed = false;
+            const file_offset = ni.fileLocation(mf, false).offset;
+            var end: u64 = 0;
+            var child_oni = ni.first(mf);
+            while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.next(mf)) {
+                const old_offset, const child_size = child_ni.location(mf).resolve(mf);
+                const new_offset = switch (child_ni.position(mf)) {
+                    .header => old_offset,
+                    .floating => child_ni.alignment(mf).forward(end),
+                    .footer => unreachable,
+                };
+                if (new_offset != old_offset) {
+                    assert(new_offset < old_offset);
+                    if (child_size > 0 and child_ni.get(mf).flags.has_content) {
+                        try mf.moveRange(file_offset + old_offset, file_offset + new_offset, child_size);
+                    }
+                    try child_ni.setLocation(gpa, mf, new_offset, child_size);
+                    changed = true;
+                }
+                end = new_offset + child_size;
+            }
+
+            const can_shrink = ni != .root and switch (ni.position(mf)) {
+                .header => if (ni.next(mf).unwrap()) |next_ni| next_ni.position(mf) != .header else true,
+                .floating => true,
+                .footer => false,
+            };
+            if (can_shrink) {
+                const offset, const old_size = ni.location(mf).resolve(mf);
+                const new_size = ni.alignment(mf).forward(end);
+                if (new_size != old_size) {
+                    try ni.setLocation(gpa, mf, offset, new_size);
+                    changed = true;
+                }
+            }
+            mf.updateWriters();
+            return changed;
+        }
+
         /// Updates a node's alignment to exactly `new_alignment`. Valid for any node.
         ///
         /// If the node's current offset or size is not sufficiently aligned, it will be moved
@@ -2642,7 +2690,7 @@ fn fuzzOneNodeOperations(_: void, smith: *std.testing.Smith) anyerror!void {
         .rangeAtMost(u64, min_nonzero_size, max_size, 1),
     };
 
-    while (!smith.eos()) switch (smith.value(enum { add, resize, realign })) {
+    while (!smith.eos()) switch (smith.value(enum { add, resize, realign, compact })) {
         .add => {
             const parent_ni = nodes.keys()[smith.index(nodes.count())];
 
@@ -2748,6 +2796,7 @@ fn fuzzOneNodeOperations(_: void, smith: *std.testing.Smith) anyerror!void {
                 }
             }
         },
+        .compact => _ = try nodes.keys()[smith.index(nodes.count())].compact(gpa, &mf),
         .realign => {
             const ni = nodes.keys()[smith.index(nodes.count())];
             const new_alignment = smith.valueWeighted(Alignment, alignment_weights);

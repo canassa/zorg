@@ -7256,6 +7256,8 @@ fn mapInputSection(elf: *Elf, opts: struct {
     name: []const u8,
     flags: std.elf.SHF,
     entsize: std.elf.Xword,
+    /// Makes the section writable if it does not exist yet, also when `flags` does not need it.
+    new_writable: bool = false,
 }) (Error || error{
     UnsupportedSectionFlags,
     TlsSectionUnavailable,
@@ -7313,7 +7315,7 @@ fn mapInputSection(elf: *Elf, opts: struct {
             if (!opts.flags.ALLOC) break :parent elf.ni.elf;
             if (opts.flags.EXECINSTR) break :parent elf.ni.text;
             if (opts.flags.TLS) break :parent elf.ni.tls.unwrap().?;
-            if (opts.flags.WRITE) break :parent elf.ni.data;
+            if (opts.flags.WRITE or opts.new_writable) break :parent elf.ni.data;
             break :parent elf.ni.rodata;
         };
         assert(gop.index == elf.shdrs.items.len);
@@ -7324,6 +7326,7 @@ fn mapInputSection(elf: *Elf, opts: struct {
                 // We need to decompress the section for linking.
                 var flags = opts.flags;
                 flags.COMPRESSED = false;
+                if (opts.new_writable) flags.WRITE = true;
                 break :flags flags;
             },
             .entsize = std.math.lossyCast(u32, opts.entsize),
@@ -7388,6 +7391,8 @@ fn navSection(elf: *Elf, nav_resolved: InternPool.Nav.Resolved) Error!Section.In
                     nav_resolved.@"threadlocal",
             },
             .entsize = 0,
+            // A constant can have runtime relocations, and variables can follow in the same section.
+            .new_writable = elf.ehdrType() != .REL and !ip.isFunctionType(nav_resolved.type),
         })) |shndx| {
             return shndx;
         } else |err| switch (err) {

@@ -124,6 +124,7 @@ pub fn write(list: AtomList, buffer: *std.Io.Writer.Allocating, undefs: anytype,
     }
 
     try elf_file.base.file.?.writePositionalAll(io, buffer.written(), list.offset(elf_file));
+    try list.firstAtom(elf_file).clearAlignmentGap(elf_file);
     buffer.clearRetainingCapacity();
 }
 

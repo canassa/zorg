@@ -141,6 +141,20 @@ pub fn freeListEligible(self: Atom, elf_file: *Elf) bool {
     return surplus >= Elf.min_text_capacity;
 }
 
+/// The file can have old contents of another section between the previous atom and this one.
+pub fn clearAlignmentGap(self: Atom, elf_file: *Elf) !void {
+    const prev = self.prevAtom(elf_file) orelse return;
+    var pos: u64 = @as(u64, @intCast(prev.value)) + prev.size;
+    const end: u64 = @intCast(self.value);
+    const shdr = elf_file.sections.items(.shdr)[self.output_section_index];
+    const zeroes: [256]u8 = @splat(0);
+    while (pos < end) {
+        const len = @min(end - pos, zeroes.len);
+        try elf_file.base.file.?.writePositionalAll(elf_file.base.comp.io, zeroes[0..len], shdr.sh_offset + pos);
+        pos += len;
+    }
+}
+
 pub fn free(self: *Atom, elf_file: *Elf) void {
     log.debug("freeAtom atom({f}) ({s})", .{ self.ref(), self.name(elf_file) });
 

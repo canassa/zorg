@@ -205,6 +205,9 @@
         .posix = .{
             .path = "posix",
         },
+        .custom_section = .{
+            .path = "custom_section",
+        },
         .elf2 = .{
             .path = "elf2",
         },

@@ -1385,7 +1385,10 @@ fn updateNavCode(
 
     const mod = zcu.navFileScope(nav_index).mod.?;
     const target = &mod.resolved_target.result;
-    const required_alignment = switch (nav.resolved.?.@"align") {
+    // A program can read a section which it has named itself as an array, from `__start_name` to
+    // `__stop_name`, so there must not be anything between the variables which is not needed.
+    const tight = stt_bits != elf.STT_FUNC and nav.resolved.?.@"linksection" != .none;
+    const required_alignment = if (tight) zcu.navAlignment(nav_index) else switch (nav.resolved.?.@"align") {
         .none => switch (mod.optimize_mode) {
             .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
             .small => target_util.minFunctionAlignment(target),
@@ -1416,7 +1419,7 @@ fn updateNavCode(
         const capacity = atom_ptr.capacity(elf_file);
         const need_realloc = code.len > capacity or !required_alignment.check(@intCast(atom_ptr.value));
         if (need_realloc) {
-            self.allocateAtom(atom_ptr, true, elf_file) catch |err|
+            self.allocateAtom(atom_ptr, !tight, elf_file) catch |err|
                 return elf_file.base.cgFail(nav_index, "failed to allocate atom: {s}", .{@errorName(err)});
 
             log.debug("growing {f} from 0x{x} to 0x{x}", .{ nav.fqn.fmt(ip), old_vaddr, atom_ptr.value });
@@ -1428,7 +1431,7 @@ fn updateNavCode(
             // TODO shrink section size
         }
     } else {
-        self.allocateAtom(atom_ptr, true, elf_file) catch |err|
+        self.allocateAtom(atom_ptr, !tight, elf_file) catch |err|
             return elf_file.base.cgFail(nav_index, "failed to allocate atom: {s}", .{@errorName(err)});
 
         errdefer self.freeNavMetadata(elf_file, sym_index);
@@ -1465,6 +1468,8 @@ fn updateNavCode(
         elf_file.base.file.?.writePositionalAll(io, code, file_offset) catch |err|
             return elf_file.base.cgFail(nav_index, "failed to write to output file: {t}", .{err});
         log.debug("writing {f} from 0x{x} to 0x{x}", .{ nav.fqn.fmt(ip), file_offset, file_offset + code.len });
+        if (tight) atom_ptr.clearAlignmentGap(elf_file) catch |err|
+            return elf_file.base.cgFail(nav_index, "failed to write to output file: {t}", .{err});
     }
 }
 
@@ -1508,7 +1513,7 @@ fn updateTlv(
     const gop = try self.tls_variables.getOrPut(gpa, atom_ptr.atom_index);
     assert(!gop.found_existing); // TODO incremental updates
 
-    self.allocateAtom(atom_ptr, true, elf_file) catch |err|
+    self.allocateAtom(atom_ptr, nav.resolved.?.@"linksection" == .none, elf_file) catch |err|
         return elf_file.base.cgFail(nav_index, "failed to allocate atom: {s}", .{@errorName(err)});
     sym.value = 0;
     esym.st_value = 0;

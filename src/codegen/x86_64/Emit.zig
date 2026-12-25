@@ -186,14 +186,18 @@ pub fn emitMir(emit: *Emit) Error!void {
                         else => {},
                     }
                     if (emit.bin_file.cast(.elf) != null or emit.bin_file.cast(.elf2) != null) {
+                        const is_loaded = emit.pic and target.is_extern;
+                        if (!is_loaded and lowered_inst.encoding.mnemonic != .lea) {
+                            const inst = lowered_inst.withSymbol(reloc.op_index, emit.pic) catch |err|
+                                return emit.failSymbol(lowered_inst, @errorName(err));
+                            try emit.encodeInst(inst, reloc_info);
+                            continue :lowered_inst;
+                        }
+                        try emit.verifySymbolLoad(lowered_inst, reloc.op_index);
                         if (!emit.pic) switch (lowered_inst.encoding.mnemonic) {
                             .lea => try emit.encodeInst(try .new(.none, .mov, &.{
                                 lowered_inst.ops[0],
                                 .{ .imm = .s(0) },
-                            }, emit.lower.target), reloc_info),
-                            .mov => try emit.encodeInst(try .new(.none, .mov, &.{
-                                lowered_inst.ops[0],
-                                .{ .mem = .initSib(lowered_inst.ops[reloc.op_index].mem.sib.ptr_size, .{}) },
                             }, emit.lower.target), reloc_info),
                             else => unreachable,
                         } else if (target.is_extern) switch (lowered_inst.encoding.mnemonic) {
@@ -219,13 +223,10 @@ pub fn emitMir(emit: *Emit) Error!void {
                                 lowered_inst.ops[0],
                                 .{ .mem = .initRip(.none, 0) },
                             }, emit.lower.target), reloc_info),
-                            .mov => try emit.encodeInst(try .new(.none, .mov, &.{
-                                lowered_inst.ops[0],
-                                .{ .mem = .initRip(lowered_inst.ops[reloc.op_index].mem.sib.ptr_size, 0) },
-                            }, emit.lower.target), reloc_info),
                             else => unreachable,
                         }
                     } else if (emit.bin_file.cast(.macho)) |_| {
+                        try emit.verifySymbolLoad(lowered_inst, reloc.op_index);
                         if (target.is_extern) switch (lowered_inst.encoding.mnemonic) {
                             .lea => try emit.encodeInst(try .new(.none, .mov, &.{
                                 lowered_inst.ops[0],
@@ -256,6 +257,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                             else => unreachable,
                         }
                     } else if (emit.bin_file.cast(.coff)) |_| {
+                        try emit.verifySymbolLoad(lowered_inst, reloc.op_index);
                         if (target.is_dll_import) switch (lowered_inst.encoding.mnemonic) {
                             .lea => try emit.encodeInst(try .new(.none, .mov, &.{
                                 lowered_inst.ops[0],
@@ -294,6 +296,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                 .tlv => |target| {
                     // These are the only instructions which write registers that MIR does not name.
                     // `Slots.usesThreadLocal` and `SlotCheck.isThreadLocal` know about them.
+                    try emit.verifySymbolLoad(lowered_inst, reloc.op_index);
                     if (emit.bin_file.cast(.elf) != null or emit.bin_file.cast(.elf2) != null) {
                         if (target.is_extern) {
                             try emit.encodeExternTls(lowered_inst, reloc.off, target.symbol);
@@ -974,6 +977,21 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
             @tagName(reloc.target), @tagName(emit.bin_file.tag),
         }),
     };
+}
+
+/// Several instructions replace this one, or one that only has the same register. They know nothing about an index
+/// or about other operands.
+fn verifySymbolLoad(emit: *Emit, inst: Instruction, op_index: usize) Error!void {
+    switch (inst.encoding.mnemonic) {
+        .lea, .mov => if (op_index == 1 and inst.ops[0] == .reg and inst.ops[0].reg.isClass(.general_purpose) and
+            inst.ops[1].mem.scaleIndex() == null) return,
+        else => {},
+    }
+    return emit.failSymbol(inst, "SymbolOperand");
+}
+
+fn failSymbol(emit: *Emit, inst: Instruction, reason: []const u8) Error {
+    return emit.fail("no relocation for the symbol in '{f}' (Zig compiler bug): {s}", .{ inst, reason });
 }
 
 /// Loads or takes the address of a thread local variable that another module can define, for ELF.

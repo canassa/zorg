@@ -345,6 +345,24 @@ pub const Instruction = struct {
         return inst;
     }
 
+    /// The same instruction with the address of a symbol in the memory operand, which a relocation adds to the last
+    /// four bytes. Everything else that the operand can have has no place next to it.
+    pub fn withSymbol(inst: Instruction, op_index: usize, is_pcrel: bool) error{ SymbolWithIndex, SymbolBeforeImmediate }!Instruction {
+        const mem = inst.ops[op_index].mem;
+        const scale_index = mem.scaleIndex();
+        if (is_pcrel and scale_index != null) return error.SymbolWithIndex;
+        // One of the registers is in an immediate.
+        if (inst.encoding.data.op_en == .rvmr) return error.SymbolBeforeImmediate;
+        for (inst.ops[op_index + 1 ..]) |op| if (op == .imm) return error.SymbolBeforeImmediate;
+        // The operand has the same type as before, so the encoding stays.
+        var result = inst;
+        result.ops[op_index] = .{ .mem = if (is_pcrel)
+            .initRip(mem.sib.ptr_size, 0)
+        else
+            .initSib(mem.sib.ptr_size, .{ .scale_index = scale_index }) };
+        return result;
+    }
+
     pub fn format(inst: Instruction, w: *Writer) Writer.Error!void {
         switch (inst.prefix) {
             .none, .directive => {},
@@ -1961,6 +1979,42 @@ test "lower NP encoding" {
 
     try enc.encode(.syscall, &.{});
     try expectEqualHexStrings("\x0f\x05", enc.code(), "syscall");
+}
+
+test "the address of a symbol is in the last four bytes" {
+    const symbol: Instruction.Memory = .initSib(.dword, .{ .base = .{ .uav = undefined } });
+    const indexed: Instruction.Memory = .initSib(.dword, .{ .base = .{ .uav = undefined }, .scale_index = .{ .index = .rdx, .scale = 4 } });
+    const wide: Instruction.Memory = .initSib(.xword, .{ .base = .{ .uav = undefined } });
+    const ecx: Instruction.Operand = .{ .reg = .ecx };
+    const xmm1: Instruction.Operand = .{ .reg = .xmm1 };
+    const Case = struct { Instruction.Mnemonic, []const Instruction.Operand, usize, anyerror![]const u8, anyerror![]const u8 };
+    for ([_]Case{
+        .{ .mov, &.{ ecx, .{ .mem = symbol } }, 1, "\x8b\x0c\x25", "\x8b\x0d" },
+        .{ .mov, &.{ .{ .mem = symbol }, ecx }, 0, "\x89\x0c\x25", "\x89\x0d" },
+        .{ .add, &.{ ecx, .{ .mem = symbol } }, 1, "\x03\x0c\x25", "\x03\x0d" },
+        .{ .mov, &.{ ecx, .{ .mem = indexed } }, 1, "\x8b\x0c\x95", error.SymbolWithIndex },
+        .{ .mov, &.{ .{ .mem = indexed }, ecx }, 0, "\x89\x0c\x95", error.SymbolWithIndex },
+        .{ .vaddps, &.{ xmm1, .{ .reg = .xmm2 }, .{ .mem = wide } }, 2, "\xc5\xe8\x58\x0c\x25", "\xc5\xe8\x58\x0d" },
+        .{ .cmp, &.{ .{ .mem = symbol }, .{ .imm = .u(1) } }, 0, error.SymbolBeforeImmediate, error.SymbolBeforeImmediate },
+        .{ .imul, &.{ ecx, .{ .mem = symbol }, .{ .imm = .u(3) } }, 1, error.SymbolBeforeImmediate, error.SymbolBeforeImmediate },
+        .{ .vblendvps, &.{ xmm1, .{ .reg = .xmm2 }, .{ .mem = wide }, .{ .reg = .xmm3 } }, 2, error.SymbolBeforeImmediate, error.SymbolBeforeImmediate },
+    }) |case| {
+        const mnemonic, const ops, const op_index, const absolute, const pcrel = case;
+        const inst: Instruction = try .new(.none, mnemonic, ops, &test_target);
+        for ([_]anyerror![]const u8{ absolute, pcrel }, [_]bool{ false, true }) |expected, is_pcrel| {
+            const result = inst.withSymbol(op_index, is_pcrel);
+            const start = expected catch |err| {
+                try testing.expectError(err, result);
+                continue;
+            };
+            var buf: [16]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&buf);
+            try (try result).encode(&writer, .{});
+            const code = writer.buffered();
+            try testing.expectEqualSlices(u8, start, code[0 .. code.len - 4]);
+            try testing.expectEqualSlices(u8, &@as([4]u8, @splat(0)), code[code.len - 4 ..]);
+        }
+    }
 }
 
 fn invalidInstruction(mnemonic: Instruction.Mnemonic, ops: []const Instruction.Operand) !void {

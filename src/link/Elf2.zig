@@ -86,6 +86,9 @@ default_version_globals: std.array_hash_map.Custom(Symbol.Global.Index, void, vo
 /// Set of all strong undef globals which we have also not yet seen defined in any input DSO. We
 /// maintain this set to allow efficient reporting of "undefined global symbol" errors.
 unknown_globals: std.array_hash_map.Auto(Symbol.Global.Index, void),
+/// Set of all undef globals for which a copy relocation was requested, but which are protected in the
+/// input DSO that defines them. That DSO would not use the copy. See `isUncopyableGlobalUsed`.
+uncopyable_globals: std.array_hash_map.Auto(Symbol.Global.Index, void),
 /// Key is a global which has multiple definitions, one an actual definition for that global, and
 /// the other because it is an alias for another global (see `Symbol.Global.Index.resolveAlias`).
 defined_alias_globals: std.array_hash_map.Auto(Symbol.Global.Index, void),
@@ -2374,6 +2377,8 @@ const DsoGlobals = struct {
         /// section. I know this sounds like a terrible hack, but it is *genuinely* how you're
         /// supposed to do this. Copy relocations suck.
         alignment: Alignment,
+        /// Whether the visibility is `STV_PROTECTED`, so the DSO always uses its own definition.
+        protected: bool,
 
         const Key = struct {
             name: []const u8,
@@ -3224,6 +3229,7 @@ fn updateGlobalDynamic(elf: *Elf, orig_gsi: Symbol.Global.Index, force_apply_rel
         }
     }
 
+    _ = elf.uncopyable_globals.swapRemove(gsi);
     const want_copy_rel: bool = copy: {
         if (elf.base.comp.config.output_mode != .Exe) {
             // Only executables can contain copy relocations.
@@ -3246,6 +3252,11 @@ fn updateGlobalDynamic(elf: *Elf, orig_gsi: Symbol.Global.Index, force_apply_rel
         };
         if (dso_global.type != .OBJECT) {
             // We can only create copy relocations for `STT_OBJECT` symbols.
+            break :copy false;
+        }
+        if (dso_global.protected) {
+            // The DSO would not use the copy. `flush` reports an error if it is still needed then.
+            try elf.uncopyable_globals.put(gpa, gsi, {});
             break :copy false;
         }
         // A copy relocation was requested and is possible!
@@ -4999,6 +5010,7 @@ fn create(
         .globals_by_name = .empty,
         .default_version_globals = .empty,
         .unknown_globals = .empty,
+        .uncopyable_globals = .empty,
         .defined_alias_globals = .empty,
         .copied_globals = .empty,
         .versioned_dynsym_owners = .empty,
@@ -5089,6 +5101,7 @@ pub fn deinit(elf: *Elf) void {
     elf.globals_by_name.deinit(gpa);
     elf.default_version_globals.deinit(gpa);
     elf.unknown_globals.deinit(gpa);
+    elf.uncopyable_globals.deinit(gpa);
     elf.defined_alias_globals.deinit(gpa);
     elf.copied_globals.deinit(gpa);
     elf.versioned_dynsym_owners.deinit(gpa);
@@ -8584,6 +8597,7 @@ fn loadDso(
                         .type = sym.info.type,
                         .size = sym.size,
                         .alignment = sym_align,
+                        .protected = sym.other.visibility == .PROTECTED,
                     };
                 }
 
@@ -9780,51 +9794,7 @@ fn addSymbolRelocAssumeCapacityInner(
     const rela_index: Section.RelaIndex.Optional = r: {
         if (elf.shndx.dynamic == .UNDEF) break :r .none;
 
-        // If this is `true`, we will try to create a copy relocation for the target symbol if it is
-        // not locally defined. If the relocation value is always computed from the target symbol's
-        // value (even for an external target symbol), and if the target symbol might be of type
-        // STT_OBJECT, this should probably be `true`.
-        //
-        // The DSO which defines the symbol does not use the copy if it was linked with `-Bsymbolic`,
-        // if the symbol is protected, or if Zig compiled it. So never make a copy without need.
-        const try_copy_reloc: bool = switch (@"type".target) {
-            .rel => true,
-            .abs => switch (elf.nodeWantsDsoRelocation(node)) {
-                // The program does not read this value, so it is no reason for a copy. This is how
-                // debug info refers to a variable.
-                .no => false,
-                // A runtime relocation can store the address if there is space for all of it.
-                .yes => !@"type".action.simple.dest.isAddr(elf),
-                .yes_textrel => true,
-            },
-
-            .pltrel,
-            .pltabs,
-            .dtpoff,
-            .tpoff,
-            .size,
-            => false,
-
-            .special => switch (@"type".action.special) {
-                .larch_pcala_hi20,
-                .larch_pcala64_lo20,
-                .larch_pcala64_hi12,
-
-                .sparc_olo10,
-                .sparc_hix22,
-                => true,
-
-                .larch_b21,
-                .larch_b26,
-                .larch_call36,
-
-                .sparc_le_hix22,
-                .sparc_wdisp10,
-                .sparc_wdisp16,
-                => false,
-            },
-        };
-        if (try_copy_reloc) switch (target.unwrap()) {
+        if (elf.wantsStaticValue(node, @"type")) switch (target.unwrap()) {
             .local => {},
             .global => |gsi| if (!gsi.ptr(elf).status.want_static_value) {
                 gsi.ptr(elf).status.want_static_value = true;
@@ -9857,6 +9827,52 @@ fn addSymbolRelocAssumeCapacityInner(
 
     // Actually apply the new relocation!
     ri.get(elf).apply(elf);
+}
+/// Whether we will try to create a copy relocation for the target symbol of a relocation if it is
+/// not locally defined. If the relocation value is always computed from the target symbol's
+/// value (even for an external target symbol), and if the target symbol might be of type
+/// STT_OBJECT, this should probably be `true`.
+///
+/// The DSO which defines the symbol does not use the copy if it was linked with `-Bsymbolic`,
+/// if the symbol is protected, or if Zig compiled it. So never make a copy without need.
+fn wantsStaticValue(elf: *Elf, node: MappedFile.Node.Index, @"type": SymbolReloc.Type) bool {
+    return switch (@"type".target) {
+        .rel => true,
+        .abs => switch (elf.nodeWantsDsoRelocation(node)) {
+            // The program does not read this value, so it is no reason for a copy. This is how
+            // debug info refers to a variable.
+            .no => false,
+            // A runtime relocation can store the address if there is space for all of it.
+            .yes => !@"type".action.simple.dest.isAddr(elf),
+            .yes_textrel => true,
+        },
+
+        .pltrel,
+        .pltabs,
+        .dtpoff,
+        .tpoff,
+        .size,
+        => false,
+
+        .special => switch (@"type".action.special) {
+            .larch_pcala_hi20,
+            .larch_pcala64_lo20,
+            .larch_pcala64_hi12,
+
+            .sparc_olo10,
+            .sparc_hix22,
+            => true,
+
+            .larch_b21,
+            .larch_b26,
+            .larch_call36,
+
+            .sparc_le_hix22,
+            .sparc_wdisp10,
+            .sparc_wdisp16,
+            => false,
+        },
+    };
 }
 /// Adds the runtime relocation which a relocation needs when creating a DSO, if any. Asserts that
 /// `.rela.dyn` has capacity for it.
@@ -10859,13 +10875,39 @@ fn isUnknownGlobalUsed(elf: *Elf, gsi: Symbol.Global.Index) std.mem.Allocator.Er
     defer symbols.deinit(gpa);
     try symbols.put(gpa, .global(gsi), {});
     if (gsi.findAliaser(elf)) |alias_gsi| try symbols.put(gpa, .global(alias_gsi), {});
+    return elf.isAnySymbolUsed(zcu, &symbols);
+}
+/// Whether something that the program requires still needs a value of `gsi` which is known at link time.
+fn isUncopyableGlobalUsed(elf: *Elf, gsi: Symbol.Global.Index) std.mem.Allocator.Error!bool {
+    const zcu = elf.base.comp.zcu orelse return true;
+    if (zcu.generation == 0) return true;
+
+    var symbols: std.array_hash_map.Auto(Symbol.Id, void) = .empty;
+    defer symbols.deinit(elf.base.comp.gpa);
+    for ([_]?Symbol.Global.Index{ gsi, gsi.findAliaser(elf) }) |maybe_gsi| {
+        const target: Symbol.Id = .global(maybe_gsi orelse continue);
+        var ri = target.index(elf).ptr(elf).first_target_reloc;
+        while (ri != .none) : (ri = ri.get(elf).next) {
+            const node = ri.get(elf).node.unwrap().?;
+            if (!elf.wantsStaticValue(node, ri.get(elf).type)) continue;
+            if (try elf.isNodeUsed(zcu, node, &symbols)) return true;
+        }
+    }
+    return elf.isAnySymbolUsed(zcu, &symbols);
+}
+/// Whether something reachable refers to one of `symbols`. Adds more symbols to `symbols`.
+fn isAnySymbolUsed(
+    elf: *Elf,
+    zcu: *Zcu,
+    symbols: *std.array_hash_map.Auto(Symbol.Id, void),
+) std.mem.Allocator.Error!bool {
     var i: usize = 0;
     while (i < symbols.count()) : (i += 1) {
         const target = symbols.keys()[i];
         var ri = target.index(elf).ptr(elf).first_target_reloc;
         while (ri != .none) : (ri = ri.get(elf).next) {
             if (ri.get(elf).is_weak_use) continue;
-            if (try elf.isNodeUsed(zcu, ri.get(elf).node.unwrap().?, &symbols)) return true;
+            if (try elf.isNodeUsed(zcu, ri.get(elf).node.unwrap().?, symbols)) return true;
         }
         if (elf.ehdrType() == .REL) continue;
         for (elf.got_relocs.items) |*reloc| {
@@ -10875,7 +10917,7 @@ fn isUnknownGlobalUsed(elf: *Elf, gsi: Symbol.Global.Index) std.mem.Allocator.Er
                 .symbol, .tpoff, .tlsgd0, .tlsgd1 => |sym| if (sym != target) continue,
                 .reserved, .tlsld0, .tlsld1 => continue,
             }
-            if (try elf.isNodeUsed(zcu, node, &symbols)) return true;
+            if (try elf.isNodeUsed(zcu, node, symbols)) return true;
         }
     }
     return false;
@@ -10957,6 +10999,19 @@ fn flushInner(
         }
     }
     if (any_undefined) return error.AlreadyReported;
+
+    var any_uncopyable = false;
+    for (elf.uncopyable_globals.keys()) |gsi| {
+        if (!try elf.isUncopyableGlobalUsed(gsi)) continue;
+        any_uncopyable = true;
+        const dso_global = elf.dso_globals.find(gsi.name(elf), gsi.version(elf)) orelse
+            elf.dso_globals.findDefaultVersion(gsi.name(elf)).?;
+        diags.addUpdateError(
+            "cannot copy '{s}' into the executable: the symbol is protected in shared library '{s}'",
+            .{ gsi.rawName(elf).slice(elf), dso_global.soname.slice(elf) },
+        );
+    }
+    if (any_uncopyable) return error.AlreadyReported;
 
     if (elf.defined_alias_globals.count() > 0) {
         for (elf.defined_alias_globals.keys()) |gsi| {

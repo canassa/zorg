@@ -1,4 +1,4 @@
-//! Usage: update_exported_variable ZIG ZIG_LIB_DIR LIBRARY DYNAMIC_LINKER WORK_DIR
+//! Usage: update_exported_variable ZIG ZIG_LIB_DIR LIBRARY DYNAMIC_LINKER WORK_DIR [--protected]
 //!
 //! Builds a program with incremental updates which start and stop to use a variable of the shared
 //! library, and runs it after each one.
@@ -41,6 +41,36 @@ const update_sources = [_][]const u8{
     ,
 };
 
+/// For a library which protects the variable.
+const protected_sources = [_][]const u8{
+    // Works without a copy.
+    \\extern var variable: u32;
+    \\extern fn increment() void;
+    \\extern fn address() *u32;
+    \\pub fn main() u8 {
+    \\    increment();
+    \\    return if (variable == 2 and address() == &variable) 0 else 1;
+    \\}
+    ,
+    // Needs a copy.
+    \\extern var variable: u32;
+    \\const pointer: *u32 linksection(".rodata") = &variable;
+    \\pub fn main() u8 {
+    \\    return @intCast(@as(*const volatile *u32, &pointer).*.*);
+    \\}
+    ,
+    // The same as at first. The error has to go away.
+    \\extern var variable: u32;
+    \\extern fn increment() void;
+    \\extern fn address() *u32;
+    \\pub fn main() u8 {
+    \\    increment();
+    \\    return if (variable == 2 and address() == &variable) 0 else 1;
+    \\}
+    ,
+};
+const protected_error = "cannot copy 'variable' into the executable: the symbol is protected in shared library";
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -52,6 +82,8 @@ pub fn main(init: std.process.Init) !void {
     const dynamic_linker = args[4];
     const dir = try cwd.createDirPathOpen(io, args[5], .{});
     defer dir.close(io);
+    const protected = args.len > 6;
+    const sources: []const []const u8 = if (protected) &protected_sources else &update_sources;
 
     for ([_][]const []const u8{ &.{}, &.{"-fstrip"}, &.{"-fPIE"} }) |flags| {
         var argv: std.ArrayList([]const u8) = .empty;
@@ -89,10 +121,18 @@ pub fn main(init: std.process.Init) !void {
         var reader = compiler.stdout.?.readerStreaming(io, &buffer);
         const client: std.zig.Client = .{ .in = &reader.interface, .out = &writer.interface };
 
-        for (update_sources, 0..) |source, update_index| {
+        for (sources, 0..) |source, update_index| {
             try dir.writeFile(io, .{ .sub_path = "program.zig", .data = source });
             try client.serveBodylessMessage(.update);
-            const digest = try receiveResult(arena, &client);
+            const digest = switch (try receiveResult(arena, &client)) {
+                .digest => |digest| digest,
+                .@"error" => |message| {
+                    if (protected and update_index == 1 and
+                        std.mem.startsWith(u8, message, protected_error)) continue;
+                    std.debug.panic("update {d}: {s}", .{ update_index, message });
+                },
+            };
+            if (protected and update_index == 1) @panic("missing error for the protected variable");
             const program = try std.fmt.allocPrint(arena, "./.zig-cache/o/{s}/program", .{
                 &std.Build.Cache.binToHex(digest),
             });
@@ -107,7 +147,9 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn receiveResult(arena: std.mem.Allocator, client: *const std.zig.Client) !std.Build.Cache.BinDigest {
+const Result = union(enum) { digest: std.Build.Cache.BinDigest, @"error": []const u8 };
+
+fn receiveResult(arena: std.mem.Allocator, client: *const std.zig.Client) !Result {
     var digest: ?std.Build.Cache.BinDigest = null;
     while (true) {
         const header = try client.receiveMessage();
@@ -118,8 +160,11 @@ fn receiveResult(arena: std.mem.Allocator, client: *const std.zig.Client) !std.B
             },
             .error_bundle => {
                 const errors = try std.zig.Server.allocErrorBundle(arena, body);
-                if (errors.errorMessageCount() > 0) return error.CompileErrors;
-                return digest orelse error.MissingDigest;
+                if (errors.errorMessageCount() > 0) {
+                    const message = errors.getErrorMessage(errors.getMessages()[0]);
+                    return .{ .@"error" = errors.nullTerminatedString(message.msg) };
+                }
+                return .{ .digest = digest orelse return error.MissingDigest };
             },
             else => {},
         }

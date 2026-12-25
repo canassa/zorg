@@ -14,6 +14,7 @@ pub fn build(b: *Build) void {
         addThreadLocalPointer(b, test_step, b.graph.host, .dynamic, false);
         addThreadLocalPointer(b, test_step, b.graph.host, .dynamic, true);
         addExportedVariable(b, test_step, b.graph.host);
+        addCopiedVariable(b, test_step, b.graph.host);
     }
 
     const x86_64_linux_target: Build.ResolvedTarget = b.resolveTargetQuery(.{
@@ -116,22 +117,82 @@ fn addExportedVariable(b: *Build, test_step: *Build.Step, target: Build.Resolved
             };
         }
 
-        const update = b.addExecutable(.{
-            .name = "update_exported_variable",
+        addExportedVariableUpdates(b, test_step, target, lib, false);
+    }
+}
+
+fn addExportedVariableUpdates(
+    b: *Build,
+    test_step: *Build.Step,
+    target: Build.ResolvedTarget,
+    lib: *Build.Step.Compile,
+    protected: bool,
+) void {
+    const update = b.addExecutable(.{
+        .name = "update_exported_variable",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("update_exported_variable.zig"),
+            .target = target,
+            .optimize = .debug,
+        }),
+    });
+    const run = b.addRunArtifact(update);
+    run.addFileArg(.zig_exe);
+    run.addDirectoryArg(.zig_lib);
+    run.addFileArg(lib.getEmittedBin());
+    run.addArg(target.result.dynamic_linker.get() orelse return);
+    _ = run.addOutputDirectoryArg("update");
+    if (protected) run.addArg("--protected");
+    run.expectExitCode(0);
+    test_step.dependOn(&run.step);
+}
+
+/// A copy of a variable works if its library uses the copy, which it never does if it is protected.
+fn addCopiedVariable(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {
+    for ([_]bool{ false, true }) |protected| {
+        const lib_module = b.createModule(.{
+            .root_source_file = if (protected) b.path("protected_variable.zig") else null,
+            .target = target,
+            .optimize = .debug,
+            .single_threaded = true,
+        });
+        if (!protected) lib_module.addCSourceFile(.{ .file = b.path("exported_variable.c") });
+        const lib = b.addLibrary(.{
+            .name = if (protected) "elf2-protected-variable" else "elf2-copied-variable",
+            .linkage = .dynamic,
+            .root_module = lib_module,
+        });
+        if (protected) {
+            lib.use_new_linker = true;
+            lib.use_llvm = false;
+        }
+
+        const exe = b.addExecutable(.{
+            .name = if (protected) "elf2-copy-protected-variable" else "elf2-copy-variable",
             .root_module = b.createModule(.{
-                .root_source_file = b.path("update_exported_variable.zig"),
+                .root_source_file = b.path("copy_exported_variable.zig"),
                 .target = target,
                 .optimize = .debug,
+                .link_libc = true,
             }),
         });
-        const run = b.addRunArtifact(update);
-        run.addFileArg(.zig_exe);
-        run.addDirectoryArg(.zig_lib);
-        run.addFileArg(lib.getEmittedBin());
-        run.addArg(target.result.dynamic_linker.get() orelse continue);
-        _ = run.addOutputDirectoryArg("update");
-        run.expectExitCode(0);
-        test_step.dependOn(&run.step);
+        exe.use_new_linker = true;
+        exe.use_llvm = false;
+        exe.pie = false;
+        exe.root_module.linkLibrary(lib);
+
+        if (protected) {
+            exe.expect_errors = .{
+                .contains = "error: cannot copy 'variable' into the executable: the symbol is protected in shared library '/?/'",
+            };
+            exe.getEmittedBin().addStepDependencies(test_step);
+            addExportedVariableUpdates(b, test_step, target, lib, true);
+        } else {
+            const run = b.addRunArtifact(exe);
+            run.expectExitCode(0);
+            run.skip_foreign_checks = true;
+            test_step.dependOn(&run.step);
+        }
     }
 }
 

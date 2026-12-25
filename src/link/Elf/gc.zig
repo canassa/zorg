@@ -16,6 +16,15 @@ fn collectRoots(roots: *std.array_list.Managed(*Atom), elf_file: *Elf) !void {
     }
 
     if (elf_file.zigObjectPtr()) |zo| {
+        // A declaration with a `linksection` keeps its place in that section, where the program or
+        // the system can find it without a reference. So its relocations must always be applied.
+        const ip = &elf_file.base.comp.zcu.?.intern_pool;
+        for (zo.navs.keys(), zo.navs.values()) |nav_index, meta| {
+            const resolved = ip.getNav(nav_index).resolved orelse continue;
+            if (resolved.@"linksection" == .none) continue;
+            try markSymbol(zo.symbol(meta.symbol_index), roots, elf_file);
+        }
+
         for (0..zo.global_symbols.items.len) |i| {
             const ref = zo.resolveSymbol(@intCast(i | ZigObject.global_symbol_bit), elf_file);
             const sym = elf_file.symbol(ref) orelse continue;

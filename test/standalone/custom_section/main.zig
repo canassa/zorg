@@ -1,5 +1,8 @@
 //! Reads sections with a custom name as arrays, from `__start_name` to `__stop_name`.
 const std = @import("std");
+const builtin = @import("builtin");
+const elf = std.elf;
+const linux = std.os.linux;
 const Entry = extern struct { id: u64, check: u64 };
 const Triple = extern struct { id: u64, check: u64, zero: u64 = 0 };
 
@@ -23,6 +26,39 @@ export var gap_a: u8 linksection("gaps") = 0xff;
 export var gap_b: u64 align(64) linksection("gaps") = 0xff;
 export var gap_c: u8 linksection("gaps") = 0xff;
 export var gap_d: u64 align(64) linksection("gaps") = 0xff;
+
+// Nothing except `__start_links` refers to the entries.
+const Link = extern struct { id: u64, value: *const u64, call: *const fn () callconv(.c) u64 };
+var link_value: u64 = 10;
+fn linkCall() callconv(.c) u64 {
+    return link_value + 1;
+}
+export var link_a: Link linksection("links") = .{ .id = 1, .value = &link_value, .call = &linkCall };
+export var link_b: Link linksection("links") = .{ .id = 2, .value = &link_value, .call = &linkCall };
+
+// Nothing refers to these. There is no `__start_name` for such names, but the system or a tool can read them.
+const Pointer = *const fn () callconv(.c) u64;
+export const registry_a: Pointer linksection(".registry") = &linkCall;
+const registry_b: Pointer linksection(".registry") = &linkCall;
+export const ctors_a: Pointer linksection(".ctors") = &linkCall;
+const ctors_b: Pointer linksection(".ctors") = &linkCall;
+export const fini_a: Pointer linksection(".fini_array") = &linkCall;
+const fini_b: Pointer linksection(".fini_array") = &linkCall;
+comptime {
+    _ = &registry_b;
+    _ = &ctors_b;
+    _ = &fini_b;
+}
+
+var init_count: u32 = 0;
+fn initCall() callconv(.c) void {
+    init_count += 1;
+}
+export const init_a: *const fn () callconv(.c) void linksection(".init_array") = &initCall;
+const init_b: *const fn () callconv(.c) void linksection(".init_array") = &initCall;
+comptime {
+    _ = &init_b;
+}
 
 export threadlocal var tls_a: u8 linksection("tls") = 0xff;
 export threadlocal var tls_b: u64 align(64) linksection("tls") = 0xff;
@@ -62,12 +98,60 @@ pub fn main() void {
     check("words", Section("words", u64).entries(), 6, 3);
     check("triples", Section("triples", Triple).entries(), 6, 3);
 
+    const links = Section("links", Link).entries();
+    if (links.len != 2) std.debug.panic("links: {d} entries", .{links.len});
+    for (links) |*link| {
+        // The pointers must not be null, `volatile` keeps the check.
+        const addresses: *const volatile [3]usize = @ptrCast(link);
+        if (addresses[1] != @intFromPtr(&link_value) or addresses[2] != @intFromPtr(&linkCall))
+            std.debug.panic("links: {any}", .{addresses.*});
+        if (link.value.* != 10 or link.call() != 11) std.debug.panic("links: wrong value", .{});
+    }
+
+    checkPointers(".registry");
+    checkPointers(".ctors");
+    checkPointers(".fini_array");
+    // LLVM removes the one without an export.
+    if (init_count != 2 and !(init_count == 1 and builtin.zig_backend == .stage2_llvm))
+        std.debug.panic("{d} init functions", .{init_count});
+
     checkGaps("gaps");
     // The section contains the initial values for each thread.
     checkGaps("tls");
     checkThread();
     const thread = std.Thread.spawn(.{}, checkThread, .{}) catch |err| std.debug.panic("{t}", .{err});
     thread.join();
+}
+
+/// Finds the section with the section headers of the program.
+fn checkPointers(name: []const u8) void {
+    // The addresses in the file are not final then.
+    if (builtin.position_independent_executable) return;
+    var buffer: [1 << 16]u8 = undefined;
+    const fd: i32 = @intCast(linux.open("/proc/self/exe", .{}, 0));
+    defer _ = linux.close(fd);
+    const ehdr = read(fd, elf.Elf64_Ehdr, 0);
+    const names = read(fd, elf.Elf64_Shdr, ehdr.e_shoff + @as(u64, ehdr.e_shstrndx) * @sizeOf(elf.Elf64_Shdr));
+    std.debug.assert(linux.pread(fd, &buffer, names.sh_size, @intCast(names.sh_offset)) == names.sh_size);
+    for (0..ehdr.e_shnum) |i| {
+        const shdr = read(fd, elf.Elf64_Shdr, ehdr.e_shoff + i * @sizeOf(elf.Elf64_Shdr));
+        if (!std.mem.eql(u8, std.mem.sliceTo(buffer[shdr.sh_name..], 0), name)) continue;
+        const count = shdr.sh_size / @sizeOf(usize);
+        if (count != 2 and !(count == 1 and builtin.zig_backend == .stage2_llvm))
+            std.debug.panic("{s}: {d} entries", .{ name, count });
+        for (0..count) |entry| {
+            const address = read(fd, usize, shdr.sh_offset + entry * @sizeOf(usize));
+            if (address != @intFromPtr(&linkCall)) std.debug.panic("{s}: entry {d} is {x}", .{ name, entry, address });
+        }
+        return;
+    }
+    std.debug.panic("no section {s}", .{name});
+}
+
+fn read(fd: i32, comptime T: type, offset: u64) T {
+    var value: T = undefined;
+    std.debug.assert(linux.pread(fd, std.mem.asBytes(&value).ptr, @sizeOf(T), @intCast(offset)) == @sizeOf(T));
+    return value;
 }
 
 fn checkGaps(comptime name: []const u8) void {

@@ -1,4 +1,5 @@
-//! Proves that `Slots.zig`, `Copies.zig`, `DeadMoves.zig` and `Addresses.zig` did not change what a function does.
+//! Proves that `Slots.zig`, `Copies.zig`, `DeadMoves.zig`, `Addresses.zig` and `Retarget.zig` did not
+//! change what a function does.
 //!
 //! This shares no analysis with the passes. It looks at the machine instructions that MIR is lowered to and
 //! numbers the values of registers and slots, across branches and loops, for the code before and after the
@@ -451,7 +452,7 @@ const State = struct {
             8 => .sign_to_8,
             else => return null,
         } }) orelse return null;
-        return .{ .value = value, .size = size, .whole = whole };
+        return .{ .value = value, .size = size, .zero_from = if (dest_size == 4) 4 else 8, .whole = whole };
     }
 
     /// The name to use for the first `size` bytes of a slot. It does not depend on how the slot got its names.
@@ -1091,14 +1092,21 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction, symbo
             return;
         }
     };
+    // Writing the low bytes leaves the ones above them.
+    const zero_from = if (dest_size < 4 and state.regs[id].zero_to == 8) @max(state.regs[id].zero_from, dest_size) else 8;
     state.define(id, index);
+    state.regs[id].zero_from = zero_from;
     if (address) |parts| if (!parts.uses(state.regs[id].value)) {
         if (state.computed.items.len >= 32) state.dropComputed();
         try state.computed.append(check.temp(), .{ .value = state.regs[id].value, .address = parts });
     };
     if (dest_size >= 4) switch (mnemonic) {
         .movzx => state.regs[id].zero_from = operandBytes(inst.ops[1]),
-        .mov, .lea, .add, .sub, .@"and", .@"or", .xor, .movd, .vmovd => state.regs[id].zero_from = dest_size,
+        // zig fmt: off
+        .mov, .lea, .add, .sub, .@"and", .@"or", .xor, .movd, .vmovd, .movsx, .movsxd, .neg, .not, .imul,
+        .shl, .sal, .shr, .sar, .rol, .ror, .shlx, .shrx, .sarx, .rorx,
+        // zig fmt: on
+        => state.regs[id].zero_from = dest_size,
         else => {},
     };
 }
@@ -1152,6 +1160,10 @@ fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!
                     state.new_regs[id] = .{ .value = state.regs[id].value, .size = state.same[id] };
                 }
             };
+            if (hasOtherResult(old, new)) {
+                try check.stepOtherResult(index, state, old, new, code_before.offsetOf(i, 1));
+                continue;
+            }
             try check.step(index, state, old, code_before.offsetOf(i, 1));
             stepNew(state, new, check.writtenByCall(index));
         }
@@ -1208,6 +1220,37 @@ fn stepExtendingLoad(check: *SlotCheck, index: Index, state: *State, old: Instru
     state.new_regs[new_id] = reg orelse .init(name);
     state.same[new_id] = 0;
     for (&state.same_dwords) |*news| news.* &= ~(@as(u16, 1) << new_id);
+}
+
+/// Whether the same instruction writes another general purpose register.
+fn hasOtherResult(old: Instruction, new: Instruction) bool {
+    if (kindOf(old) != .writes_first) return false;
+    const old_id = regId(old.ops[0]) orelse return false;
+    const new_id = regId(new.ops[0]) orelse return false;
+    return old_id != new_id;
+}
+
+/// The result in the old code gets a name, and the register of the new code has it too.
+fn stepOtherResult(check: *SlotCheck, index: Index, state: *State, old: Instruction, new: Instruction, symbol_off: i32) Error!void {
+    const old_id = regId(old.ops[0]).?;
+    const new_id = regId(new.ops[0]).?;
+    const size = regBytes(old.ops[0].reg);
+    // The other bytes stay as they were in each of them.
+    const same = if (size >= 4) 8 else @max(size, state.sameBytes(old_id, new_id));
+    check.is_kept = false;
+    try check.step(index, state, old, symbol_off);
+    if (!check.is_kept) state.same[old_id] = 0;
+    _ = state.nameWhole(old_id, index);
+    const result = state.regs[old_id];
+    state.new_regs[new_id] = if (same == 8)
+        result
+    else if (same > size)
+        .{ .value = result.whole, .size = same }
+    else
+        .{ .value = result.value, .size = @min(result.size, size) };
+    state.same[new_id] = 0;
+    for (&state.same_dwords) |*news| news.* &= ~(@as(u16, 1) << new_id);
+    if (flagsOf(new).writes == .all) state.same_flags = true;
 }
 
 /// Follows an instruction in the new code, after `step` did so in the old code. It had the same inputs in both.
@@ -1288,6 +1331,24 @@ fn flagsOf(inst: Instruction) Flags {
     };
 }
 
+/// Whether the result and the flags are those of zero, whatever is in the register.
+fn isZeroing(inst: Instruction) bool {
+    return switch (inst.encoding.mnemonic) {
+        .xor, .sub => inst.ops[1] == .reg and inst.ops[0] == .reg and inst.ops[0].reg == inst.ops[1].reg and
+            inst.ops[0].reg.class() == .general_purpose and regBytes(inst.ops[0].reg) >= 4,
+        else => false,
+    };
+}
+
+/// Whether both operands of an instruction in the old code are registers with the same value.
+fn hasEqualOperands(state: *const State, inst: Instruction) bool {
+    const a = regId(inst.ops[0]) orelse return false;
+    const b = regId(inst.ops[1]) orelse return false;
+    if (inst.ops[0].reg.class() != .general_purpose or inst.ops[1].reg.class() != .general_purpose) return false;
+    const size = regBytes(inst.ops[0].reg);
+    return regBytes(inst.ops[1].reg) == size and state.regs[a].common(state.regs[b]) >= size;
+}
+
 /// Whether the old value of the first operand does not matter. Its upper bytes stay if it has less than 4.
 fn overwritesFirst(inst: Instruction) bool {
     const name = @tagName(inst.encoding.mnemonic);
@@ -1297,8 +1358,7 @@ fn overwritesFirst(inst: Instruction) bool {
         .pdep, .pext, .shlx, .shrx, .sarx, .rorx, .movd, .movq, .vmovd, .vmovq => true,
         // zig fmt: on
         .imul => inst.ops[2] != .none,
-        // Zero, whatever it was.
-        .xor, .sub => inst.ops[1] == .reg and inst.ops[0] == .reg and inst.ops[0].reg == inst.ops[1].reg and regBytes(inst.ops[0].reg) >= 4,
+        .xor, .sub => isZeroing(inst),
         else => std.mem.startsWith(u8, name, "set"),
     };
 }
@@ -1374,9 +1434,11 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
         if ((mnemonic == .div or mnemonic == .idiv) and size != 1) try check.verifyReg(index, state, rdx, rdx, if (size == 0) 8 else size);
     }
 
+    // Then it does not matter which value the new code has there.
+    const is_zero = isZeroing(new) and hasEqualOperands(state, old);
     for (old.ops, new.ops, 0..) |old_op, new_op, i| {
         const is_written = i == 0 and kind == .writes_first;
-        const is_read = !is_written or !overwritesFirst(old);
+        const is_read = !is_zero and (!is_written or !overwritesFirst(old));
         switch (old_op) {
             .none, .imm, .bytes => if (!std.meta.eql(old_op, new_op)) return check.fail(index, "another operand"),
             .reg => |old_reg| {
@@ -1384,14 +1446,18 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
                 const new_reg = new_op.reg;
                 const old_id = regId(old_op);
                 const new_id = regId(new_op);
-                if (is_written or old_id == null or new_id == null or old_reg.class() == .gphi or new_reg.class() == .gphi) {
+                if (old_id == null or new_id == null or old_reg.class() == .gphi or new_reg.class() == .gphi) {
                     if (old_reg != new_reg) return check.fail(index, "another register");
                 }
+                if (is_written and old_id != new_id) for ([_]Register{ .rsp, .rbp }) |frame_reg| {
+                    // Lowered code finds slots through them.
+                    if (old_id.? == frame_reg.id() or new_id.? == frame_reg.id()) return check.fail(index, "another register of the frame");
+                };
                 if (regBytes(old_reg) != regBytes(new_reg)) return check.fail(index, "a register of another size");
                 if (overwritesFirst(old) and i == 1 and old.ops[0] == .reg and old_reg == old.ops[0].reg and
                     (mnemonic == .xor or mnemonic == .sub))
                 {
-                    if (old_reg != new_reg) return check.fail(index, "a register that is not zero");
+                    if (new.ops[0].reg != new_reg) return check.fail(index, "a register that is not zero");
                     continue;
                 }
                 if (!is_read) continue;
@@ -1648,6 +1714,14 @@ const Test = struct {
         multiply: bits.Memory,
         move: struct { Register, Register },
         number: struct { Mir.Inst.Tag, Register, u32 },
+        /// Sets or changes one bit.
+        bit: struct { Mir.Inst.Fixes, Register, u32 },
+        two: struct { Mir.Inst.Tag, Register, Register },
+        shift: struct { Mir.Inst.Fixes, Register, Register },
+        add_load: struct { Register, bits.Memory },
+        set: Register,
+        /// Makes an integer from the `f32` in memory.
+        convert: struct { Register, bits.Memory },
         push: Register,
         pop: Register,
         /// Goes to this line if a flag is set, or always.
@@ -1682,6 +1756,12 @@ const Test = struct {
             .multiply => |mem| .{ .tag = .mul, .ops = .m, .data = .{ .x = .{ .payload = try code.add(mem) } } },
             .move => |x| .{ .tag = .mov, .ops = .rr, .data = .{ .rr = .{ .r1 = x[0], .r2 = x[1] } } },
             .number => |x| .{ .tag = x[0], .ops = .ri_u, .data = .{ .ri = .{ .r1 = x[1], .i = x[2] } } },
+            .bit => |x| .{ .tag = .bt, .ops = .ri_u, .data = .{ .ri = .{ .fixes = x[0], .r1 = x[1], .i = x[2] } } },
+            .two => |x| .{ .tag = x[0], .ops = .rr, .data = .{ .rr = .{ .r1 = x[1], .r2 = x[2] } } },
+            .shift => |x| .{ .tag = .sh, .ops = .rr, .data = .{ .rr = .{ .fixes = x[0], .r1 = x[1], .r2 = x[2] } } },
+            .add_load => |x| .{ .tag = .add, .ops = .rm, .data = .{ .rx = .{ .r1 = x[0], .payload = try code.add(x[1]) } } },
+            .set => |reg| .{ .tag = .set, .ops = .r, .data = .{ .r = .{ .fixes = ._z, .r1 = reg } } },
+            .convert => |x| .{ .tag = .cvttss2si, .ops = .rm, .data = .{ .rx = .{ .r1 = x[0], .payload = try code.add(x[1]) } } },
             .push => |reg| .{ .tag = .push, .ops = .r, .data = .{ .r = .{ .r1 = reg } } },
             .pop => |reg| .{ .tag = .pop, .ops = .r, .data = .{ .r = .{ .r1 = reg } } },
             .jump => |x| .{ .tag = .j, .ops = .inst, .data = .{ .inst = .{ .fixes = x[0], .inst = x[1] } } },
@@ -1782,6 +1862,18 @@ const Test = struct {
         const left = std.mem.countScalar(Mir.Inst.Tag, insts.items(.tag), .lea);
         if (left == count) try std.testing.expectEqualSlices(u32, extra, code.extra.items);
         return left;
+    }
+
+    /// Runs the passes with the check. Returns the instructions that are left, except for the one at the end.
+    fn countAfterPass(lines: []const Line) !usize {
+        var code: Test = try .init(lines);
+        defer code.deinit();
+        const calls = try callsOf(lines);
+        defer gpa.free(calls);
+        const sizes: [bits.FrameIndex.named_count + 2]u31 = @splat(64);
+        const insts = code.insts.slice();
+        try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto }, &encoder.test_target);
+        return insts.len - std.mem.countScalar(Mir.Inst.Ops, insts.items(.ops), .pseudo_dead_none) - 1;
     }
 
     fn check(before: []const Line, after: []const Line) !void {
@@ -2052,7 +2144,7 @@ const folds = struct {
         .{ "the address is the index too", true, &.{ lea, .{ .load = .{ .rax, indexed(rcx, 0, .rcx, .@"1") } }, .ret }, &.{ lea, .{ .load = .{ .rax, indexed(rcx, 0, .rcx, .@"1") } }, .ret } },
         .{ "the address is multiplied", true, &.{ .{ .lea = .{ .rax, at(rbx, 8) } }, .{ .multiply = at(.{ .reg = .rax }, 0) }, .ret }, &.{ .{ .lea = .{ .rax, at(rbx, 8) } }, .{ .multiply = at(.{ .reg = .rax }, 0) }, .ret } },
         .{ "a high byte is stored", true, &.{ .{ .lea = .{ .rcx, at(.{ .reg = .r8 }, 8) } }, .{ .store = .{ .{ .base = rcx, .mod = .{ .rm = .{ .size = .byte } } }, .ah } }, .ret }, &.{ .{ .lea = .{ .rcx, at(.{ .reg = .r8 }, 8) } }, .{ .store = .{ .{ .base = rcx, .mod = .{ .rm = .{ .size = .byte } } }, .ah } }, .ret } },
-        .{ "only two bytes are written", true, &.{ lea, .{ .load = .{ .cx, .{ .base = rcx, .mod = .{ .rm = .{ .size = .word } } } } }, .{ .move = .{ .rax, .rcx } }, .ret }, &.{ lea, .{ .load = .{ .cx, .{ .base = rcx, .mod = .{ .rm = .{ .size = .word } } } } }, .{ .move = .{ .rax, .rcx } }, .ret } },
+        .{ "only two bytes are written", true, &.{ lea, .{ .load = .{ .cx, .{ .base = rcx, .mod = .{ .rm = .{ .size = .word } } } } }, .{ .store = .{ at(.{ .reg = .rsi }, 0), .rcx } }, .ret }, &.{ lea, .{ .load = .{ .cx, .{ .base = rcx, .mod = .{ .rm = .{ .size = .word } } } } }, .{ .store = .{ at(.{ .reg = .rsi }, 0), .rcx } }, .ret } },
         .{ "a symbol and a number", true, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .fill = .{ at(rcx, 16), 1 } }, .ret }, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .fill = .{ at(rcx, 16), 1 } }, .ret } },
         .{ "a symbol and an index in a `lea`", true, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .lea = .{ .rax, indexed(rcx, 16, .rdx, .@"8") } }, .ret }, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .lea = .{ .rax, indexed(rcx, 16, .rdx, .@"8") } }, .ret } },
         .{ "a symbol in a `lea` of 32 bits", true, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .lea = .{ .eax, at(rcx, 16) } }, .ret }, &.{ .{ .lea = .{ .rcx, at(symbol, 8) } }, .{ .lea = .{ .eax, at(rcx, 16) } }, .ret } },
@@ -2161,4 +2253,176 @@ test "a load with a sign from an address that another instruction computed" {
         const direct = [_]Test.Line{ .{ .load = .{ .cx, Test.at(symbol, 2, .word) } }, .{ .extend = .{ .movsx, .eax, .cx } }, .ret };
         try std.testing.expectEqual(left, try Test.extensionsAfterPass(&direct, symbols));
     }
+}
+
+/// The code of `b += 1` and its like: what it was, how many instructions are left, what it could be, and whether that is
+/// right.
+/// `b` is r13 and what is computed is in r12, both of which are read at the end.
+const retargets = struct {
+    const at = Test.at;
+    const qword = Test.qword;
+    const rbx: bits.Memory.Base = .{ .reg = .rbx };
+    const r12: bits.Memory.Base = .{ .reg = .r12 };
+    const r13: bits.Memory.Base = .{ .reg = .r13 };
+    const copy: Test.Line = .{ .move = .{ .r12, .r13 } };
+    const copy_4: Test.Line = .{ .move = .{ .r12d, .r13d } };
+    const back: Test.Line = .{ .move = .{ .r13, .r12 } };
+    const back_4: Test.Line = .{ .move = .{ .r13d, .r12d } };
+    const add: Test.Line = .{ .number = .{ .add, .r12, 1 } };
+    const add_4: Test.Line = .{ .number = .{ .add, .r12d, 1 } };
+    const add_1: Test.Line = .{ .number = .{ .add, .r12b, 1 } };
+    const added: Test.Line = .{ .number = .{ .add, .r13, 1 } };
+    const added_4: Test.Line = .{ .number = .{ .add, .r13d, 1 } };
+    const added_1: Test.Line = .{ .number = .{ .add, .r13b, 1 } };
+    /// Reads all of the result, and nothing reads r12 behind this.
+    const use: Test.Line = .{ .store = .{ qword(rbx, 0), .r13 } };
+    const zero: Test.Line = .{ .two = .{ .xor, .r13d, .r13d } };
+    const store: Test.Line = .{ .store = .{ qword(rbx, 8), .r12 } };
+    const stored: Test.Line = .{ .store = .{ qword(rbx, 8), .r13 } };
+    const end = [_]Test.Line{ use, .{ .number = .{ .mov, .r12d, 0 } }, .{ .move = .{ .rax, .r12 } }, .ret };
+
+    const Case = struct { []const u8, usize, bool, []const Test.Line, []const Test.Line };
+    /// Without `end`.
+    const list = [_]Case{
+        .{ "8 bytes", 1, true, &.{ copy, add, back }, &.{ .dead, added, .dead } },
+        .{ "4 bytes", 1, true, &.{ copy_4, add_4, back_4 }, &.{ .dead, added_4, .dead } },
+        .{ "no first copy", 2, true, &.{ .{ .load = .{ .r12, qword(rbx, 8) } }, add, back }, &.{ .{ .load = .{ .r13, qword(rbx, 8) } }, added, .dead } },
+        .{ "the address of the load", 1, true, &.{ .{ .load = .{ .r12, qword(r13, 8) } }, back }, &.{ .{ .load = .{ .r13, qword(r13, 8) } }, .dead } },
+        .{ "an old value in the address", 1, true, &.{ .{ .load = .{ .r12, qword(r12, 8) } }, back }, &.{ .{ .load = .{ .r13, qword(r12, 8) } }, .dead } },
+        .{ "a new value in an address", 3, true, &.{ copy, add, .{ .load = .{ .rdx, qword(r12, 8) } }, .{ .store = .{ qword(rbx, 8), .rdx } }, back }, &.{ .dead, added, .{ .load = .{ .rdx, qword(r13, 8) } }, .{ .store = .{ qword(rbx, 8), .rdx } }, .dead } },
+
+        .{ "a bit above 4 bytes", 4, false, &.{ .{ .move = .{ .r12d, .r13d } }, .{ .bit = .{ ._s, .r12, 32 } }, .{ .store = .{ qword(rbx, 8), .r12 } }, back_4 }, &.{ .{ .move = .{ .r13d, .r13d } }, .{ .bit = .{ ._s, .r13, 32 } }, .{ .store = .{ qword(rbx, 8), .r13 } }, .dead } },
+        .{ "a bit above 4 bytes that goes away", 3, true, &.{ copy_4, .{ .bit = .{ ._s, .r12, 32 } }, add_4, back_4 }, &.{ .{ .move = .{ .r13d, .r13d } }, .{ .bit = .{ ._s, .r13, 32 } }, added_4, .dead } },
+        .{ "a bit that is only read", 6, false, &.{ copy, .{ .bit = .{ ._s, .r12, 32 } }, .{ .bit = .{ ._, .r12d, 0 } }, .{ .set = .dl }, .{ .store = .{ at(rbx, 8, .byte), .dl } }, back_4 }, &.{ .dead, .{ .bit = .{ ._s, .r13, 32 } }, .{ .bit = .{ ._, .r13d, 0 } }, .{ .set = .dl }, .{ .store = .{ at(rbx, 8, .byte), .dl } }, .dead } },
+        .{ "all bytes of a copy of 4", 2, false, &.{ copy_4, add, back }, &.{ .dead, added, .dead } },
+        .{ "a copy of 4 that is read before", 3, false, &.{ copy_4, .{ .store = .{ qword(rbx, 8), .r12 } }, add_4, back_4 }, &.{ .dead, .{ .store = .{ qword(rbx, 8), .r13 } }, added_4, .dead } },
+        .{ "8 bytes into 4", 3, false, &.{ copy, add, back_4 }, &.{ .dead, added, .dead } },
+        .{ "4 of 8 bytes into 8", 1, true, &.{ copy, add_4, back }, &.{ .dead, added_4, .dead } },
+        .{ "1 byte that leaves zeros", 2, true, &.{ copy_4, add_4, add_1, back_4 }, &.{ .dead, added_4, added_1, .dead } },
+        .{ "all 8 bytes are read behind 1 byte and in front of the zeros", 4, false, &.{ copy_4, add_1, store, add_4, back_4 }, &.{ .dead, added_1, stored, added_4, .dead } },
+        .{ "all 8 bytes are read behind the zeros", 3, true, &.{ copy_4, add_1, add_4, store, back_4 }, &.{ .dead, added_1, added_4, stored, .dead } },
+        .{ "1 byte of 8", 1, true, &.{ copy, add_1, back }, &.{ .dead, added_1, .dead } },
+        .{ "1 byte of 8 into 4", 3, false, &.{ copy, add_1, back_4 }, &.{ .dead, added_1, .dead } },
+        .{ "a copy of 1 byte", 3, false, &.{ copy, add_1, .{ .move = .{ .r13b, .r12b } } }, &.{ .dead, added_1, .dead } },
+        .{ "a copy of 1 byte to 8", 3, false, &.{ .{ .number = .{ .mov, .r12d, 5 } }, add, .{ .move = .{ .r13b, .r12b } } }, &.{ .{ .number = .{ .mov, .r13d, 5 } }, added, .dead } },
+        .{ "a copy of 2 bytes to 8", 3, false, &.{ .{ .number = .{ .mov, .r12d, 5 } }, add, .{ .move = .{ .r13w, .r12w } } }, &.{ .{ .number = .{ .mov, .r13d, 5 } }, added, .dead } },
+        .{ "an extension at the end", 3, false, &.{ copy, add, .{ .extend = .{ .movzx, .r13d, .r12b } } }, &.{ .dead, added, .dead } },
+        .{ "an extension in between", 2, true, &.{ copy, add, .{ .extend = .{ .movsx, .r12d, .r12b } }, back_4 }, &.{ .dead, added, .{ .extend = .{ .movsx, .r13d, .r13b } }, .dead } },
+        .{ "an extension at the start", 2, true, &.{ .{ .extend = .{ .movzx, .r12d, .r13b } }, add_4, back_4 }, &.{ .{ .extend = .{ .movzx, .r13d, .r13b } }, added_4, .dead } },
+
+        .{ "the old value is read before the change", 2, true, &.{ copy, .{ .store = .{ qword(rbx, 8), .r13 } }, add, back }, &.{ .dead, .{ .store = .{ qword(rbx, 8), .r13 } }, added, .dead } },
+        .{ "the old value is read behind the change", 4, false, &.{ copy, add, .{ .store = .{ qword(rbx, 8), .r13 } }, back }, &.{ .dead, added, .{ .store = .{ qword(rbx, 8), .r13 } }, .dead } },
+        .{ "the old value is read behind a change of 1 byte", 4, false, &.{ copy, add_1, .{ .store = .{ qword(rbx, 8), .r13 } }, back }, &.{ .dead, added_1, .{ .store = .{ qword(rbx, 8), .r13 } }, .dead } },
+        .{ "1 byte of the old value changes", 5, false, &.{ copy, .{ .number = .{ .add, .r13b, 1 } }, .{ .store = .{ qword(rbx, 8), .r13 } }, add, back }, &.{ .dead, .{ .number = .{ .add, .r13b, 1 } }, .{ .store = .{ qword(rbx, 8), .r13 } }, added, .dead } },
+        .{ "a sum with the old value", 1, true, &.{ copy, .{ .two = .{ .add, .r12, .r13 } }, back }, &.{ .dead, .{ .two = .{ .add, .r13, .r13 } }, .dead } },
+        .{ "a sum with the old value behind the change", 4, false, &.{ copy, add, .{ .two = .{ .add, .r12, .r13 } }, back }, &.{ .dead, added, .{ .two = .{ .add, .r13, .r13 } }, .dead } },
+        .{ "a comparison with the old value", 6, false, &.{ copy, add, .{ .two = .{ .cmp, .r12, .r13 } }, .{ .set = .dl }, .{ .store = .{ at(rbx, 8, .byte), .dl } }, back }, &.{ .dead, added, .{ .two = .{ .cmp, .r13, .r13 } }, .{ .set = .dl }, .{ .store = .{ at(rbx, 8, .byte), .dl } }, .dead } },
+        .{ "an address with the old value", 5, false, &.{ copy, add, .{ .load = .{ .rdx, Test.indexed(r12, 0, .r13, .@"1") } }, .{ .store = .{ qword(rbx, 8), .rdx } }, back }, &.{ .dead, added, .{ .load = .{ .rdx, Test.indexed(r13, 0, .r13, .@"1") } }, .{ .store = .{ qword(rbx, 8), .rdx } }, .dead } },
+
+        .{ "only 1 byte is set", 3, false, &.{ .{ .number = .{ .cmp, .rdx, 0 } }, .{ .set = .r12b }, back_4 }, &.{ .{ .number = .{ .cmp, .rdx, 0 } }, .{ .set = .r13b }, .dead } },
+        .{ "zero and 1 byte", 3, true, &.{ .{ .two = .{ .xor, .r12d, .r12d } }, .{ .number = .{ .cmp, .rdx, 0 } }, .{ .set = .r12b }, back_4 }, &.{ .{ .two = .{ .xor, .r13d, .r13d } }, .{ .number = .{ .cmp, .rdx, 0 } }, .{ .set = .r13b }, .dead } },
+        .{ "a register that is not zero", 1, false, &.{ .{ .two = .{ .xor, .r12d, .r12d } }, back_4 }, &.{ .{ .two = .{ .xor, .r13d, .r12d } }, .dead } },
+
+        .{ "the end of a function", 3, true, &.{ copy, add, back, .restore, .cfi }, &.{ .dead, added, .dead, .restore, .cfi } },
+        .{ "a conversion behind the copy", 2, true, &.{ copy, add, back, .{ .convert = .{ .edx, at(rbx, 8, .dword) } } }, &.{ .dead, added, .dead, .{ .convert = .{ .edx, at(rbx, 8, .dword) } } } },
+        .{ "zero from two copies of a value", 2, true, &.{ .{ .load = .{ .r13, qword(rbx, 8) } }, copy, .{ .two = .{ .xor, .r12, .r13 } }, back }, &.{ .{ .load = .{ .r13, qword(rbx, 8) } }, .dead, .{ .two = .{ .xor, .r13, .r13 } }, .dead } },
+        .{ "a jump that needs neither", 5, true, &.{ .{ .jump = .{ ._mp, 3 } }, zero, .{ .jump = .{ ._mp, 8 } }, copy, add, .{ .jump = .{ ._z, 1 } }, back }, &.{ .{ .jump = .{ ._mp, 3 } }, zero, .{ .jump = .{ ._mp, 8 } }, .dead, added, .{ .jump = .{ ._z, 1 } }, .dead } },
+        .{
+            "a jump that needs the flags, in front of the zeros",
+            9,
+            true,
+            &.{ .{ .jump = .{ ._mp, 5 } }, .{ .set = .dl }, .{ .store = .{ at(rbx, 8, .byte), .dl } }, zero, .{ .jump = .{ ._mp, 11 } }, .{ .number = .{ .cmp, .rdx, 0 } }, copy_4, add_1, .{ .jump = .{ ._z, 1 } }, add_4, back_4 },
+            &.{ .{ .jump = .{ ._mp, 5 } }, .{ .set = .dl }, .{ .store = .{ at(rbx, 8, .byte), .dl } }, zero, .{ .jump = .{ ._mp, 11 } }, .{ .number = .{ .cmp, .rdx, 0 } }, .dead, added_1, .{ .jump = .{ ._z, 1 } }, added_4, .dead },
+        },
+        .{
+            "a jump that needs the flags and the old value, in front of the zeros",
+            11,
+            false,
+            &.{ .{ .jump = .{ ._mp, 5 } }, .{ .set = .dl }, .{ .store = .{ at(rbx, 8, .byte), .dl } }, stored, .{ .jump = .{ ._mp, 11 } }, .{ .number = .{ .cmp, .rdx, 0 } }, copy_4, add_1, .{ .jump = .{ ._z, 1 } }, add_4, back_4 },
+            &.{ .{ .jump = .{ ._mp, 5 } }, .{ .set = .dl }, .{ .store = .{ at(rbx, 8, .byte), .dl } }, stored, .{ .jump = .{ ._mp, 11 } }, .{ .number = .{ .cmp, .rdx, 0 } }, .dead, added_1, .{ .jump = .{ ._z, 1 } }, added_4, .dead },
+        },
+        .{ "a jump that needs the old value", 4, false, &.{ copy, add, .{ .jump = .{ ._z, 4 } }, back }, &.{ .dead, added, .{ .jump = .{ ._z, 4 } }, .dead } },
+        .{ "a label", 5, true, &.{ copy, .{ .jump = .{ ._z, 3 } }, add, .{ .number = .{ .add, .r12, 2 } }, back }, &.{ copy, .{ .jump = .{ ._z, 3 } }, add, .{ .number = .{ .add, .r12, 2 } }, back } },
+        .{ "a call", 4, true, &.{ copy, .call, add, back }, &.{ copy, .call, add, back } },
+        .{ "a loop", 3, true, &.{ copy, add, back, .{ .number = .{ .cmp, .r13, 9 } }, .{ .jump = .{ ._nz, 0 } } }, &.{ .dead, added, .dead, .{ .number = .{ .cmp, .r13, 9 } }, .{ .jump = .{ ._nz, 0 } } } },
+        .{ "a loop that needs the result", 6, false, &.{ .{ .number = .{ .add, .r12, 3 } }, .{ .store = .{ qword(rbx, 8), .r12 } }, copy, add, back, .{ .jump = .{ ._nz, 0 } } }, &.{ .{ .number = .{ .add, .r12, 3 } }, .{ .store = .{ qword(rbx, 8), .r12 } }, .dead, added, .dead, .{ .jump = .{ ._nz, 0 } } } },
+        .{ "an overflow that needs the old value", 4, false, &.{ copy, add, .{ .jump = .{ ._o, 4 } }, back }, &.{ .dead, added, .{ .jump = .{ ._o, 4 } }, .dead } },
+        .{ "an overflow that needs only the new value", 8, false, &.{ .{ .jump = .{ ._mp, 4 } }, zero, .{ .store = .{ qword(rbx, 8), .r12 } }, .{ .jump = .{ ._mp, 8 } }, copy, add, .{ .jump = .{ ._o, 1 } }, back }, &.{ .{ .jump = .{ ._mp, 4 } }, zero, .{ .store = .{ qword(rbx, 8), .r12 } }, .{ .jump = .{ ._mp, 8 } }, .dead, added, .{ .jump = .{ ._o, 1 } }, .dead } },
+        .{ "an overflow that needs neither", 5, true, &.{ .{ .jump = .{ ._mp, 3 } }, zero, .{ .jump = .{ ._mp, 7 } }, copy, add, .{ .jump = .{ ._o, 1 } }, back }, &.{ .{ .jump = .{ ._mp, 3 } }, zero, .{ .jump = .{ ._mp, 7 } }, .dead, added, .{ .jump = .{ ._o, 1 } }, .dead } },
+
+        .{ "a sum with memory", 2, true, &.{ .{ .move = .{ .r12, .rdx } }, .{ .add_load = .{ .r12, qword(rbx, 8) } }, back }, &.{ .{ .move = .{ .r13, .rdx } }, .{ .add_load = .{ .r13, qword(rbx, 8) } }, .dead } },
+        .{ "a copy of 4 without another write of 4", 2, false, &.{ copy_4, add_1, back_4 }, &.{ .dead, added_1, .dead } },
+        .{ "a copy of 4 next to the 8 bytes", 4, false, &.{ copy_4, .{ .store = .{ qword(rbx, 8), .r13 } }, add_1, back_4 }, &.{ .{ .move = .{ .r13d, .r13d } }, .{ .store = .{ qword(rbx, 8), .r13 } }, added_1, .dead } },
+
+        .{ "the source is read behind a label that others reach", 5, false, &.{ .{ .jump = .{ ._z, 4 } }, copy, add, back, store }, &.{ .{ .jump = .{ ._z, 4 } }, .dead, added, .dead, stored } },
+        .{ "1 byte of the source is new behind the copy", 5, false, &.{ copy, add, back, .{ .number = .{ .mov, .r12b, 1 } }, store }, &.{ .dead, added, .dead, .{ .number = .{ .mov, .r13b, 1 } }, stored } },
+        .{ "several copies", 3, true, &.{ .{ .load = .{ .r12, qword(rbx, 8) } }, .{ .move = .{ .rdx, .r12 } }, .{ .number = .{ .add, .rdx, 1 } }, .{ .move = .{ .r12, .rdx } }, add, back }, &.{ .{ .load = .{ .r13, qword(rbx, 8) } }, .dead, added, .dead, added, .dead } },
+
+        .{ "the source is read behind the copy", 2, true, &.{ copy, add, back, store }, &.{ .dead, added, .dead, stored } },
+        .{ "the source changes behind the copy", 5, false, &.{ copy, add, back, add, store }, &.{ .dead, added, .dead, added, stored } },
+        .{ "1 byte of the source changes behind the copy", 5, false, &.{ copy, add, back, add_1, store }, &.{ .dead, added, .dead, added_1, stored } },
+        .{ "the result changes behind the copy", 5, false, &.{ copy, add, back, added, store }, &.{ .dead, added, .dead, added, stored } },
+        .{ "1 byte of the result changes behind the copy", 5, false, &.{ copy, add, back, added_1, store }, &.{ .dead, added, .dead, added_1, stored } },
+        .{ "a call through the source behind the copy", 5, false, &.{ copy, add, back, .call, store }, &.{ .dead, added, .dead, .call, stored } },
+        .{ "another path reads the source", 6, false, &.{ copy, add, back, .{ .jump = .{ ._z, 5 } }, added, store }, &.{ .dead, added, .dead, .{ .jump = .{ ._z, 5 } }, added, stored } },
+        .{ "the source is read behind a label", 5, true, &.{ copy, add, back, .{ .jump = .{ ._z, 4 } }, store }, &.{ copy, add, back, .{ .jump = .{ ._z, 4 } }, store } },
+        .{ "variables", 4, true, &.{ .{ .variable = .r12 }, copy, add, back }, &.{ .{ .variable = .r12 }, copy, add, back } },
+    };
+
+    /// Only for the check: the pass does not do these.
+    const other = [_]Case{
+        .{ "all 8 bytes are read, with a copy to itself", 0, true, &.{ copy_4, add_1, store, add_4, back_4 }, &.{ .{ .move = .{ .r13d, .r13d } }, added_1, stored, added_4, .dead } },
+        .{ "8 bytes behind a write of 1, of which 4 were the same", 0, false, &.{ copy_4, add_1, store, zero }, &.{ .dead, added_1, stored, zero } },
+        .{ "4 bytes behind a write of 1, of which 4 were the same", 0, true, &.{ copy_4, add_1, .{ .store = .{ at(rbx, 8, .dword), .r12d } }, zero }, &.{ .dead, added_1, .{ .store = .{ at(rbx, 8, .dword), .r13d } }, zero } },
+        .{ "1 byte in a register with other bytes", 0, false, &.{ .{ .number = .{ .cmp, .rdx, 0 } }, .{ .set = .r12b }, store, zero }, &.{ .{ .number = .{ .cmp, .rdx, 0 } }, .{ .set = .r13b }, stored, zero } },
+        .{ "1 byte in a register with the same bytes", 0, true, &.{ copy, .{ .number = .{ .cmp, .rdx, 0 } }, .{ .set = .r12b }, store, zero }, &.{ copy, .{ .number = .{ .cmp, .rdx, 0 } }, .{ .set = .r13b }, stored, zero } },
+        .{ "the register that has the result no more", 0, false, &.{ copy, add, store, zero }, &.{ copy, added, store, zero } },
+        .{ "the register that has it now", 0, true, &.{ copy, add, store, zero }, &.{ copy, added, stored, zero } },
+        .{ "flags of the other register", 0, true, &.{ .{ .number = .{ .add, .rdx, 1 } }, copy, add, .{ .set = .dl }, .{ .store = .{ at(rbx, 8, .byte), .dl } }, back }, &.{ .dead, .dead, added, .{ .set = .dl }, .{ .store = .{ at(rbx, 8, .byte), .dl } }, .dead } },
+        .{ "zero from 4 bytes of a value", 0, true, &.{ copy_4, .{ .two = .{ .sub, .r12d, .r13d } }, back_4 }, &.{ .dead, .{ .two = .{ .sub, .r13d, .r13d } }, .dead } },
+        .{ "zero from two values of which 4 bytes are the same", 0, false, &.{ copy_4, .{ .two = .{ .xor, .r12, .r13 } }, back }, &.{ .dead, .{ .two = .{ .xor, .r13, .r13 } }, .dead } },
+        .{ "zero from two values", 0, false, &.{ copy, add, .{ .two = .{ .sub, .r12, .r13 } }, back }, &.{ .dead, added, .{ .two = .{ .sub, .r13, .r13 } }, .dead } },
+        .{ "the same value twice, but another one in the new code", 0, false, &.{ copy, .{ .two = .{ .xor, .r12, .r13 } }, back }, &.{ .dead, .{ .two = .{ .xor, .r13, .rdx } }, .dead } },
+        .{ "zero from two values that are the same only in the new code", 0, false, &.{ copy, add, .{ .two = .{ .xor, .r12, .r13 } }, back }, &.{ copy, .dead, .{ .two = .{ .xor, .r13, .r13 } }, .dead } },
+        .{ "zero from two values of 1 byte", 0, false, &.{ copy, .{ .number = .{ .cmp, .rdx, 0 } }, .{ .set = .r12b }, .{ .two = .{ .xor, .r12d, .r13d } }, back_4 }, &.{ .dead, .{ .number = .{ .cmp, .rdx, 0 } }, .{ .set = .r13b }, .{ .two = .{ .xor, .r13d, .r13d } }, .dead } },
+        .{ "the stack pointer", 0, false, &.{ .{ .lea = .{ .r12, qword(.{ .reg = .rsp }, 8) } }, store, zero }, &.{ .{ .lea = .{ .rsp, qword(.{ .reg = .rsp }, 8) } }, .{ .store = .{ qword(rbx, 8), .rsp } }, zero } },
+    };
+
+    /// The count of a shift has to be in cl, and ah to bh cannot be next to r13.
+    const fixed = [_]Case{
+        .{ "the count of a shift", 3, false, &.{ .{ .load = .{ .rcx, qword(rbx, 8) } }, .{ .shift = .{ ._l, .rdx, .cl } }, .{ .move = .{ .r13, .rcx } } }, &.{} },
+        .{ "a shift by cl", 1, true, &.{ copy, .{ .shift = .{ ._l, .r12, .cl } }, back }, &.{ .dead, .{ .shift = .{ ._l, .r13, .cl } }, .dead } },
+        .{ "a high byte", 4, false, &.{ .{ .load = .{ .rdx, qword(rbx, 8) } }, .{ .store = .{ at(rbx, 8, .byte), .dh } }, .{ .number = .{ .add, .rdx, 1 } }, .{ .move = .{ .r13, .rdx } } }, &.{} },
+        .{ "a high byte next to it", 4, false, &.{ .{ .load = .{ .rdx, qword(rbx, 8) } }, .{ .store = .{ at(.{ .reg = .rdx }, 8, .byte), .ah } }, .{ .number = .{ .add, .rdx, 1 } }, .{ .move = .{ .r13, .rdx } } }, &.{} },
+        .{ "the product", 2, false, &.{ .{ .multiply = qword(rbx, 8) }, .{ .move = .{ .r13, .rax } } }, &.{} },
+    };
+};
+
+test "a result that is computed where a copy put it" {
+    for (retargets.list ++ retargets.fixed ++ retargets.other) |case| {
+        const name, _, const is_right, const before, const after = case;
+        if (after.len == 0) continue;
+        errdefer std.debug.print("{s}\n", .{name});
+        const old = try std.mem.concat(Test.gpa, Test.Line, &.{ before, &retargets.end });
+        defer Test.gpa.free(old);
+        const new = try std.mem.concat(Test.gpa, Test.Line, &.{ after, &retargets.end });
+        defer Test.gpa.free(new);
+        if (is_right) try Test.check(old, new) else try std.testing.expectError(error.SlotCheckFailed, Test.check(old, new));
+    }
+}
+
+test "copies go away if what they copy can be computed in place" {
+    var failed: u32 = 0;
+    for (retargets.list ++ retargets.fixed) |case| {
+        const name, const expected, _, const before, _ = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const lines = try std.mem.concat(Test.gpa, Test.Line, &.{ before, &retargets.end });
+        defer Test.gpa.free(lines);
+        const left = try Test.countAfterPass(lines);
+        // The three at the end are not counted.
+        if (left == expected + 3) continue;
+        std.debug.print("{s}: {d} are left, not {d}\n", .{ name, left, expected + 3 });
+        failed += 1;
+    }
+    try std.testing.expectEqual(0, failed);
 }

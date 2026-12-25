@@ -6,8 +6,9 @@
 //! Without loops, going through the code once is enough. With loops, it repeats that until the registers which are
 //! read at the start of each loop do not change any more.
 //!
-//! The last time, `Extensions.zig` merges loads with the extensions behind them.
-//! It also lets instructions have an address in their memory operand instead of a `lea`, see `Addresses.zig`.
+//! The last time, `Extensions.zig` merges loads with the extensions behind them, `Retarget.zig` computes values where
+//! copies would put them, and `Addresses.zig` lets instructions have an address in their memory operand instead of a
+//! `lea`.
 //!
 //! Registers that debug info names keep all their values. `SlotCheck.zig` proves the result with an implementation
 //! of its own.
@@ -61,7 +62,7 @@ pub const Set = packed struct(u64) {
     _: u15 = 0,
 
     pub const none: Set = .{};
-    const all: Set = .{ .first = std.math.maxInt(u16), .second = std.math.maxInt(u16), .upper = std.math.maxInt(u16), .flags = true };
+    pub const all: Set = .{ .first = std.math.maxInt(u16), .second = std.math.maxInt(u16), .upper = std.math.maxInt(u16), .flags = true };
 
     /// All bytes of these registers.
     pub fn whole(mask: u16) Set {
@@ -91,6 +92,11 @@ pub const Set = packed struct(u64) {
     /// The registers with any bytes in this.
     pub fn regs(set: Set) u16 {
         return set.first | set.second | set.upper;
+    }
+
+    /// The registers with all bytes in this.
+    fn wholeRegs(set: Set) u16 {
+        return set.first & set.second & set.upper;
     }
 
     pub fn merge(a: Set, b: Set) Set {
@@ -177,6 +183,8 @@ pub fn remove(dead: *DeadMoves) void {
 fn walk(dead: *DeadMoves, comptime is_last: bool) bool {
     var changed = false;
     var live: Set = .all;
+    // The registers whose values a label or a jump behind this needs. `Retarget` can not do anything about them.
+    var leaving: u16 = 0xffff;
     var index = dead.tags.len;
     while (index > 0) {
         index -= 1;
@@ -197,13 +205,22 @@ fn walk(dead: *DeadMoves, comptime is_last: bool) bool {
                 },
                 else => {},
             }
-            if (isJump(tag, op)) live = live.merge(dead.infos[dead.datas[index].inst.inst].live);
+            // Nothing gets behind this, except for the targets of a table.
+            if (is_last and (info.effect == .end or info.ends)) leaving = live.regs();
+            if (isJump(tag, op)) {
+                const target = dead.infos[dead.datas[index].inst.inst].live;
+                live = live.merge(target);
+                if (is_last) leaving |= target.regs();
+            }
             if (is_last and tag == .lea) if (Addresses.fold(dead, @intCast(index), live)) |regs| {
                 live = live.without(info.writes).merge(.whole(regs));
             };
             const is_needed = info.result.overlaps(live.merge(dead.kept));
-            if (is_needed and !(is_last and Extensions.merge(dead, @intCast(index), live))) {
+            if (is_needed and !(is_last and (Extensions.merge(dead, @intCast(index), live) or
+                tag == .mov and op == .rr and Retarget.merge(dead, @intCast(index), live, leaving))))
+            {
                 live = live.without(info.writes).merge(info.reads);
+                if (is_last) leaving &= ~info.writes.wholeRegs();
             } else if (is_last) {
                 dead.tags[index] = .pseudo;
                 dead.ops[index] = .pseudo_dead_none;
@@ -213,6 +230,7 @@ fn walk(dead: *DeadMoves, comptime is_last: bool) bool {
         if (dead.labels[index] == Slots.no_label) continue;
         if (dead.labels[index] == Slots.opaque_label and live.without(info.live) != Set.none) changed = true;
         info.live = info.live.merge(live);
+        if (is_last) leaving = info.live.regs();
     }
     return changed;
 }
@@ -461,6 +479,7 @@ const InternPool = @import("../../InternPool.zig");
 const isJump = @import("Jumps.zig").isJump;
 const Mir = @import("Mir.zig");
 const Register = bits.Register;
+const Retarget = @import("Retarget.zig");
 const Slots = @import("Slots.zig");
 const std = @import("std");
 

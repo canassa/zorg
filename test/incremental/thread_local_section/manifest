@@ -177,3 +177,89 @@ and gone
 { 1, 2 } 7
 { 1, 2 } 7
 #}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+threadlocal var normal: [2]u32 = .{ 1, 2 };
+threadlocal var a: u32 linksection("own") = 8;
+
+fn print() void {
+    var buffer: [256]u8 = undefined;
+    const line = std.mem.print(&buffer, "{any} {any}\n", .{ normal, a }) catch unreachable;
+    std.Io.File.stdout().writeStreamingAll(io, line) catch unreachable;
+    // Every thread has its own copy.
+    normal[1] = 0;
+    a = 0;
+}
+pub fn main() !void {
+    print();
+    const thread = try std.Thread.spawn(.{}, print, .{});
+    thread.join();
+}
+#}
+#update {
+it appears again
+#}
+#check stdout {
+{ 1, 2 } 8
+{ 1, 2 } 8
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+threadlocal var normal: [2]u32 = .{ 1, 2 };
+threadlocal var a: u32 linksection("own") = 8;
+export var other: u32 linksection("own") = 9;
+
+fn print() void {
+    var buffer: [256]u8 = undefined;
+    const line = std.mem.print(&buffer, "{any} {any}\n", .{ normal, a }) catch unreachable;
+    std.Io.File.stdout().writeStreamingAll(io, line) catch unreachable;
+    // Every thread has its own copy.
+    normal[1] = 0;
+    a = 0;
+}
+pub fn main() !void {
+    print();
+    const thread = try std.Thread.spawn(.{}, print, .{});
+    thread.join();
+}
+#}
+#update {
+another variable which is not thread-local
+#}
+#check errors {
+error: section 'own' cannot contain both thread-local and other variables
+    note: 'main.other' does not fit the others
+    note: if the others have changed or are gone, the compiler must be started again
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+threadlocal var normal: [2]u32 = .{ 1, 2 };
+threadlocal var a: u32 linksection("own") = 8;
+
+fn print() void {
+    var buffer: [256]u8 = undefined;
+    const line = std.mem.print(&buffer, "{any} {any}\n", .{ normal, a }) catch unreachable;
+    std.Io.File.stdout().writeStreamingAll(io, line) catch unreachable;
+    // Every thread has its own copy.
+    normal[1] = 0;
+    a = 0;
+}
+pub fn main() !void {
+    print();
+    const thread = try std.Thread.spawn(.{}, print, .{});
+    thread.join();
+}
+#}
+#update {
+without the other variable
+#}
+#check stdout {
+{ 1, 2 } 8
+{ 1, 2 } 8
+#}

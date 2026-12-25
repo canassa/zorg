@@ -140,6 +140,8 @@ exported_globals: std.array_hash_map.Auto(Symbol.Global.Index, ExportedGlobal),
 /// The symbols `__start_x` and `__stop_x` which the linker defines for a section `x`. The value is what
 /// the symbol is without that. They are weak, so that the program can have its own definition.
 start_stop_globals: std.array_hash_map.Auto(Symbol.Global.Index, GlobalState),
+/// Variables which are not in the section of their `linksection`, because only one of both is thread-local.
+tls_conflicts: std.array_hash_map.Auto(InternPool.Nav.Index, void),
 /// See the definition of `DsoGlobals`.
 dso_globals: DsoGlobals,
 
@@ -5037,6 +5039,7 @@ fn create(
         .node_global_symbols = .empty,
         .exported_globals = .empty,
         .start_stop_globals = .empty,
+        .tls_conflicts = .empty,
         .dso_globals = .{
             .string_bytes = .empty,
             .symbols = .empty,
@@ -5125,6 +5128,7 @@ pub fn deinit(elf: *Elf) void {
     elf.node_global_symbols.deinit(gpa);
     elf.exported_globals.deinit(gpa);
     elf.start_stop_globals.deinit(gpa);
+    elf.tls_conflicts.deinit(gpa);
     elf.dso_globals.string_bytes.deinit(gpa);
     elf.dso_globals.symbols.deinit(gpa);
     elf.dso_globals.default_sym_vers.deinit(gpa);
@@ -7391,7 +7395,8 @@ fn navSection(elf: *Elf, nav_resolved: InternPool.Nav.Resolved) Error!Section.In
                     nav_resolved.@"threadlocal",
             },
             .entsize = 0,
-            // A constant can have runtime relocations, and variables can follow in the same section.
+            // A constant can have runtime relocations, and variables can follow in the same section. So
+            // a section with only constants is writable too, as in `Elf.zig`. LLD makes it read-only.
             .new_writable = elf.ehdrType() != .REL and !ip.isFunctionType(nav_resolved.type),
         })) |shndx| {
             return shndx;
@@ -7414,6 +7419,30 @@ fn navSection(elf: *Elf, nav_resolved: InternPool.Nav.Resolved) Error!Section.In
         return .text;
     } else {
         return .data_rel_ro; // TODO: it would be better to use `.rodata` if the NAV value doesn't have relocs
+    }
+}
+fn hasTlsConflict(elf: *Elf, nav_resolved: InternPool.Nav.Resolved) Error!bool {
+    const name = nav_resolved.@"linksection".toSlice(&elf.base.comp.zcu.?.intern_pool) orelse return false;
+    const index = elf.section_by_name.getIndex(try elf.string(.shstrtab, name)) orelse return false;
+    const shndx: Section.Index = @fromBackingInt(@intCast(index + 1)); // +1 to account for SHN_UNDEF
+    if (shndx.flags(elf).TLS) return !nav_resolved.@"threadlocal";
+    return nav_resolved.@"threadlocal" and elf.base.comp.config.any_non_single_threaded;
+}
+fn reportTlsConflicts(elf: *Elf, zcu: *Zcu) Error!void {
+    const comp = elf.base.comp;
+    const ip = &zcu.intern_pool;
+    for (elf.tls_conflicts.keys()) |nav_index| {
+        if (!try isNavUsed(zcu, nav_index)) continue;
+        const nav = ip.getNav(nav_index);
+        const name = nav.resolved.?.@"linksection".toSlice(ip) orelse continue;
+        var err = try comp.link_diags.addErrorWithNotes(1 + @as(usize, @intFromBool(comp.config.incremental)));
+        try err.addMsg("section '{s}' cannot contain both thread-local and other variables", .{name});
+        err.addNote("'{f}' does not fit the others", .{nav.fqn.fmt(ip)});
+        if (comp.config.incremental) err.addNote(
+            "if the others have changed or are gone, the compiler must be started again",
+            .{},
+        );
+        comp.link_diags.msgs.items[err.index].until_next_update = true;
     }
 }
 fn navAlignment(zcu: *Zcu, nav_index: InternPool.Nav.Index) Alignment {
@@ -10538,6 +10567,10 @@ fn updateNavInner(elf: *Elf, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index)
         else => if (Type.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu)) {
             const nmi = try elf.navMapIndex(zcu, nav_index);
             try elf.updateNavPlacement(zcu, nav_index, nmi);
+            if (try elf.hasTlsConflict(nav.resolved.?))
+                try elf.tls_conflicts.put(gpa, nav_index, {})
+            else
+                _ = elf.tls_conflicts.swapRemove(nav_index);
             const lsi = nmi.symbol(elf);
             const ni = lsi.index().ptr(elf).node.unwrap().?;
 
@@ -11208,7 +11241,10 @@ fn flushInner(
     }
 
     try elf.prepareDynamic();
-    if (comp.zcu) |zcu| try elf.layOutCustomSections(zcu);
+    if (comp.zcu) |zcu| {
+        try elf.reportTlsConflicts(zcu);
+        try elf.layOutCustomSections(zcu);
+    }
 
     while (try elf.idle()) {}
     // Every call which returns true makes the image end earlier, a node smaller, or a gap between nodes

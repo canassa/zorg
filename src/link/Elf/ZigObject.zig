@@ -1415,6 +1415,12 @@ fn updateNavCode(
     const atom_ptr = sym.atom(elf_file).?;
     const name_offset = try self.strtab.insert(gpa, nav.fqn.toSlice(ip));
 
+    // A variable belongs to another section when it starts or stops to consist of zeros.
+    if (atom_ptr.size > 0 and atom_ptr.output_section_index != shdr_index) {
+        atom_ptr.removeFromSection(elf_file);
+        atom_ptr.size = 0;
+    }
+
     atom_ptr.alive = true;
     atom_ptr.name_offset = name_offset;
     atom_ptr.output_section_index = shdr_index;

@@ -178403,7 +178403,7 @@ fn lowerSwitchBr(
             }
         }
         // This condition also triggers for switches with no non-else prongs and switches on bool.
-        if (prong_items < 1 << 2 or prong_items > 1 << 8) break :table;
+        if (prong_items < 1 << 2 or prong_items > 1 << 10) break :table;
 
         var min_space: Value.BigIntSpace = undefined;
         const min_bigint = min.?.toBigInt(&min_space, zcu);
@@ -178457,6 +178457,10 @@ fn lowerSwitchBr(
             .{ .air_ref = Air.internedToRef(min.?.toIntern()) },
         );
         const table_start: u31 = @intCast(cg.mir_table.items.len);
+        // The processor predicts a comparison better than a jump through a table. A `continue` does not get
+        // here again.
+        const likely_case = if (!is_loop and condition_bits <= cg.target.ptrBitWidth()) findLikelyCase(switch_br) else null;
+        var likely_reloc: Mir.Inst.Index = undefined;
         const else_reloc = dispatch: {
             var cond_temp = try cg.tempInit(unsigned_condition_ty, condition_index);
             const index_ty: Type = if (condition_bits <= cg.target.ptrBitWidth())
@@ -178478,6 +178482,12 @@ fn lowerSwitchBr(
                 .distances => try cg.register_manager.allocReg(null, abi.RegisterClass.gp),
             };
             try cg.truncateRegister(index_ty, condition_index_reg);
+            if (likely_case) |case| {
+                // The range check comes later, so this has to compare all bits.
+                const index_reg = registerAlias(condition_index_reg, @intCast(@max(index_ty.abiSize(zcu), 4)));
+                try cg.asmRegisterImmediate(.{ ._, .cmp }, index_reg, .u(toIndex(case.items[0], min_bigint, limbs, zcu)));
+                likely_reloc = try cg.asmJccReloc(.e, undefined);
+            }
             const else_reloc = if (switch_br.else_body_len > 0) else_reloc: {
                 var table_max_temp = try cg.tempFromValue(try cg.pt.intValue(unsigned_condition_ty, table_len - 1));
                 const cc_temp = cond_temp.cmpInts(.gt, &table_max_temp, cg) catch |err| switch (err) {
@@ -178521,6 +178531,7 @@ fn lowerSwitchBr(
                     @memset(table[start..end], @intCast(cg.mir_instructions.len));
                 }
             }
+            if (likely_case) |likely| if (likely.idx == case.idx) cg.performReloc(likely_reloc);
 
             for (liveness.deaths[case.idx]) |operand| try cg.processDeath(operand, .{});
 
@@ -178549,6 +178560,39 @@ fn lowerSwitchBr(
                 entry.* = @intCast(cg.mir_instructions.len);
             };
 
+            try cg.genBranch(else_body, switch_br.getElseHint());
+            try cg.restoreState(state, &.{}, .{
+                .emit_instructions = false,
+                .update_tracking = true,
+                .resurrect = true,
+                .close_scope = true,
+            });
+        }
+        return;
+    }
+
+    if (try SwitchSearch.init(cg, allocator, switch_br, condition, is_loop)) |init_search| {
+        var search = init_search;
+        defer search.deinit(allocator);
+        try search.emit(allocator, switch_br);
+
+        const state = try cg.saveState();
+        var cases_it = switch_br.iterateCases();
+        while (cases_it.next()) |case| {
+            for (liveness.deaths[case.idx]) |operand| try cg.processDeath(operand, .{});
+            search.performRelocs(case.idx);
+            try cg.genBranch(case.body, switch_br.getHint(case.idx));
+            try cg.restoreState(state, &.{}, .{
+                .emit_instructions = false,
+                .update_tracking = true,
+                .resurrect = true,
+                .close_scope = true,
+            });
+        }
+        if (switch_br.else_body_len > 0) {
+            const else_body = cases_it.elseBody();
+            for (liveness.deaths[liveness.deaths.len - 1]) |operand| try cg.processDeath(operand, .{});
+            search.performRelocs(switch_br.cases_len);
             try cg.genBranch(else_body, switch_br.getElseHint());
             try cg.restoreState(state, &.{}, .{
                 .emit_instructions = false,
@@ -178686,6 +178730,307 @@ fn lowerSwitchBr(
         });
     }
 }
+
+/// The case with a single value that is expected to be the one, if there is one.
+fn findLikelyCase(switch_br: Air.UnwrappedSwitch) ?Air.UnwrappedSwitch.CaseIterator.Case {
+    var likely: ?Air.UnwrappedSwitch.CaseIterator.Case = null;
+    var cases_it = switch_br.iterateCases();
+    while (cases_it.next()) |case| {
+        if (switch_br.getHint(case.idx) != .likely) continue;
+        if (likely != null or case.items.len != 1 or case.ranges.len != 0) return null;
+        likely = case;
+    }
+    return likely;
+}
+
+/// Finds the case of a switch with a binary search: compares with the middle of all cases, then with the middle
+/// of those before or after it.
+const SwitchSearch = struct {
+    cg: *CodeGen,
+    condition: union(enum) { reg: Register, mem: Memory },
+    abi_size: u4,
+    signedness: std.lang.Signedness,
+    /// For the values that are no immediates.
+    value_reg: ?Register,
+    /// Ascending.
+    ranges: []Range,
+    /// The jumps to all cases and to else. Those to the same one are linked.
+    jumps: std.ArrayList(Jump),
+    /// The last jump to each case, and then to else.
+    last_jumps: []u32,
+    /// The jumps to where a search ends without a case.
+    misses: std.ArrayList(Mir.Inst.Index),
+
+    /// The values are in the order of unsigned integers, also those of signed ones.
+    const Range = struct {
+        low: u64,
+        high: u64,
+        case: u32,
+
+        fn lessThan(_: void, a: Range, b: Range) bool {
+            return a.low < b.low;
+        }
+    };
+
+    const Jump = struct { inst: Mir.Inst.Index, prev: u32 };
+    const no_jump = std.math.maxInt(u32);
+    const sign_bit = 1 << 63;
+
+    /// With fewer items, comparing all of them is as good.
+    const min_items = 4;
+    /// The most ranges that are compared one after the other.
+    const max_leaf_len = 3;
+
+    /// Returns `null` if the condition is not in a place that can be compared many times. This has to do
+    /// everything that writes to the stack, since the comparisons leave in the middle.
+    fn init(cg: *CodeGen, allocator: std.mem.Allocator, switch_br: Air.UnwrappedSwitch, condition: MCValue, is_loop: bool) !?SwitchSearch {
+        const zcu = cg.pt.zcu;
+        const condition_ty = cg.typeOf(switch_br.operand);
+        const int_info = cg.intInfo(condition_ty).?;
+        if (int_info.bits > 64) return null;
+        const abi_size: u4 = @intCast(condition_ty.abiSize(zcu));
+
+        var len: usize = 0;
+        {
+            var cases_it = switch_br.iterateCases();
+            while (cases_it.next()) |case| len += case.items.len + case.ranges.len;
+        }
+        if (len < min_items) return null;
+
+        var search: SwitchSearch = .{
+            .cg = cg,
+            .condition = switch (condition) {
+                .register => |reg| if (reg.class() == .general_purpose) .{ .reg = registerAlias(reg, abi_size) } else return null,
+                .load_frame => .{ .mem = try condition.mem(cg, .{ .size = .fromSize(abi_size) }) },
+                else => return null,
+            },
+            .abi_size = abi_size,
+            .signedness = int_info.signedness,
+            .value_reg = null,
+            .ranges = try allocator.alloc(Range, len),
+            .jumps = .empty,
+            .last_jumps = &.{},
+            .misses = .empty,
+        };
+        errdefer search.deinit(allocator);
+        search.last_jumps = try allocator.alloc(u32, switch_br.cases_len + 1);
+        @memset(search.last_jumps, no_jump);
+
+        var needs_reg = false;
+        {
+            var index: usize = 0;
+            var cases_it = switch_br.iterateCases();
+            while (cases_it.next()) |case| {
+                for (case.items) |item| {
+                    const value = search.order(item);
+                    search.ranges[index] = .{ .low = value, .high = value, .case = case.idx };
+                    index += 1;
+                }
+                for (case.ranges) |range| {
+                    search.ranges[index] = .{ .low = search.order(range[0]), .high = search.order(range[1]), .case = case.idx };
+                    index += 1;
+                }
+            }
+            for (search.ranges) |range| for ([_]u64{ range.low, range.high }) |value| {
+                needs_reg = needs_reg or search.immediate(value) == null;
+            };
+        }
+        if (needs_reg) {
+            // `airSwitchDispatch` goes back to the comparisons with the registers of the head of the loop.
+            if (is_loop) {
+                search.deinit(allocator);
+                return null;
+            }
+            const lock = switch (search.condition) {
+                .reg => |reg| cg.register_manager.lockReg(reg),
+                .mem => null,
+            };
+            defer if (lock) |reg_lock| cg.register_manager.unlockReg(reg_lock);
+            search.value_reg = try cg.register_manager.allocReg(null, abi.RegisterClass.gp);
+        }
+        try cg.spillEflagsIfOccupied();
+        if (!std.sort.isSorted(Range, search.ranges, {}, Range.lessThan))
+            std.mem.sortUnstable(Range, search.ranges, {}, Range.lessThan);
+        return search;
+    }
+
+    fn deinit(search: *SwitchSearch, allocator: std.mem.Allocator) void {
+        allocator.free(search.ranges);
+        allocator.free(search.last_jumps);
+        search.jumps.deinit(allocator);
+        search.misses.deinit(allocator);
+    }
+
+    fn order(search: *const SwitchSearch, item: Air.Inst.Ref) u64 {
+        var space: Value.BigIntSpace = undefined;
+        const value = Value.fromInterned(item.toInterned().?).toBigInt(&space, search.cg.pt.zcu);
+        return switch (search.signedness) {
+            .signed => @as(u64, @bitCast(value.toInt(i64) catch unreachable)) ^ sign_bit,
+            .unsigned => value.toInt(u64) catch unreachable,
+        };
+    }
+
+    fn immediate(search: *const SwitchSearch, value: u64) ?i32 {
+        const int: i64 = @bitCast(if (search.signedness == .signed) value ^ sign_bit else value);
+        return switch (search.abi_size) {
+            1 => @as(i8, @truncate(int)),
+            2 => @as(i16, @truncate(int)),
+            4 => @truncate(int),
+            8 => std.math.cast(i32, int),
+            else => unreachable,
+        };
+    }
+
+    /// Jumps to the case, or to else.
+    fn emit(search: *SwitchSearch, allocator: std.mem.Allocator, switch_br: Air.UnwrappedSwitch) !void {
+        const has_else = switch_br.else_body_len > 0;
+        const bits_unused: u6 = @intCast(64 - search.cg.intInfo(search.cg.typeOf(switch_br.operand)).?.bits);
+        const min: u64, const max: u64 = switch (search.signedness) {
+            .unsigned => .{ 0, @as(u64, std.math.maxInt(u64)) >> bits_unused },
+            .signed => .{
+                @as(u64, @bitCast(@as(i64, std.math.minInt(i64)) >> bits_unused)) ^ sign_bit,
+                @as(u64, @bitCast(@as(i64, std.math.maxInt(i64)) >> bits_unused)) ^ sign_bit,
+            },
+        };
+
+        // Ranges that continue each other are one. What is expected comes first, and what is not comes last.
+        const likely_case = if (findLikelyCase(switch_br)) |case| case.idx else null;
+        var likely: ?Range = null;
+        var cold: std.ArrayList(Range) = .empty;
+        defer cold.deinit(allocator);
+        var len: usize = 0;
+        for (search.ranges) |range| {
+            if (range.case == likely_case) {
+                likely = range;
+            } else if (switch_br.getHint(range.case) == .cold) {
+                if (cold.items.len > 0 and cold.last().?.case == range.case and cold.last().?.high + 1 == range.low)
+                    cold.items[cold.items.len - 1].high = range.high
+                else
+                    try cold.append(allocator, range);
+            } else if (len > 0 and search.ranges[len - 1].case == range.case and search.ranges[len - 1].high + 1 == range.low) {
+                search.ranges[len - 1].high = range.high;
+            } else {
+                search.ranges[len] = range;
+                len += 1;
+            }
+        }
+
+        if (likely) |range| {
+            try search.compare(range.low);
+            try search.jumpToCase(allocator, .e, range.case);
+        }
+        for ([_][]const Range{ search.ranges[0..len], cold.items }, 0..) |ranges, i| {
+            if (ranges.len == 0) continue;
+            const is_last = i == 1 or cold.items.len == 0;
+            try search.find(allocator, ranges, .{
+                .min = min,
+                .max = max,
+                .compared = null,
+                .falls_through = true,
+                .is_exhaustive = is_last and !has_else,
+            });
+            for (search.misses.items) |reloc| search.cg.performReloc(reloc);
+            search.misses.clearRetainingCapacity();
+        }
+        if (has_else) try search.jumpToCase(allocator, null, switch_br.cases_len);
+    }
+
+    const Known = struct {
+        /// The condition is not less than this,
+        min: u64,
+        /// and not greater than this.
+        max: u64,
+        /// The flags are those of a comparison with this value.
+        compared: ?u64,
+        /// The code for a condition that is in no range comes next.
+        falls_through: bool,
+        /// The condition is in one of the ranges.
+        is_exhaustive: bool,
+    };
+
+    fn find(search: *SwitchSearch, allocator: std.mem.Allocator, ranges: []const Range, start: Known) InnerError!void {
+        const cg = search.cg;
+        var known = start;
+        if (ranges.len > max_leaf_len) {
+            const middle = ranges.len / 2;
+            const pivot = ranges[middle].low;
+            try search.compare(pivot);
+            const less = try cg.asmJccReloc(search.conditionCode(.lt), undefined);
+            known.min = pivot;
+            known.compared = pivot;
+            known.falls_through = false;
+            try search.find(allocator, ranges[middle..], known);
+            cg.performReloc(less);
+            known = start;
+            known.max = pivot - 1;
+            known.compared = null;
+            return search.find(allocator, ranges[0..middle], known);
+        }
+        for (ranges, 1..) |range, count| {
+            if (known.is_exhaustive and count == ranges.len) return search.jumpToCase(allocator, null, range.case);
+            if (range.low != range.high) {
+                if (range.low != known.min and !known.is_exhaustive) {
+                    if (known.compared != range.low) try search.compare(range.low);
+                    try search.misses.append(allocator, try cg.asmJccReloc(search.conditionCode(.lt), undefined));
+                }
+                if (range.high == known.max) return search.jumpToCase(allocator, null, range.case);
+                try search.compare(range.high);
+                try search.jumpToCase(allocator, search.conditionCode(.lte), range.case);
+                known.compared = range.high;
+                known.min = range.high + 1;
+            } else {
+                if (range.low == known.min and range.low == known.max) return search.jumpToCase(allocator, null, range.case);
+                if (known.compared != range.low) try search.compare(range.low);
+                try search.jumpToCase(allocator, .e, range.case);
+                known.compared = range.low;
+                if (range.low == known.min) known.min += 1;
+            }
+        }
+        if (!known.falls_through) try search.misses.append(allocator, try cg.asmJmpReloc(undefined));
+    }
+
+    fn conditionCode(search: *const SwitchSearch, op: std.math.CompareOperator) Condition {
+        return switch (search.signedness) {
+            .signed => .fromCompareOperatorSigned(op),
+            .unsigned => .fromCompareOperatorUnsigned(op),
+        };
+    }
+
+    fn compare(search: *SwitchSearch, value: u64) !void {
+        const cg = search.cg;
+        if (search.immediate(value)) |imm| return switch (search.condition) {
+            .reg => |reg| if (imm == 0)
+                cg.asmRegisterRegister(.{ ._, .@"test" }, reg, reg)
+            else
+                cg.asmRegisterImmediate(.{ ._, .cmp }, reg, .s(imm)),
+            .mem => |mem| cg.asmMemoryImmediate(.{ ._, .cmp }, mem, .s(imm)),
+        };
+        const value_reg = search.value_reg.?.to64();
+        try cg.asmRegisterImmediate(.{ ._, .mov }, value_reg, .u(if (search.signedness == .signed) value ^ sign_bit else value));
+        switch (search.condition) {
+            .reg => |reg| try cg.asmRegisterRegister(.{ ._, .cmp }, reg, value_reg),
+            .mem => |mem| try cg.asmMemoryRegister(.{ ._, .cmp }, mem, value_reg),
+        }
+    }
+
+    /// Always jumps if there is no condition code.
+    fn jumpToCase(search: *SwitchSearch, allocator: std.mem.Allocator, cc: ?Condition, case: u32) !void {
+        const cg = search.cg;
+        const inst = if (cc) |code| try cg.asmJccReloc(code, undefined) else try cg.asmJmpReloc(undefined);
+        try search.jumps.append(allocator, .{ .inst = inst, .prev = search.last_jumps[case] });
+        search.last_jumps[case] = @intCast(search.jumps.items.len - 1);
+    }
+
+    /// The code of the case, or that of else, comes next.
+    fn performRelocs(search: *const SwitchSearch, case: u32) void {
+        var index = search.last_jumps[case];
+        while (index != no_jump) {
+            const jump = search.jumps.items[index];
+            search.cg.performReloc(jump.inst);
+            index = jump.prev;
+        }
+    }
+};
 
 /// Integers with more than 8 bytes can be here. A comparison of these modifies the register, so it is no
 /// place for the condition of a switch, which is compared many times.

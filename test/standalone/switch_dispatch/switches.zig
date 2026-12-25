@@ -121,14 +121,24 @@ const Counts = struct {
     absolute: u32 = 0,
     /// Jumps to a register.
     relative: u32 = 0,
+    /// Conditional jumps for less or greater.
+    ordered: u32 = 0,
 };
 
 /// Good enough for the functions here, the operands could also look like one of these instructions.
 fn count(code: []const u8) Counts {
     var counts: Counts = .{};
-    for (code[0 .. code.len - 2], code[1 .. code.len - 1], code[2..]) |a, b, c| {
+    for (code[0 .. code.len - 3], code[1 .. code.len - 2], code[2 .. code.len - 1]) |a, b, c| {
         if (a == 0xff and b == 0x24 and c & 0xc7 == 0xc5) counts.absolute += 1;
         if (a == 0xff and b & 0xf8 == 0xe0) counts.relative += 1;
+        if (a == 0x0f) switch (b) {
+            0x82, 0x83, 0x86, 0x87, 0x8c...0x8f => counts.ordered += 1,
+            else => {},
+        };
+        switch (a) {
+            0x72, 0x73, 0x76, 0x77, 0x7c...0x7f => counts.ordered += 1,
+            else => {},
+        }
     }
     return counts;
 }
@@ -181,4 +191,5 @@ pub fn run(table: Table) !void {
             .relative => counts.relative == 1 and counts.absolute == 0,
         }, "the code for a dense switch");
     }
+    try check(count(codeOf(&sparse)).ordered >= 3, "the code for a sparse switch");
 }

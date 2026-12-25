@@ -154,7 +154,8 @@ mir_table: std.ArrayList(Mir.Inst.Index) = .empty,
 cold_paths: std.ArrayList(ColdPaths.Path) = .empty,
 /// What calls of Zig functions and external functions do with registers. Other calls are missing.
 mir_calls: std.ArrayList(DeadMoves.Call) = .empty,
-/// The block with `false_relocs` that was just generated. The next instruction takes its jumps.
+/// The block with `false_relocs` that was just generated. The branch on it takes its jumps, see
+/// `takeCondition`. Only instructions which `branchesOn` looks past are in between.
 finished_condition: ?BlockData = null,
 
 /// The value is an offset into the `Function` `code` from the beginning.
@@ -996,6 +997,8 @@ const BlockData = struct {
     /// Not null for a block whose bool is only the condition of the branch behind it, see `branchesOn`.
     /// It has no result then: `relocs` are the jumps for true, and these are the ones for false.
     false_relocs: ?std.ArrayList(Mir.Inst.Index) = null,
+    /// Where the code of a block with `false_relocs` ends.
+    end: Mir.Inst.Index = undefined,
     state: State,
 
     fn deinit(self: *BlockData, gpa: Allocator) void {
@@ -2588,6 +2591,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
         if (cg.liveness.isUnused(inst) and !cg.air.mustLower(inst, ip)) continue;
         wip_mir_log.debug("{f}", .{cg.fmtAir(inst)});
         verbose_tracking_log.debug("{f}", .{cg.fmtTracking()});
+        if (std.debug.runtime_safety and cg.finished_condition != null) switch (air_tags[@backingInt(inst)]) {
+            .block, .dbg_inline_block, .dbg_stmt, .dbg_empty_stmt, .not, .cond_br, .br => {},
+            else => unreachable,
+        };
 
         cg.reused_operands = .empty;
         try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 1);
@@ -65865,7 +65872,9 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .not => |air_tag| if (!try cg.genNotEflags(inst)) {
+            .not => |air_tag| if (cg.finished_condition != null)
+                try cg.negateCondition(inst)
+            else if (!try cg.genNotEflags(inst)) {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 var res: [1]Temp = undefined;
@@ -67668,7 +67677,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             .block => {
                 const block = cg.air.unwrapBlock(inst);
                 if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_enter_block_none);
-                try cg.lowerBlock(inst, block.body, next < body.len and cg.branchesOn(body[next], inst));
+                try cg.lowerBlock(inst, block.body, cg.branchesOn(body[next..], inst));
                 if (!cg.mod.strip) try cg.asmPseudo(.pseudo_dbg_leave_block_none);
             },
             .loop => {
@@ -89350,7 +89359,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .ops = .pseudo_dbg_enter_inline_func,
                     .data = .{ .ip_index = dbg_inline_block.func },
                 });
-                try cg.lowerBlock(inst, dbg_inline_block.body, false);
+                try cg.lowerBlock(inst, dbg_inline_block.body, !cg.keepsStatements() and cg.branchesOn(body[next..], inst));
                 auto_inlined.removeTrailingLines(cg);
                 if (!cg.mod.strip) _ = try cg.addInst(.{
                     .tag = .pseudo,
@@ -177928,8 +177937,7 @@ fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {
         .z_and_np, .nz_or_p => if (cond_br.condition.toIndex() != eflags_inst or
             !self.liveness.operandDies(inst, 0)) try self.spillEflagsIfOccupied(),
     };
-    var condition = self.finished_condition;
-    self.finished_condition = null;
+    var condition = self.takeCondition();
     defer if (condition) |*block| block.deinit(self.gpa);
     const cond: MCValue = if (condition == null) try self.resolveInst(cond_br.condition) else .none;
     const cond_ty = self.typeOf(cond_br.condition);
@@ -178075,17 +178083,84 @@ fn isErrPtr(self: *CodeGen, maybe_inst: ?Air.Inst.Index, ptr_ty: Type, ptr_mcv: 
     return MCValue{ .eflags = .a };
 }
 
-/// Whether `inst` does nothing with the result of `block` but to branch on it, and is its only use.
-/// Each `br` of the block can then jump to where `inst` would go.
-fn branchesOn(cg: *CodeGen, inst: Air.Inst.Index, block: Air.Inst.Index) bool {
-    const data = cg.air.instructions.items(.data)[@backingInt(inst)];
-    const operand = switch (cg.air.instructions.items(.tag)[@backingInt(inst)]) {
-        .cond_br => data.pl_op.operand,
-        .br => if (cg.blocks.get(data.br.block_inst).?.false_relocs != null) data.br.operand else return false,
-        else => return false,
-    };
-    return operand == block.toRef() and cg.liveness.operandDies(inst, 0) and
-        cg.typeOfIndex(block).toIntern() == .bool_type;
+/// Whether debug info must keep each statement of the source apart, for a debugger to stop at it.
+fn keepsStatements(cg: *const CodeGen) bool {
+    return !cg.mod.strip and cg.mod.optimize_mode == .debug;
+}
+
+/// Whether the only thing that happens to the result of `block` is that a branch decides on it, before
+/// anything else runs. `rest` is what follows the block. Each `br` of the block can then jump to where
+/// the branch would go.
+///
+/// The branch does not have to be the next instruction. In `a and b and c`, the block of `a and b` is
+/// in front of the one of `(a and b) and c`, which starts with the branch, and `!` inverts the result.
+///
+/// Takes linear time for the whole function: only the instruction in front of a body looks into it.
+fn branchesOn(cg: *CodeGen, rest: []const Air.Inst.Index, block: Air.Inst.Index) bool {
+    if (cg.typeOfIndex(block).toIntern() != .bool_type) return false;
+    const tags = cg.air.instructions.items(.tag);
+    const datas = cg.air.instructions.items(.data);
+    var value = block;
+    var body = rest;
+    while (body.len > 0) {
+        const inst = body[0];
+        body = body[1..];
+        const operand = switch (tags[@backingInt(inst)]) {
+            .dbg_stmt, .dbg_empty_stmt => if (cg.keepsStatements()) return false else continue,
+            .block => {
+                body = cg.air.unwrapBlock(inst).body;
+                continue;
+            },
+            .dbg_inline_block => {
+                if (cg.keepsStatements()) return false;
+                body = cg.air.unwrapDbgBlock(inst).body;
+                continue;
+            },
+            .not => {
+                if (datas[@backingInt(inst)].ty_op.operand != value.toRef() or
+                    !cg.liveness.operandDies(inst, 0) or cg.liveness.isUnused(inst)) return false;
+                value = inst;
+                continue;
+            },
+            .cond_br => datas[@backingInt(inst)].pl_op.operand,
+            .br => operand: {
+                const br = datas[@backingInt(inst)].br;
+                // A block that this search went into is not there yet.
+                const target = cg.blocks.getPtr(br.block_inst) orelse return false;
+                if (target.false_relocs == null) return false;
+                break :operand br.operand;
+            },
+            else => return false,
+        };
+        return operand == value.toRef() and cg.liveness.operandDies(inst, 0);
+    }
+    return false;
+}
+
+/// The jumps of the condition that the current `cond_br` or `br` decides on, if it was a block. They
+/// were made with the registers as the block left them, so nothing may have changed since then.
+fn takeCondition(cg: *CodeGen) ?BlockData {
+    const condition = cg.finished_condition orelse return null;
+    cg.finished_condition = null;
+    if (std.debug.runtime_safety and condition.relocs.items.len + condition.false_relocs.?.items.len > 0) {
+        assert(cg.eflags_inst == null);
+        assert(cg.register_manager.free_registers.eql(condition.state.free_registers));
+        var used = condition.state.free_registers.iterator(.{ .kind = .unset });
+        while (used.next()) |index|
+            assert(cg.register_manager.registers[index] == condition.state.registers[index]);
+        const tags = cg.mir_instructions.items(.tag);
+        for (tags[condition.end..]) |tag| assert(tag == .pseudo);
+    }
+    return condition;
+}
+
+/// `not` of a block that is only a condition: what was true is now false.
+fn negateCondition(cg: *CodeGen, inst: Air.Inst.Index) !void {
+    const operand = cg.air.instructions.items(.data)[@backingInt(inst)].ty_op.operand;
+    try cg.processDeath(operand.toIndex().?, .{});
+    const condition = &cg.finished_condition.?;
+    std.mem.swap(std.ArrayList(Mir.Inst.Index), &condition.relocs, &condition.false_relocs.?);
+    cg.inst_tracking.putAssumeCapacityNoClobber(inst, .init(.none));
 }
 
 /// A `br` of a block with `false_relocs`: jumps on its operand.
@@ -178094,8 +178169,7 @@ fn airConditionBr(cg: *CodeGen, inst: Air.Inst.Index, block_data: *BlockData) !v
     const first_br = block_data.relocs.items.len + block_data.false_relocs.?.items.len == 0;
     cg.inst_tracking.getPtr(cg.air.instructions.items(.data)[@backingInt(inst)].br.block_inst).?.* = .init(.none);
 
-    var inner = cg.finished_condition;
-    cg.finished_condition = null;
+    var inner = cg.takeCondition();
     defer if (inner) |*block| block.deinit(cg.gpa);
 
     var condition: MCValue = .none;
@@ -178118,8 +178192,15 @@ fn airConditionBr(cg: *CodeGen, inst: Air.Inst.Index, block_data: *BlockData) !v
         if (first_br) try cg.saveRetroactiveState(&block_data.state);
         for ([_][]const Mir.Inst.Index{ block.relocs.items, block.false_relocs.?.items }, [_]bool{ true, false }) |relocs, value| {
             if (relocs.len == 0) continue;
+            const start = cg.mir_instructions.len;
             for (relocs) |reloc| cg.performReloc(reloc);
             try cg.jumpOnCondition(block_data, first_br, value);
+            if (cg.mir_instructions.len != start + 1) continue;
+            // The registers are as they have to be, so the jumps can go on without a stop here.
+            cg.mir_instructions.len = start;
+            const targets = if (value) &block_data.relocs else &block_data.false_relocs.?;
+            targets.items.len -= 1;
+            try targets.appendSlice(cg.gpa, relocs);
         }
         return;
     }
@@ -178165,6 +178246,7 @@ fn lowerBlock(self: *CodeGen, inst: Air.Inst.Index, body: []const Air.Inst.Index
 
     var block_data = self.blocks.fetchRemove(inst).?;
     defer if (is_condition) {
+        block_data.value.end = @intCast(self.mir_instructions.len);
         self.finished_condition = block_data.value;
     } else block_data.value.deinit(self.gpa);
     const false_relocs = if (block_data.value.false_relocs) |relocs| relocs.items.len else 0;

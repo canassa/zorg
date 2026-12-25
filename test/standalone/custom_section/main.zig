@@ -56,8 +56,11 @@ fn initCall() callconv(.c) void {
 }
 export const init_a: *const fn () callconv(.c) void linksection(".init_array") = &initCall;
 const init_b: *const fn () callconv(.c) void linksection(".init_array") = &initCall;
+export const init_priority_a: *const fn () callconv(.c) void linksection(".init_array.5") = &initCall;
+const init_priority_b: *const fn () callconv(.c) void linksection(".init_array.5") = &initCall;
 comptime {
     _ = &init_b;
+    _ = &init_priority_b;
 }
 
 export threadlocal var tls_a: u8 linksection("tls") = 0xff;
@@ -111,8 +114,8 @@ pub fn main() void {
     checkPointers(".registry");
     checkPointers(".ctors");
     checkPointers(".fini_array");
-    // LLVM removes the one without an export.
-    if (init_count != 2 and !(init_count == 1 and builtin.zig_backend == .stage2_llvm))
+    // LLVM removes the ones without an export.
+    if (init_count != 4 and !(init_count == 2 and builtin.zig_backend == .stage2_llvm))
         std.debug.panic("{d} init functions", .{init_count});
 
     checkGaps("gaps");

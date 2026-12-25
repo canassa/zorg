@@ -1153,7 +1153,16 @@ fn getNavShdrIndex(
     const nav_val: Value = .fromInterned(nav.resolved.?.value);
     const is_func = ip.isFunctionType(nav_val.typeOf(zcu).toIntern());
     if (ip.getNav(nav_index).resolved.?.@"linksection".unwrap()) |@"linksection"| {
-        const section_name = @"linksection".toSlice(ip);
+        const section_name = name: {
+            const name = @"linksection".toSlice(ip);
+            if (!elf_file.base.isRelocatable()) for ([_][:0]const u8{ ".init_array", ".fini_array", ".preinit_array" }) |array| {
+                // The startup code only knows the section without a priority in the name.
+                // TODO: the priority does not affect the order, unlike for input sections
+                if (std.mem.startsWith(u8, name, array) and name.len > array.len and name[array.len] == '.')
+                    break :name array;
+            };
+            break :name name;
+        };
         if (elf_file.sectionByName(section_name)) |osec| {
             if (is_func) {
                 elf_file.sections.items(.shdr)[osec].sh_flags |= elf.SHF_EXECINSTR;

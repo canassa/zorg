@@ -137,6 +137,9 @@ next_version_id: u16,
 node_global_symbols: std.array_hash_map.Auto(MappedFile.Node.Index, Symbol.Global.Index),
 /// The global symbols which the ZCU exports, so that an incremental update can take an export back.
 exported_globals: std.array_hash_map.Auto(Symbol.Global.Index, ExportedGlobal),
+/// The symbols `__start_x` and `__stop_x` which the linker defines for a section `x`. The value is what
+/// the symbol is without that. They are weak, so that the program can have its own definition.
+start_stop_globals: std.array_hash_map.Auto(Symbol.Global.Index, GlobalState),
 /// See the definition of `DsoGlobals`.
 dso_globals: DsoGlobals,
 
@@ -2798,9 +2801,12 @@ fn addGlobalSymbol(elf: *Elf, opts: Symbol.Global.AddOptions) (error{
                     },
                 }
             }
-            // The export which defines the symbol now may go away in a later update.
-            if (elf.exported_globals.getPtr(gsi)) |exported| {
-                const base = &exported.base;
+            // The export or the section which defines the symbol now may go away in a later update.
+            for ([_]?*GlobalState{
+                if (elf.exported_globals.getPtr(gsi)) |exported| &exported.base else null,
+                elf.start_stop_globals.getPtr(gsi),
+            }) |maybe_base| {
+                const base = maybe_base orelse continue;
                 base.visibility = strictestVisibility(base.visibility, opts.visibility);
                 if (base.shndx == .UNDEF) {
                     if (opts.bind == .strong) base.bind = .strong;
@@ -4464,10 +4470,11 @@ fn classifySymbolValue(elf: *Elf, sym: Symbol.Id) enum {
 
     const resolved_sym = sym.resolveAlias(elf);
 
-    const shndx: Section.Index, const visibility: std.elf.STV = switch (elf.symPtr(resolved_sym.index(elf))) {
+    const shndx: Section.Index, const visibility: std.elf.STV, const sym_type: std.elf.STT = switch (elf.symPtr(resolved_sym.index(elf))) {
         inline else => |sym_ptr| .{
             .fromSection(elf.targetLoad(&sym_ptr.shndx)),
             elf.targetLoad(&sym_ptr.other).visibility,
+            elf.targetLoad(&sym_ptr.info).type,
         },
     };
 
@@ -4505,7 +4512,8 @@ fn classifySymbolValue(elf: *Elf, sym: Symbol.Id) enum {
 
         else => if (runtime_load_addr and
             shndx.flags(elf).ALLOC and
-            !shndx.flags(elf).TLS)
+            // `__start_x` and `__stop_x` are addresses, not offsets in the TLS segment.
+            (!shndx.flags(elf).TLS or sym_type == .NOTYPE))
         {
             return .static_relative;
         } else {
@@ -5028,6 +5036,7 @@ fn create(
         .next_version_id = 2,
         .node_global_symbols = .empty,
         .exported_globals = .empty,
+        .start_stop_globals = .empty,
         .dso_globals = .{
             .string_bytes = .empty,
             .symbols = .empty,
@@ -5115,6 +5124,7 @@ pub fn deinit(elf: *Elf) void {
     elf.verneed.deinit(gpa);
     elf.node_global_symbols.deinit(gpa);
     elf.exported_globals.deinit(gpa);
+    elf.start_stop_globals.deinit(gpa);
     elf.dso_globals.string_bytes.deinit(gpa);
     elf.dso_globals.symbols.deinit(gpa);
     elf.dso_globals.default_sym_vers.deinit(gpa);
@@ -9183,30 +9193,89 @@ fn layOutCustomSections(elf: *Elf, zcu: *Zcu) Error!void {
         try section_ni.layOutLeaves(gpa, &elf.mf, leaves.items);
     }
 }
+/// Where the contents of a custom section end, or `null` if the program has nothing in it.
+fn customSectionSize(elf: *Elf, shndx: Section.Index) std.mem.Allocator.Error!?u64 {
+    var child_oni = shndx.get(elf).ni.last(&elf.mf);
+    while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.prev(&elf.mf)) {
+        const offset, const node_size = child_ni.location(&elf.mf).resolve(&elf.mf);
+        return offset + switch (elf.getNode(child_ni)) {
+            .nav => |nmi| if (try isNavUsed(elf.base.comp.zcu.?, nmi.nav(elf)))
+                Symbol.Id.local(nmi.symbol(elf)).size(elf)
+            else
+                continue,
+            else => node_size,
+        };
+    }
+    return null;
+}
 fn flushCustomSectionSizes(elf: *Elf) Error!void {
     for (1..elf.shdrs.items.len + 1) |raw_shndx| {
         const shndx: Section.Index = @fromBackingInt(@intCast(raw_shndx));
         if (!shndx.get(elf).is_custom) continue;
-        const section_ni = shndx.get(elf).ni;
-        var size: u64 = 0;
-        var child_oni = section_ni.last(&elf.mf);
-        while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.prev(&elf.mf)) {
-            const offset, const node_size = child_ni.location(&elf.mf).resolve(&elf.mf);
-            size = offset + switch (elf.getNode(child_ni)) {
-                .nav => |nmi| if (try isNavUsed(elf.base.comp.zcu.?, nmi.nav(elf)))
-                    Symbol.Id.local(nmi.symbol(elf)).size(elf)
-                else
-                    continue,
-                .input_section => node_size,
-                else => unreachable,
-            };
-            break;
-        } else size = 0;
+        const size = try elf.customSectionSize(shndx) orelse 0;
         switch (elf.shdrPtr(shndx)) {
             inline else => |shdr| elf.targetStore(&shdr.size, @intCast(size)),
         }
         inline for (.{ "init_array", "fini_array", "preinit_array" }) |name| {
             if (shndx == @field(elf.shndx, name)) elf.updateInitFiniArraySectionSize(shndx, name);
+        }
+        if (try elf.startStopSymbol(shndx, "__stop_")) |gsi| {
+            if (elf.start_stop_globals.contains(gsi) and !elf.exported_globals.contains(gsi)) {
+                Symbol.Id.global(gsi).flushMoved(elf, shndx.vaddr(elf) + size);
+            }
+        }
+    }
+}
+/// The symbol of a section whose name is an identifier of C, if something mentions the symbol.
+fn startStopSymbol(elf: *Elf, shndx: Section.Index, prefix: []const u8) std.mem.Allocator.Error!?Symbol.Global.Index {
+    const section_name = shndx.name(elf).slice(elf);
+    for (section_name, 0..) |c, i| switch (c) {
+        'a'...'z', 'A'...'Z', '_' => {},
+        '0'...'9' => if (i == 0) return null,
+        else => return null,
+    };
+    const gpa = elf.base.comp.gpa;
+    const name = try std.mem.concat(gpa, u8, &.{ prefix, section_name });
+    defer gpa.free(name);
+    return elf.globalByName(.{ .name = name, .version = null });
+}
+/// Defines `__start_x` and `__stop_x` for every section `x` which the program has now, and only for
+/// those. `flushCustomSectionSizes` sets the final value of `__stop_x`.
+fn updateStartStopSymbols(elf: *Elf) Error!void {
+    if (elf.ehdrType() == .REL) return;
+    const gpa = elf.base.comp.gpa;
+    for (1..elf.shdrs.items.len + 1) |raw_shndx| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(raw_shndx));
+        if (!shndx.get(elf).is_custom) continue;
+        for ([_][]const u8{ "__start_", "__stop_" }) |prefix| {
+            const gsi = try elf.startStopSymbol(shndx, prefix) orelse continue;
+            const exists = try elf.customSectionSize(shndx) != null;
+            if (elf.start_stop_globals.get(gsi)) |base| {
+                if (exists) continue;
+                if (elf.exported_globals.getPtr(gsi)) |exported| {
+                    exported.base = base;
+                } else {
+                    try elf.removeGlobalExport(gsi, &.{
+                        .base = base,
+                        .definition = undefined,
+                        .is_definition = true,
+                    }, .DEFAULT);
+                    try elf.updateGlobalDynamic(gsi, true);
+                }
+                assert(elf.start_stop_globals.swapRemove(gsi));
+            } else if (exists and !gsi.defined(elf)) {
+                try elf.start_stop_globals.put(gpa, gsi, .get(elf, gsi));
+                _ = elf.mergeGlobalSymbolVisibility(gsi, .PROTECTED);
+                elf.setGlobalSymbolBind(gsi, .weak);
+                try elf.setGlobalSymbolValue(gsi, .{
+                    .node = .wrap(shndx.get(elf).ni),
+                    .value = shndx.vaddr(elf),
+                    .size = 0,
+                    .type = .NOTYPE,
+                    .shndx = shndx,
+                });
+                try elf.updateGlobalDynamic(gsi, true);
+            }
         }
     }
 }
@@ -11100,6 +11169,8 @@ fn flushInner(
     const active = if (comp.zcu) |zcu| zcu.activate(tid) else null;
     defer if (active) |a| a.deactivate();
 
+    try elf.updateStartStopSymbols();
+
     var any_undefined = false;
     for (elf.unknown_globals.keys()) |gsi| {
         const used = try elf.isUnknownGlobalUsed(gsi);
@@ -11143,6 +11214,8 @@ fn flushInner(
         while (try elf.idle()) {}
     }
 
+    try elf.flushCustomSectionSizes();
+
     assert(elf.input_pending_index == elf.inputs.items.len);
     assert(elf.input_section_pending_index == elf.input_sections.items.len);
     assert(elf.pending_uavs.items.len == 0);
@@ -11184,7 +11257,6 @@ fn flushInner(
         );
     }
 
-    try elf.flushCustomSectionSizes();
     elf.flushDynamic();
 
     const entry_addr: u64 = entry: {

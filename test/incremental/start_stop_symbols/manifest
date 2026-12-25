@@ -1,0 +1,170 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("registry") = 1;
+export var b: u32 linksection("registry") = 2;
+
+pub fn main() !void {
+    const start = @extern([*]const u32, .{ .name = "__start_registry" });
+    const stop = @extern([*]const u32, .{ .name = "__stop_registry" });
+    var buffer: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{start[0..stop - start]}));
+}
+#}
+#update {
+two entries
+#}
+#check stdout {
+{ 2, 1 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("registry") = 1;
+export var b: u32 linksection("registry") = 2;
+export var c: u32 linksection("registry") = 3;
+
+pub fn main() !void {
+    const start = @extern([*]const u32, .{ .name = "__start_registry" });
+    const stop = @extern([*]const u32, .{ .name = "__stop_registry" });
+    var buffer: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{start[0..stop - start]}));
+}
+#}
+#update {
+one more
+#}
+#check stdout {
+{ 2, 1, 3 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("registry") = 1;
+export var b: [40]u32 linksection("registry") = @splat(2);
+export var c: u32 linksection("registry") = 3;
+
+pub fn main() !void {
+    const start = @extern([*]const u32, .{ .name = "__start_registry" });
+    const stop = @extern([*]const u32, .{ .name = "__stop_registry" });
+    var buffer: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{start[0..stop - start]}));
+}
+#}
+#update {
+one grows
+#}
+#check stdout {
+{ 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 3 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("registry") = 1;
+export var c: u32 linksection("registry") = 3;
+
+pub fn main() !void {
+    const start = @extern([*]const u32, .{ .name = "__start_registry" });
+    const stop = @extern([*]const u32, .{ .name = "__stop_registry" });
+    var buffer: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{start[0..stop - start]}));
+}
+#}
+#update {
+one is removed
+#}
+#check stdout {
+{ 1, 3 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+pub fn main() !void {
+    const start = @extern([*]const u32, .{ .name = "__start_registry" });
+    const stop = @extern([*]const u32, .{ .name = "__stop_registry" });
+    var buffer: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{start[0..stop - start]}));
+}
+#}
+#update {
+the section disappears
+#}
+#check errors {
+error: undefined global symbol '__start_registry'
+error: undefined global symbol '__stop_registry'
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export var b: u32 linksection("registry") = 2;
+
+pub fn main() !void {
+    const start = @extern([*]const u32, .{ .name = "__start_registry" });
+    const stop = @extern([*]const u32, .{ .name = "__stop_registry" });
+    var buffer: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{start[0..stop - start]}));
+}
+#}
+#update {
+it comes back
+#}
+#check stdout {
+{ 2 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export var b: u32 linksection("registry") = 2;
+const own: u32 = 9;
+comptime {
+    @export(&own, .{ .name = "__start_registry" });
+}
+
+pub fn main() !void {
+    const start = @extern([*]const u32, .{ .name = "__start_registry" });
+    var buffer: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{start[0]}));
+}
+#}
+#update {
+the program defines a symbol itself
+#}
+#check stdout {
+9
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("registry") = 1;
+export var b: u32 linksection("registry") = 2;
+
+pub fn main() !void {
+    const start = @extern([*]const u32, .{ .name = "__start_registry" });
+    const stop = @extern([*]const u32, .{ .name = "__stop_registry" });
+    var buffer: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{start[0..stop - start]}));
+}
+#}
+#update {
+the symbol belongs to the section again
+#}
+#check stdout {
+{ 2, 1 }
+#}

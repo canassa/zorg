@@ -30,6 +30,7 @@ pub fn build(b: *Build) void {
     addImageBase(b, test_step, x86_64_linux_target);
     addSymbolSize(b, test_step, x86_64_linux_target);
     addSectionSize(b, test_step, x86_64_linux_target);
+    for ([_]bool{ false, true }) |pie| addStartStop(b, test_step, x86_64_linux_target, pie);
     addInitArray(b, test_step, x86_64_linux_target);
     addThreadLocalPointer(b, test_step, x86_64_linux_target, .static, false);
     addThreadLocalPointer(b, test_step, x86_64_linux_target, .static, true);
@@ -284,6 +285,26 @@ fn addSymbolSize(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget
     exe.use_new_linker = true;
     exe.use_llvm = false;
     exe.root_module.addObject(assembly);
+
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    run.skip_foreign_checks = true;
+    test_step.dependOn(&run.step);
+}
+
+/// `__start_x` and `__stop_x` are addresses, also if the section has thread-local variables.
+fn addStartStop(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget, pie: bool) void {
+    const exe = b.addExecutable(.{
+        .name = if (pie) "elf2-start-stop-pie" else "elf2-start-stop",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("start_stop.zig"),
+            .target = target,
+            .optimize = .debug,
+        }),
+    });
+    exe.use_new_linker = true;
+    exe.use_llvm = false;
+    if (pie) exe.pie = true;
 
     const run = b.addRunArtifact(exe);
     run.expectExitCode(0);

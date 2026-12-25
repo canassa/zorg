@@ -1,0 +1,507 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const elf = std.elf;
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("registry") = 1;
+export var b: u32 linksection("registry") = 2;
+export var c: u32 linksection("registry") = 3;
+
+/// Reads the section `registry` of this program, as its section header describes it.
+pub fn main() !void {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    const ehdr = try read(elf.Elf64.Ehdr, file, 0);
+    const names = try read(elf.Elf64.Shdr, file, ehdr.shoff + ehdr.shstrndx * @sizeOf(elf.Elf64.Shdr));
+    for (0..ehdr.shnum) |i| {
+        const shdr = try read(elf.Elf64.Shdr, file, ehdr.shoff + i * @sizeOf(elf.Elf64.Shdr));
+        const name = read(["registry".len + 1]u8, file, names.offset + shdr.name) catch continue;
+        if (!std.mem.eql(u8, &name, "registry\x00")) continue;
+        const words = @as([*]const u32, @ptrFromInt(shdr.addr))[0..@divExact(shdr.size, 4)];
+        var buffer: [256]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{words}));
+    }
+}
+fn read(comptime T: type, file: std.Io.File, offset: u64) !T {
+    var result: T = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&result), offset) != @sizeOf(T)) return error.EndOfStream;
+    return result;
+}
+#}
+#update {
+three entries
+#}
+#check stdout {
+{ 3, 1, 2 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const elf = std.elf;
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("registry") = 1;
+export var c: u32 linksection("registry") = 3;
+
+/// Reads the section `registry` of this program, as its section header describes it.
+pub fn main() !void {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    const ehdr = try read(elf.Elf64.Ehdr, file, 0);
+    const names = try read(elf.Elf64.Shdr, file, ehdr.shoff + ehdr.shstrndx * @sizeOf(elf.Elf64.Shdr));
+    for (0..ehdr.shnum) |i| {
+        const shdr = try read(elf.Elf64.Shdr, file, ehdr.shoff + i * @sizeOf(elf.Elf64.Shdr));
+        const name = read(["registry".len + 1]u8, file, names.offset + shdr.name) catch continue;
+        if (!std.mem.eql(u8, &name, "registry\x00")) continue;
+        const words = @as([*]const u32, @ptrFromInt(shdr.addr))[0..@divExact(shdr.size, 4)];
+        var buffer: [256]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{words}));
+    }
+}
+fn read(comptime T: type, file: std.Io.File, offset: u64) !T {
+    var result: T = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&result), offset) != @sizeOf(T)) return error.EndOfStream;
+    return result;
+}
+#}
+#update {
+remove the second
+#}
+#check stdout {
+{ 3, 1 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const elf = std.elf;
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("registry") = 1;
+export var b: u32 linksection("registry") = 2;
+export var c: u32 linksection("registry") = 3;
+
+/// Reads the section `registry` of this program, as its section header describes it.
+pub fn main() !void {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    const ehdr = try read(elf.Elf64.Ehdr, file, 0);
+    const names = try read(elf.Elf64.Shdr, file, ehdr.shoff + ehdr.shstrndx * @sizeOf(elf.Elf64.Shdr));
+    for (0..ehdr.shnum) |i| {
+        const shdr = try read(elf.Elf64.Shdr, file, ehdr.shoff + i * @sizeOf(elf.Elf64.Shdr));
+        const name = read(["registry".len + 1]u8, file, names.offset + shdr.name) catch continue;
+        if (!std.mem.eql(u8, &name, "registry\x00")) continue;
+        const words = @as([*]const u32, @ptrFromInt(shdr.addr))[0..@divExact(shdr.size, 4)];
+        var buffer: [256]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{words}));
+    }
+}
+fn read(comptime T: type, file: std.Io.File, offset: u64) !T {
+    var result: T = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&result), offset) != @sizeOf(T)) return error.EndOfStream;
+    return result;
+}
+#}
+#update {
+it comes back unchanged
+#}
+#check stdout {
+{ 3, 1, 2 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const elf = std.elf;
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("registry") = 1;
+export var b: [40]u32 linksection("registry") = @splat(2);
+export var c: u32 linksection("registry") = 3;
+
+/// Reads the section `registry` of this program, as its section header describes it.
+pub fn main() !void {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    const ehdr = try read(elf.Elf64.Ehdr, file, 0);
+    const names = try read(elf.Elf64.Shdr, file, ehdr.shoff + ehdr.shstrndx * @sizeOf(elf.Elf64.Shdr));
+    for (0..ehdr.shnum) |i| {
+        const shdr = try read(elf.Elf64.Shdr, file, ehdr.shoff + i * @sizeOf(elf.Elf64.Shdr));
+        const name = read(["registry".len + 1]u8, file, names.offset + shdr.name) catch continue;
+        if (!std.mem.eql(u8, &name, "registry\x00")) continue;
+        const words = @as([*]const u32, @ptrFromInt(shdr.addr))[0..@divExact(shdr.size, 4)];
+        var buffer: [256]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{words}));
+    }
+}
+fn read(comptime T: type, file: std.Io.File, offset: u64) !T {
+    var result: T = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&result), offset) != @sizeOf(T)) return error.EndOfStream;
+    return result;
+}
+#}
+#update {
+it grows
+#}
+#check stdout {
+{ 3, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const elf = std.elf;
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("registry") = 1;
+export var b: u64 linksection("registry") = 2;
+export var c: u32 linksection("registry") = 3;
+
+/// Reads the section `registry` of this program, as its section header describes it.
+pub fn main() !void {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    const ehdr = try read(elf.Elf64.Ehdr, file, 0);
+    const names = try read(elf.Elf64.Shdr, file, ehdr.shoff + ehdr.shstrndx * @sizeOf(elf.Elf64.Shdr));
+    for (0..ehdr.shnum) |i| {
+        const shdr = try read(elf.Elf64.Shdr, file, ehdr.shoff + i * @sizeOf(elf.Elf64.Shdr));
+        const name = read(["registry".len + 1]u8, file, names.offset + shdr.name) catch continue;
+        if (!std.mem.eql(u8, &name, "registry\x00")) continue;
+        const words = @as([*]const u32, @ptrFromInt(shdr.addr))[0..@divExact(shdr.size, 4)];
+        var buffer: [256]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{words}));
+    }
+}
+fn read(comptime T: type, file: std.Io.File, offset: u64) !T {
+    var result: T = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&result), offset) != @sizeOf(T)) return error.EndOfStream;
+    return result;
+}
+#}
+#update {
+it becomes smaller
+#}
+#check stdout {
+{ 3, 1, 2, 0 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const elf = std.elf;
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("registry") = 1;
+export var b: u64 linksection("registry") = 2;
+
+/// Reads the section `registry` of this program, as its section header describes it.
+pub fn main() !void {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    const ehdr = try read(elf.Elf64.Ehdr, file, 0);
+    const names = try read(elf.Elf64.Shdr, file, ehdr.shoff + ehdr.shstrndx * @sizeOf(elf.Elf64.Shdr));
+    for (0..ehdr.shnum) |i| {
+        const shdr = try read(elf.Elf64.Shdr, file, ehdr.shoff + i * @sizeOf(elf.Elf64.Shdr));
+        const name = read(["registry".len + 1]u8, file, names.offset + shdr.name) catch continue;
+        if (!std.mem.eql(u8, &name, "registry\x00")) continue;
+        const words = @as([*]const u32, @ptrFromInt(shdr.addr))[0..@divExact(shdr.size, 4)];
+        var buffer: [256]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{words}));
+    }
+}
+fn read(comptime T: type, file: std.Io.File, offset: u64) !T {
+    var result: T = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&result), offset) != @sizeOf(T)) return error.EndOfStream;
+    return result;
+}
+#}
+#update {
+remove another one, now there is a gap for the alignment
+#}
+#check stdout {
+{ 1, 0, 2, 0 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const elf = std.elf;
+const io = std.Io.Threaded.global_single_threaded.io();
+export var c: u32 linksection("registry") = 3;
+
+/// Reads the section `registry` of this program, as its section header describes it.
+pub fn main() !void {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    const ehdr = try read(elf.Elf64.Ehdr, file, 0);
+    const names = try read(elf.Elf64.Shdr, file, ehdr.shoff + ehdr.shstrndx * @sizeOf(elf.Elf64.Shdr));
+    for (0..ehdr.shnum) |i| {
+        const shdr = try read(elf.Elf64.Shdr, file, ehdr.shoff + i * @sizeOf(elf.Elf64.Shdr));
+        const name = read(["registry".len + 1]u8, file, names.offset + shdr.name) catch continue;
+        if (!std.mem.eql(u8, &name, "registry\x00")) continue;
+        const words = @as([*]const u32, @ptrFromInt(shdr.addr))[0..@divExact(shdr.size, 4)];
+        var buffer: [256]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{words}));
+    }
+}
+fn read(comptime T: type, file: std.Io.File, offset: u64) !T {
+    var result: T = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&result), offset) != @sizeOf(T)) return error.EndOfStream;
+    return result;
+}
+#}
+#update {
+remove the first and the second
+#}
+#check stdout {
+{ 3 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const elf = std.elf;
+const io = std.Io.Threaded.global_single_threaded.io();
+
+/// Reads the section `registry` of this program, as its section header describes it.
+pub fn main() !void {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    const ehdr = try read(elf.Elf64.Ehdr, file, 0);
+    const names = try read(elf.Elf64.Shdr, file, ehdr.shoff + ehdr.shstrndx * @sizeOf(elf.Elf64.Shdr));
+    for (0..ehdr.shnum) |i| {
+        const shdr = try read(elf.Elf64.Shdr, file, ehdr.shoff + i * @sizeOf(elf.Elf64.Shdr));
+        const name = read(["registry".len + 1]u8, file, names.offset + shdr.name) catch continue;
+        if (!std.mem.eql(u8, &name, "registry\x00")) continue;
+        const words = @as([*]const u32, @ptrFromInt(shdr.addr))[0..@divExact(shdr.size, 4)];
+        var buffer: [256]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{words}));
+    }
+}
+fn read(comptime T: type, file: std.Io.File, offset: u64) !T {
+    var result: T = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&result), offset) != @sizeOf(T)) return error.EndOfStream;
+    return result;
+}
+#}
+#update {
+nothing is left
+#}
+#check stdout {
+{  }
+#}
+
+#write main.zig {
+const std = @import("std");
+const elf = std.elf;
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("registry") = 1;
+export var d: u32 linksection("registry") = 4;
+
+/// Reads the section `registry` of this program, as its section header describes it.
+pub fn main() !void {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    const ehdr = try read(elf.Elf64.Ehdr, file, 0);
+    const names = try read(elf.Elf64.Shdr, file, ehdr.shoff + ehdr.shstrndx * @sizeOf(elf.Elf64.Shdr));
+    for (0..ehdr.shnum) |i| {
+        const shdr = try read(elf.Elf64.Shdr, file, ehdr.shoff + i * @sizeOf(elf.Elf64.Shdr));
+        const name = read(["registry".len + 1]u8, file, names.offset + shdr.name) catch continue;
+        if (!std.mem.eql(u8, &name, "registry\x00")) continue;
+        const words = @as([*]const u32, @ptrFromInt(shdr.addr))[0..@divExact(shdr.size, 4)];
+        var buffer: [256]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{words}));
+    }
+}
+fn read(comptime T: type, file: std.Io.File, offset: u64) !T {
+    var result: T = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&result), offset) != @sizeOf(T)) return error.EndOfStream;
+    return result;
+}
+#}
+#update {
+a new entry
+#}
+#check stdout {
+{ 4, 1 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const elf = std.elf;
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("registry") = 1;
+var d: u32 linksection("registry") = 4;
+comptime {
+    _ = &d;
+}
+
+/// Reads the section `registry` of this program, as its section header describes it.
+pub fn main() !void {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    const ehdr = try read(elf.Elf64.Ehdr, file, 0);
+    const names = try read(elf.Elf64.Shdr, file, ehdr.shoff + ehdr.shstrndx * @sizeOf(elf.Elf64.Shdr));
+    for (0..ehdr.shnum) |i| {
+        const shdr = try read(elf.Elf64.Shdr, file, ehdr.shoff + i * @sizeOf(elf.Elf64.Shdr));
+        const name = read(["registry".len + 1]u8, file, names.offset + shdr.name) catch continue;
+        if (!std.mem.eql(u8, &name, "registry\x00")) continue;
+        const words = @as([*]const u32, @ptrFromInt(shdr.addr))[0..@divExact(shdr.size, 4)];
+        var buffer: [256]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{words}));
+    }
+}
+fn read(comptime T: type, file: std.Io.File, offset: u64) !T {
+    var result: T = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&result), offset) != @sizeOf(T)) return error.EndOfStream;
+    return result;
+}
+#}
+#update {
+no longer exported, but used
+#}
+#check stdout {
+{ 4, 1 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const elf = std.elf;
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("registry") = 1;
+var d: u32 linksection("registry") = 4;
+comptime {
+    _ = &d;
+}
+export const e: u32 linksection("registry") = 5;
+
+/// Reads the section `registry` of this program, as its section header describes it.
+pub fn main() !void {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    const ehdr = try read(elf.Elf64.Ehdr, file, 0);
+    const names = try read(elf.Elf64.Shdr, file, ehdr.shoff + ehdr.shstrndx * @sizeOf(elf.Elf64.Shdr));
+    for (0..ehdr.shnum) |i| {
+        const shdr = try read(elf.Elf64.Shdr, file, ehdr.shoff + i * @sizeOf(elf.Elf64.Shdr));
+        const name = read(["registry".len + 1]u8, file, names.offset + shdr.name) catch continue;
+        if (!std.mem.eql(u8, &name, "registry\x00")) continue;
+        const words = @as([*]const u32, @ptrFromInt(shdr.addr))[0..@divExact(shdr.size, 4)];
+        var buffer: [256]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{words}));
+    }
+}
+fn read(comptime T: type, file: std.Io.File, offset: u64) !T {
+    var result: T = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&result), offset) != @sizeOf(T)) return error.EndOfStream;
+    return result;
+}
+#}
+#update {
+a constant in the writable section
+#}
+#check stdout {
+{ 4, 1, 5 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const elf = std.elf;
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: u32 linksection("other") = 1;
+
+/// Reads the section `registry` of this program, as its section header describes it.
+pub fn main() !void {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    const ehdr = try read(elf.Elf64.Ehdr, file, 0);
+    const names = try read(elf.Elf64.Shdr, file, ehdr.shoff + ehdr.shstrndx * @sizeOf(elf.Elf64.Shdr));
+    for (0..ehdr.shnum) |i| {
+        const shdr = try read(elf.Elf64.Shdr, file, ehdr.shoff + i * @sizeOf(elf.Elf64.Shdr));
+        const name = read(["registry".len + 1]u8, file, names.offset + shdr.name) catch continue;
+        if (!std.mem.eql(u8, &name, "registry\x00")) continue;
+        const words = @as([*]const u32, @ptrFromInt(shdr.addr))[0..@divExact(shdr.size, 4)];
+        var buffer: [256]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{words}));
+    }
+}
+fn read(comptime T: type, file: std.Io.File, offset: u64) !T {
+    var result: T = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&result), offset) != @sizeOf(T)) return error.EndOfStream;
+    return result;
+}
+#}
+#update {
+the last variable changes its section
+#}
+#check stdout {
+{  }
+#}
+
+#write main.zig {
+const std = @import("std");
+const elf = std.elf;
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: [10]u32 align(64) linksection("registry") = @splat(7);
+export var b: u32 linksection("registry") = 2;
+export var c: u32 linksection("registry") = 3;
+
+/// Reads the section `registry` of this program, as its section header describes it.
+pub fn main() !void {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    const ehdr = try read(elf.Elf64.Ehdr, file, 0);
+    const names = try read(elf.Elf64.Shdr, file, ehdr.shoff + ehdr.shstrndx * @sizeOf(elf.Elf64.Shdr));
+    for (0..ehdr.shnum) |i| {
+        const shdr = try read(elf.Elf64.Shdr, file, ehdr.shoff + i * @sizeOf(elf.Elf64.Shdr));
+        const name = read(["registry".len + 1]u8, file, names.offset + shdr.name) catch continue;
+        if (!std.mem.eql(u8, &name, "registry\x00")) continue;
+        const words = @as([*]const u32, @ptrFromInt(shdr.addr))[0..@divExact(shdr.size, 4)];
+        var buffer: [256]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{words}));
+    }
+}
+fn read(comptime T: type, file: std.Io.File, offset: u64) !T {
+    var result: T = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&result), offset) != @sizeOf(T)) return error.EndOfStream;
+    return result;
+}
+#}
+#update {
+an entry which is smaller than its alignment
+#}
+#check stdout {
+{ 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 0, 0, 0, 0, 0, 0, 3, 2 }
+#}
+
+#write main.zig {
+const std = @import("std");
+const elf = std.elf;
+const io = std.Io.Threaded.global_single_threaded.io();
+export var a: [1]u32 align(64) linksection("registry") = @splat(7);
+export var b: u32 linksection("registry") = 2;
+export var c: u32 linksection("registry") = 3;
+
+/// Reads the section `registry` of this program, as its section header describes it.
+pub fn main() !void {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    const ehdr = try read(elf.Elf64.Ehdr, file, 0);
+    const names = try read(elf.Elf64.Shdr, file, ehdr.shoff + ehdr.shstrndx * @sizeOf(elf.Elf64.Shdr));
+    for (0..ehdr.shnum) |i| {
+        const shdr = try read(elf.Elf64.Shdr, file, ehdr.shoff + i * @sizeOf(elf.Elf64.Shdr));
+        const name = read(["registry".len + 1]u8, file, names.offset + shdr.name) catch continue;
+        if (!std.mem.eql(u8, &name, "registry\x00")) continue;
+        const words = @as([*]const u32, @ptrFromInt(shdr.addr))[0..@divExact(shdr.size, 4)];
+        var buffer: [256]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{any}\n", .{words}));
+    }
+}
+fn read(comptime T: type, file: std.Io.File, offset: u64) !T {
+    var result: T = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&result), offset) != @sizeOf(T)) return error.EndOfStream;
+    return result;
+}
+#}
+#update {
+it becomes smaller, and nothing of it stays in the gap
+#}
+#check stdout {
+{ 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 2 }
+#}

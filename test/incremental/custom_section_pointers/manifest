@@ -1,0 +1,250 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const Entry = struct { value: u32, next: ?*const Entry };
+var in_data: [3]*const Entry = .{ &a, &b, &c };
+const in_slice: []const *const Entry = &.{ &c, &b, &a };
+var functions: [2]*const fn () u32 = .{ &f, &g };
+pub fn main() !void {
+    var buffer: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{d} {d} {d}, {d} {d} {d}, {d} {d} {d}, {d} {d} {d} {d}\n", .{
+        in_data[0].value,    in_data[1].value,     in_data[2].value,
+        in_slice[0].value,   in_slice[1].value,    in_slice[2].value,
+        a.value,             a.next.?.value,       a.next.?.next.?.value,
+        f(),                 g(),                  functions[0](),
+        functions[1](),
+    }));
+}
+var a: Entry linksection("list") = .{ .value = 1, .next = &b };
+var b: Entry linksection("list") = .{ .value = 2, .next = &c };
+var c: Entry linksection("list") = .{ .value = 3, .next = null };
+fn f() linksection("code") u32 {
+    return 7;
+}
+fn g() linksection("code") u32 {
+    var r: u32 = 0;
+    for (0..8) |_| r += 1;
+    return r;
+}
+export var pad: [1]u32 linksection("list") = @splat(9);
+export fn padCode() linksection("code") void {
+}
+#}
+#update {
+first
+#}
+#check stdout {
+1 2 3, 3 2 1, 1 2 3, 7 8 7 8
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const Entry = struct { value: u32, next: ?*const Entry };
+var in_data: [3]*const Entry = .{ &a, &b, &c };
+const in_slice: []const *const Entry = &.{ &c, &b, &a };
+var functions: [2]*const fn () u32 = .{ &f, &g };
+pub fn main() !void {
+    var buffer: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{d} {d} {d}, {d} {d} {d}, {d} {d} {d}, {d} {d} {d} {d}\n", .{
+        in_data[0].value,    in_data[1].value,     in_data[2].value,
+        in_slice[0].value,   in_slice[1].value,    in_slice[2].value,
+        a.value,             a.next.?.value,       a.next.?.next.?.value,
+        f(),                 g(),                  functions[0](),
+        functions[1](),
+    }));
+}
+var a: Entry linksection("list") = .{ .value = 1, .next = &b };
+var b: Entry linksection("list") = .{ .value = 2, .next = &c };
+var c: Entry linksection("list") = .{ .value = 3, .next = null };
+fn f() linksection("code") u32 {
+    return 7;
+}
+fn g() linksection("code") u32 {
+    var r: u32 = 0;
+    for (0..8) |_| r += 1;
+    return r;
+}
+export var pad: [1000]u32 linksection("list") = @splat(9);
+export fn padCode() linksection("code") void {
+    var r: u32 = 0;
+    inline for (0..250) |i| r +%= i;
+}
+#}
+#update {
+everything moves
+#}
+#check stdout {
+1 2 3, 3 2 1, 1 2 3, 7 8 7 8
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const Entry = struct { value: u32, next: ?*const Entry };
+var in_data: [3]*const Entry = .{ &a, &b, &c };
+const in_slice: []const *const Entry = &.{ &c, &b, &a };
+var functions: [2]*const fn () u32 = .{ &f, &g };
+pub fn main() !void {
+    var buffer: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{d} {d} {d}, {d} {d} {d}, {d} {d} {d}, {d} {d} {d} {d}\n", .{
+        in_data[0].value,    in_data[1].value,     in_data[2].value,
+        in_slice[0].value,   in_slice[1].value,    in_slice[2].value,
+        a.value,             a.next.?.value,       a.next.?.next.?.value,
+        f(),                 g(),                  functions[0](),
+        functions[1](),
+    }));
+}
+var a: Entry linksection("list") = .{ .value = 1, .next = &b };
+var b: Entry linksection("list") = .{ .value = 2, .next = &c };
+var c: Entry linksection("list") = .{ .value = 3, .next = null };
+fn f() linksection("code") u32 {
+    return 7;
+}
+fn g() linksection("code") u32 {
+    var r: u32 = 0;
+    for (0..8) |_| r += 1;
+    return r;
+}
+export var pad: [1]u32 linksection("list") = @splat(9);
+export fn padCode() linksection("code") void {
+}
+#}
+#update {
+and moves back
+#}
+#check stdout {
+1 2 3, 3 2 1, 1 2 3, 7 8 7 8
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const Entry = struct { value: u32, next: ?*const Entry };
+var in_data: [3]*const Entry = .{ &a, &b, &c };
+const in_slice: []const *const Entry = &.{ &c, &b, &a };
+var functions: [2]*const fn () u32 = .{ &f, &g };
+pub fn main() !void {
+    var buffer: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{d} {d} {d}, {d} {d} {d}, {d} {d} {d}, {d} {d} {d} {d}\n", .{
+        in_data[0].value,    in_data[1].value,     in_data[2].value,
+        in_slice[0].value,   in_slice[1].value,    in_slice[2].value,
+        a.value,             a.next.?.value,       a.next.?.next.?.value,
+        f(),                 g(),                  functions[0](),
+        functions[1](),
+    }));
+}
+var a: Entry linksection("list") = .{ .value = 4, .next = &b };
+var b: Entry linksection("list") = .{ .value = 2, .next = &c };
+var c: Entry linksection("list") = .{ .value = 6, .next = null };
+fn f() linksection("code") u32 {
+    return 5;
+}
+fn g() linksection("code") u32 {
+    var r: u32 = 0;
+    for (0..8) |_| r += 1;
+    return r;
+}
+export var pad: [3000]u32 linksection("list") = @splat(9);
+export fn padCode() linksection("code") void {
+    var r: u32 = 0;
+    inline for (0..450) |i| r +%= i;
+}
+#}
+#update {
+two values change, and everything moves
+#}
+#check stdout {
+4 2 6, 6 2 4, 4 2 6, 5 8 5 8
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const Entry = struct { value: u32, next: ?*const Entry };
+var in_data: [3]*const Entry = .{ &a, &b, &c };
+const in_slice: []const *const Entry = &.{ &c, &b, &a };
+var functions: [2]*const fn () u32 = .{ &f, &g };
+pub fn main() !void {
+    var buffer: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{d} {d} {d}, {d} {d} {d}, {d} {d} {d}, {d} {d} {d} {d}\n", .{
+        in_data[0].value,    in_data[1].value,     in_data[2].value,
+        in_slice[0].value,   in_slice[1].value,    in_slice[2].value,
+        a.value,             a.next.?.value,       a.next.?.next.?.value,
+        f(),                 g(),                  functions[0](),
+        functions[1](),
+    }));
+}
+var a: Entry linksection("list") = .{ .value = 4, .next = &b };
+var b: Entry linksection("list") = .{ .value = "no", .next = &c };
+var c: Entry linksection("list") = .{ .value = 6, .next = null };
+fn f() linksection("code") u32 {
+    return 7;
+}
+fn g() linksection("code") u32 {
+    var r: u32 = 0;
+    for (0..8) |_| r += 1;
+    return r;
+}
+export var pad: [10]u32 linksection("list") = @splat(9);
+export fn padCode() linksection("code") void {
+    var r: u32 = 0;
+    inline for (0..1) |i| r +%= i;
+}
+#}
+#update {
+error in one variable
+#}
+#check errors {
+main.zig:18:40: error: expected type 'u32', found '*const [2:0]u8'
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const Entry = struct { value: u32, next: ?*const Entry };
+var in_data: [3]*const Entry = .{ &a, &b, &c };
+const in_slice: []const *const Entry = &.{ &c, &b, &a };
+var functions: [2]*const fn () u32 = .{ &f, &g };
+pub fn main() !void {
+    var buffer: [256]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.mem.print(&buffer, "{d} {d} {d}, {d} {d} {d}, {d} {d} {d}, {d} {d} {d} {d}\n", .{
+        in_data[0].value,    in_data[1].value,     in_data[2].value,
+        in_slice[0].value,   in_slice[1].value,    in_slice[2].value,
+        a.value,             a.next.?.value,       a.next.?.next.?.value,
+        f(),                 g(),                  functions[0](),
+        functions[1](),
+    }));
+}
+var a: Entry linksection("list") = .{ .value = 4, .next = &b };
+var b: Entry linksection("list") = .{ .value = 5, .next = &c };
+var c: Entry linksection("list") = .{ .value = 6, .next = null };
+fn f() linksection("code") u32 {
+    return 7;
+}
+fn g() linksection("code") u32 {
+    var r: u32 = 0;
+    for (0..8) |_| r += 1;
+    return r;
+}
+export var pad: [10]u32 linksection("list") = @splat(9);
+export fn padCode() linksection("code") void {
+    var r: u32 = 0;
+    inline for (0..1) |i| r +%= i;
+}
+#}
+#update {
+repaired
+#}
+#check stdout {
+4 5 6, 6 5 4, 4 5 6, 7 8 7 8
+#}

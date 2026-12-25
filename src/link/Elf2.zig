@@ -506,6 +506,10 @@ const Section = struct {
     ///
     /// When not emitting a relocatable, or for special section types, this is `.null`.
     lsi: Symbol.LocalIndex,
+    /// The section was created for an input section or a variable, and is not one of `.text`, `.data` and
+    /// so on. A program can read it as an array. So it contains nothing but the variables and input
+    /// sections which the program has now, and no room to grow.
+    is_custom: bool = false,
     rela: union {
         /// This field is active if and only if this section is *not* a `SHT_RELA` section.
         ///
@@ -7294,7 +7298,7 @@ fn mapInputSection(elf: *Elf, opts: struct {
             break :parent elf.ni.rodata;
         };
         assert(gop.index == elf.shdrs.items.len);
-        return elf.addSection(parent_node, .{
+        const shndx = try elf.addSection(parent_node, .{
             .name = name,
             .type = .NULL, // because initial size is 0
             .flags = flags: {
@@ -7305,13 +7309,15 @@ fn mapInputSection(elf: *Elf, opts: struct {
             },
             .entsize = std.math.lossyCast(u32, opts.entsize),
         });
+        shndx.get(elf).is_custom = true;
+        return shndx;
     };
     switch (elf.shdrPtr(existing_shndx)) {
         inline else => |shdr| {
             // Validate that the input is compatible with this section
             const cur_flags = elf.targetLoad(&shdr.flags).shf;
             if (cur_flags.EXECINSTR != opts.flags.EXECINSTR or
-                cur_flags.WRITE != opts.flags.WRITE or
+                (opts.flags.WRITE and !cur_flags.WRITE) or
                 cur_flags.TLS != opts.flags.TLS)
             {
                 return error.SectionFlagsConflict;
@@ -7338,6 +7344,21 @@ fn mapInputSection(elf: *Elf, opts: struct {
 fn navSection(elf: *Elf, nav_resolved: InternPool.Nav.Resolved) Error!Section.Index {
     const ip = &elf.base.comp.zcu.?.intern_pool;
     if (nav_resolved.@"linksection".toSlice(ip)) |@"linksection"| {
+        if (elf.ehdrType() != .REL) inline for (.{
+            .{ "init_array", .INIT_ARRAY },
+            .{ "fini_array", .FINI_ARRAY },
+            .{ "preinit_array", .PREINIT_ARRAY },
+        }) |array| {
+            const name, const @"type" = array;
+            // TODO: like for input sections, a "priority" in the name does not affect the order
+            if (std.mem.eql(u8, @"linksection", "." ++ name) or
+                std.mem.startsWith(u8, @"linksection", "." ++ name ++ "."))
+            {
+                const shndx: *Section.Index = &@field(elf.shndx, name);
+                if (shndx.* == .UNDEF) try elf.createInitFiniArraySection(shndx, name, @"type");
+                return shndx.*;
+            }
+        };
         if (elf.mapInputSection(.{
             .name = @"linksection",
             .flags = .{
@@ -7481,7 +7502,7 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
     const ip = &zcu.intern_pool;
     const nav = ip.getNav(nav_index);
 
-    try elf.nodes.ensureUnusedCapacity(gpa, 1);
+    try elf.nodes.ensureUnusedCapacity(gpa, 2); // the node and a new section for it
     try elf.navs.ensureUnusedCapacity(gpa, 1);
 
     const nav_gop = elf.navs.getOrPutAssumeCapacity(nav_index);
@@ -8719,6 +8740,7 @@ fn createInitFiniArraySection(
         .node_align = addr_align,
         .manual_size = true,
     });
+    shndx.get(elf).is_custom = true;
     elf.section_by_name.putAssumeCapacityNoClobber(shndx.name(elf), {});
     // These symbols definitely already exist with strong definitions, because we added them
     // alongside the other linker-defined symbols, all the way back in `initHeaders`.
@@ -9093,6 +9115,90 @@ fn prepareDynamic(elf: *Elf) Error!void {
     try elf.shndx.dynamic.get(elf).ni.resizeLeaf(comp.gpa, &elf.mf, dynamic_size);
     switch (elf.shdrPtr(elf.shndx.dynamic)) {
         inline else => |shdr| elf.targetStore(&shdr.size, @intCast(dynamic_size)),
+    }
+}
+
+/// Whether the program still contains `nav_index`, by the rules of the language.
+fn isNavUsed(zcu: *Zcu, nav_index: InternPool.Nav.Index) std.mem.Allocator.Error!bool {
+    const ip = &zcu.intern_pool;
+    const resolved = ip.getNav(nav_index).resolved orelse return false;
+    if (resolved.value == .none) return false;
+    return switch (ip.indexToKey(resolved.value)) {
+        .@"extern" => false, // the node is from before
+        .func => zcu.isReachable(.wrap(.{ .func = ip.unwrapCoercedFunc(resolved.value) })),
+        else => zcu.isReachable(.wrap(.{ .nav_val = nav_index })),
+    };
+}
+/// Puts what is not in the program any more behind the rest, where `flushCustomSectionSizes` does not
+/// count it. It is not deleted, because it is not generated again if a later update needs it unchanged.
+fn layOutCustomSections(elf: *Elf, zcu: *Zcu) Error!void {
+    const gpa = elf.base.comp.gpa;
+    const Variable = struct {
+        nmi: Node.NavMapIndex,
+        live: bool,
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            if (a.live != b.live) return a.live;
+            return @backingInt(a.nmi) < @backingInt(b.nmi);
+        }
+    };
+    var variables: std.ArrayList(Variable) = .empty;
+    defer variables.deinit(gpa);
+    var leaves: std.ArrayList(MappedFile.Node.Index.Leaf) = .empty;
+    defer leaves.deinit(gpa);
+    for (1..elf.shdrs.items.len + 1) |raw_shndx| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(raw_shndx));
+        if (!shndx.get(elf).is_custom) continue;
+        variables.clearRetainingCapacity();
+        const section_ni = shndx.get(elf).ni;
+        var child_oni = section_ni.last(&elf.mf);
+        while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.prev(&elf.mf)) {
+            if (child_ni.position(&elf.mf) == .header) break;
+            const nmi = switch (elf.getNode(child_ni)) {
+                .nav => |nmi| nmi,
+                else => unreachable, // input sections are headers
+            };
+            try variables.append(gpa, .{ .nmi = nmi, .live = try isNavUsed(zcu, nmi.nav(elf)) });
+        }
+        std.mem.sortUnstable(Variable, variables.items, {}, Variable.lessThan);
+        leaves.clearRetainingCapacity();
+        for (variables.items) |variable| {
+            const lsi = variable.nmi.symbol(elf);
+            const ni = lsi.index().ptr(elf).node.unwrap().?;
+            const used = Symbol.Id.local(lsi).size(elf);
+            try leaves.append(gpa, .{
+                .ni = ni,
+                .size = ni.alignment(&elf.mf).forward(used),
+                .used = used,
+            });
+        }
+        try section_ni.layOutLeaves(gpa, &elf.mf, leaves.items);
+    }
+}
+fn flushCustomSectionSizes(elf: *Elf) Error!void {
+    for (1..elf.shdrs.items.len + 1) |raw_shndx| {
+        const shndx: Section.Index = @fromBackingInt(@intCast(raw_shndx));
+        if (!shndx.get(elf).is_custom) continue;
+        const section_ni = shndx.get(elf).ni;
+        var size: u64 = 0;
+        var child_oni = section_ni.last(&elf.mf);
+        while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.prev(&elf.mf)) {
+            const offset, const node_size = child_ni.location(&elf.mf).resolve(&elf.mf);
+            size = offset + switch (elf.getNode(child_ni)) {
+                .nav => |nmi| if (try isNavUsed(elf.base.comp.zcu.?, nmi.nav(elf)))
+                    Symbol.Id.local(nmi.symbol(elf)).size(elf)
+                else
+                    continue,
+                .input_section => node_size,
+                else => unreachable,
+            };
+            break;
+        } else size = 0;
+        switch (elf.shdrPtr(shndx)) {
+            inline else => |shdr| elf.targetStore(&shdr.size, @intCast(size)),
+        }
+        inline for (.{ "init_array", "fini_array", "preinit_array" }) |name| {
+            if (shndx == @field(elf.shndx, name)) elf.updateInitFiniArraySectionSize(shndx, name);
+        }
     }
 }
 
@@ -10944,16 +11050,7 @@ fn isNodeUsed(
 ) std.mem.Allocator.Error!bool {
     const ip = &zcu.intern_pool;
     switch (elf.getNode(node)) {
-        .nav => |nmi| {
-            const nav_index = nmi.nav(elf);
-            const resolved = ip.getNav(nav_index).resolved orelse return false;
-            if (resolved.value == .none) return false;
-            return switch (ip.indexToKey(resolved.value)) {
-                .@"extern" => false, // the node is from before
-                .func => zcu.isReachable(.wrap(.{ .func = ip.unwrapCoercedFunc(resolved.value) })),
-                else => zcu.isReachable(.wrap(.{ .nav_val = nav_index })),
-            };
-        },
+        .nav => |nmi| return isNavUsed(zcu, nmi.nav(elf)),
         inline .uav, .lazy_code, .lazy_const_data => |mi| {
             try symbols.put(elf.base.comp.gpa, .local(mi.symbol(elf)), {});
             return false;
@@ -10989,6 +11086,10 @@ fn flushInner(
     try elf.flushFiles();
     elf.dwarf.line_refs.apply(&elf.dwarf, &elf.mf);
 
+    // For the checks of what the program still contains.
+    const active = if (comp.zcu) |zcu| zcu.activate(tid) else null;
+    defer if (active) |a| a.deactivate();
+
     var any_undefined = false;
     for (elf.unknown_globals.keys()) |gsi| {
         const used = try elf.isUnknownGlobalUsed(gsi);
@@ -11021,6 +11122,7 @@ fn flushInner(
     }
 
     try elf.prepareDynamic();
+    if (comp.zcu) |zcu| try elf.layOutCustomSections(zcu);
 
     while (try elf.idle()) {}
     // Every call which returns true makes the image end earlier, a node smaller, or a gap between nodes
@@ -11072,6 +11174,7 @@ fn flushInner(
         );
     }
 
+    try elf.flushCustomSectionSizes();
     elf.flushDynamic();
 
     const entry_addr: u64 = entry: {

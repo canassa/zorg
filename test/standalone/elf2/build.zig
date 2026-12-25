@@ -29,6 +29,7 @@ pub fn build(b: *Build) void {
     addOne(b, test_step, x86_64_linux_target, true, .static, false, true, "elf2-hello-llvm-static-libc");
     addImageBase(b, test_step, x86_64_linux_target);
     addSymbolSize(b, test_step, x86_64_linux_target);
+    addSectionSize(b, test_step, x86_64_linux_target);
     addInitArray(b, test_step, x86_64_linux_target);
     addThreadLocalPointer(b, test_step, x86_64_linux_target, .static, false);
     addThreadLocalPointer(b, test_step, x86_64_linux_target, .static, true);
@@ -276,6 +277,32 @@ fn addSymbolSize(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget
         .name = "elf2-symbol-size",
         .root_module = b.createModule(.{
             .root_source_file = b.path("symbol_size.zig"),
+            .target = target,
+            .optimize = .debug,
+        }),
+    });
+    exe.use_new_linker = true;
+    exe.use_llvm = false;
+    exe.root_module.addObject(assembly);
+
+    const run = b.addRunArtifact(exe);
+    run.expectExitCode(0);
+    run.skip_foreign_checks = true;
+    test_step.dependOn(&run.step);
+}
+
+/// The size of a custom section does not include room for more input sections.
+fn addSectionSize(b: *Build, test_step: *Build.Step, target: Build.ResolvedTarget) void {
+    const assembly = b.addObject(.{
+        .name = "section_size_x86_64",
+        .root_module = b.createModule(.{ .target = target, .optimize = .debug }),
+    });
+    assembly.root_module.addAssemblyFile(b.path("section_size_x86_64.s"));
+
+    const exe = b.addExecutable(.{
+        .name = "elf2-section-size",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("section_size.zig"),
             .target = target,
             .optimize = .debug,
         }),

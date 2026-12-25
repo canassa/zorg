@@ -744,6 +744,84 @@ pub const Node = extern struct {
             return changed;
         }
 
+        /// Gives the floating children of `ni` these sizes and this order, right after the headers. The
+        /// only space between them is what their alignment needs. Everything which they do not use is
+        /// filled with zeroes.
+        ///
+        /// Asserts that `children` are all floating children of `ni` and leaf nodes, and that `ni` has
+        /// no footers.
+        pub fn layOutLeaves(ni: Node.Index, gpa: Allocator, mf: *MappedFile, children: []const Leaf) Error!void {
+            mf.nodes_lock.assertUnlocked();
+            const last_header_oni = ni.lastHeader(mf);
+            const start: u64 = if (last_header_oni.unwrap()) |header_ni| start: {
+                const offset, const size = header_ni.location(mf).resolve(mf);
+                break :start offset + size;
+            } else 0;
+
+            var end = start;
+            var changed = false;
+            var prev_oni = last_header_oni;
+            for (children) |child| {
+                assert(child.ni.position(mf) == .floating and child.ni.first(mf) == .none);
+                const offset, const size = child.ni.location(mf).resolve(mf);
+                const new_offset = child.ni.alignment(mf).forward(end);
+                if (offset != new_offset or size != child.size or child.ni.prev(mf) != prev_oni) changed = true;
+                end = new_offset + child.size;
+                prev_oni = child.ni.toOptional();
+            }
+            assert(ni.firstFooter(mf) == .none);
+            // A node without a size must not be marked as having contents.
+            if (!changed and end == start) return;
+            if (!changed) {
+                // Something which was there before can have left its contents.
+                const bytes = ni.slice(mf);
+                var used_end = start;
+                for (children) |child| {
+                    const offset, _ = child.ni.location(mf).resolve(mf);
+                    @memset(bytes[@intCast(used_end)..@intCast(offset)], 0);
+                    used_end = offset + child.used;
+                }
+                @memset(bytes[@intCast(used_end)..@intCast(end)], 0);
+                return;
+            }
+
+            try ni.ensureMinimumSize(gpa, mf, end);
+            const contents = try gpa.alloc(u8, @intCast(end - start));
+            defer gpa.free(contents);
+            @memset(contents, 0);
+            var old_end = end;
+            var pos = start;
+            for (children) |child| {
+                const offset, const size = child.ni.location(mf).resolve(mf);
+                old_end = @max(old_end, offset + size);
+                pos = child.ni.alignment(mf).forward(pos);
+                const len: usize = @intCast(@min(size, child.used));
+                @memcpy(contents[@intCast(pos - start)..][0..len], child.ni.sliceConst(mf)[0..len]);
+                pos += child.size;
+            }
+            if (old_end > start) {
+                const dest = ni.slice(mf)[@intCast(start)..@intCast(old_end)];
+                @memcpy(dest[0..contents.len], contents);
+                @memset(dest[contents.len..], 0);
+            }
+
+            pos = start;
+            for (children) |child| {
+                pos = child.ni.alignment(mf).forward(pos);
+                try child.ni.setLocation(gpa, mf, pos, child.size);
+                pos += child.size;
+                try mf.removeNodesFromChildList(gpa, child.ni, child.ni);
+                try mf.addNodesToChildListBefore(gpa, .none, child.ni, child.ni);
+            }
+            mf.updateWriters();
+        }
+        pub const Leaf = struct {
+            ni: Node.Index,
+            size: u64,
+            /// Only the contents up to here are kept.
+            used: u64,
+        };
+
         /// Updates a node's alignment to exactly `new_alignment`. Valid for any node.
         ///
         /// If the node's current offset or size is not sufficiently aligned, it will be moved
@@ -2690,7 +2768,7 @@ fn fuzzOneNodeOperations(_: void, smith: *std.testing.Smith) anyerror!void {
         .rangeAtMost(u64, min_nonzero_size, max_size, 1),
     };
 
-    while (!smith.eos()) switch (smith.value(enum { add, resize, realign, compact })) {
+    while (!smith.eos()) switch (smith.value(enum { add, resize, realign, compact, lay_out_leaves })) {
         .add => {
             const parent_ni = nodes.keys()[smith.index(nodes.count())];
 
@@ -2797,6 +2875,29 @@ fn fuzzOneNodeOperations(_: void, smith: *std.testing.Smith) anyerror!void {
             }
         },
         .compact => _ = try nodes.keys()[smith.index(nodes.count())].compact(gpa, &mf),
+        .lay_out_leaves => {
+            const ni = nodes.keys()[smith.index(nodes.count())];
+            if (ni.firstFooter(&mf) != .none) continue;
+            var leaves: std.ArrayList(Node.Index.Leaf) = .empty;
+            defer leaves.deinit(gpa);
+            var child_oni = ni.last(&mf);
+            const only_leaves = while (child_oni.unwrap()) |child_ni| : (child_oni = child_ni.prev(&mf)) {
+                if (child_ni.position(&mf) == .header) break true;
+                if (child_ni.first(&mf) != .none) break false;
+                const size = child_ni.alignment(&mf).forward(smith.valueWeighted(u64, initial_size_weights));
+                try leaves.append(gpa, .{ .ni = child_ni, .size = size, .used = size });
+            } else true;
+            if (!only_leaves) continue;
+            if (smith.value(bool)) std.mem.reverse(Node.Index.Leaf, leaves.items);
+            try ni.layOutLeaves(gpa, &mf, leaves.items);
+            for (leaves.items) |leaf| {
+                const node_info = nodes.getPtr(leaf.ni).?;
+                if (leaf.size == 0) node_info.initialized = false;
+                if (!node_info.initialized) continue;
+                const slice = leaf.ni.slice(&mf);
+                std.mem.writeInt(u32, slice[slice.len - 4 ..][0..4], ~@backingInt(leaf.ni), .little);
+            }
+        },
         .realign => {
             const ni = nodes.keys()[smith.index(nodes.count())];
             const new_alignment = smith.valueWeighted(Alignment, alignment_weights);

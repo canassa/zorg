@@ -1,0 +1,133 @@
+#skip x86_64-linux-musl-incremental-cbe-old-nopic
+#skip x86_64-linux-none-incremental-llvm-lld-nopic
+#skip x86_64-windows-none-incremental-selfhosted-old-pic
+#skip wasm32-wasi-none-incremental-selfhosted-old-nopic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const init_first: Function linksection(".init_array") = &first;
+fn first() callconv(.c) void {
+    print("first\n");
+}
+
+const Function = *const fn () callconv(.c) void;
+
+pub fn main() void {
+    print("main\n");
+}
+fn print(bytes: []const u8) void {
+    std.Io.File.stdout().writeStreamingAll(io, bytes) catch unreachable;
+}
+#}
+#update {
+one function
+#}
+#check stdout {
+first
+main
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const init_first: Function linksection(".init_array") = &first;
+fn first() callconv(.c) void {
+    print("first\n");
+}
+export const init_second: Function linksection(".init_array") = &second;
+fn second() callconv(.c) void {
+    print("second\n");
+}
+
+const Function = *const fn () callconv(.c) void;
+
+pub fn main() void {
+    print("main\n");
+}
+fn print(bytes: []const u8) void {
+    std.Io.File.stdout().writeStreamingAll(io, bytes) catch unreachable;
+}
+#}
+#update {
+a second one
+#}
+#check stdout {
+first
+second
+main
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const init_second: Function linksection(".init_array") = &second;
+fn second() callconv(.c) void {
+    print("second\n");
+}
+
+const Function = *const fn () callconv(.c) void;
+
+pub fn main() void {
+    print("main\n");
+}
+fn print(bytes: []const u8) void {
+    std.Io.File.stdout().writeStreamingAll(io, bytes) catch unreachable;
+}
+#}
+#update {
+only the second
+#}
+#check stdout {
+second
+main
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+
+const Function = *const fn () callconv(.c) void;
+
+pub fn main() void {
+    print("main\n");
+}
+fn print(bytes: []const u8) void {
+    std.Io.File.stdout().writeStreamingAll(io, bytes) catch unreachable;
+}
+#}
+#update {
+none
+#}
+#check stdout {
+main
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+export const init_first: Function linksection(".init_array") = &first;
+fn first() callconv(.c) void {
+    print("first\n");
+}
+
+const Function = *const fn () callconv(.c) void;
+
+pub fn main() void {
+    print("main\n");
+}
+fn print(bytes: []const u8) void {
+    std.Io.File.stdout().writeStreamingAll(io, bytes) catch unreachable;
+}
+#}
+#update {
+the first comes back
+#}
+#check stdout {
+first
+main
+#}

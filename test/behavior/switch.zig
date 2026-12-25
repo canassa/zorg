@@ -2230,3 +2230,324 @@ test "switch on the result of an operation on a wide integer" {
         }
     }
 }
+
+/// Cases near both limits of the type and in the middle, not in order. `T` has at least 8 bits.
+const Dispatch = struct {
+    fn dense(comptime T: type, comptime first: T, x: T) u32 {
+        return switch (x) {
+            first + 9 => 9,
+            first + 1 => 1,
+            first => 100,
+            first + 4...first + 6 => |y| 40 + @as(u32, @intCast(y - first)),
+            first + 2 => 2,
+            first + 7, first + 11 => 7,
+            else => 0,
+        };
+    }
+    fn denseLinear(comptime T: type, comptime first: T, x: T) u32 {
+        if (x < first or x > first + 11) return 0;
+        return ([_]u32{ 100, 1, 2, 0, 44, 45, 46, 7, 0, 9, 0, 7 })[@intCast(x - first)];
+    }
+
+    fn sparse(comptime T: type, x: T) u32 {
+        const min = std.math.minInt(T);
+        const max = std.math.maxInt(T);
+        const mid = min / 2 + max / 2;
+        return switch (x) {
+            mid + 11 => 1,
+            max => 2,
+            min + 20...min + 30 => 3,
+            mid => 4,
+            min => 5,
+            min + 3, max - 40 => 6,
+            mid + 1 => 4,
+            mid - 30...mid - 20 => 7,
+            max - 30...max - 9 => 8,
+            min + 19 => 3,
+            max - 3 => {
+                @branchHint(.cold);
+                return 9;
+            },
+            mid - 1 => {
+                @branchHint(.likely);
+                return 10;
+            },
+            else => 0,
+        };
+    }
+    fn sparseLinear(comptime T: type, x: T) u32 {
+        const min = std.math.minInt(T);
+        const max = std.math.maxInt(T);
+        const mid = min / 2 + max / 2;
+        if (x == mid + 11) return 1;
+        if (x == max) return 2;
+        if (x >= min + 19 and x <= min + 30) return 3;
+        if (x == mid or x == mid + 1) return 4;
+        if (x == min) return 5;
+        if (x == min + 3 or x == max - 40) return 6;
+        if (x >= mid - 30 and x <= mid - 20) return 7;
+        if (x >= max - 30 and x <= max - 9) return 8;
+        if (x == max - 3) return 9;
+        if (x == mid - 1) return 10;
+        return 0;
+    }
+
+    /// All values of a small type, and those around each case of a large one.
+    fn testAll(comptime T: type) !void {
+        const min = std.math.minInt(T);
+        const max = std.math.maxInt(T);
+        const mid = min / 2 + max / 2;
+        for ([_]T{ min, mid - 60, max - 127 }) |start| for (0..128) |i| {
+            const x = start + @as(T, @intCast(i));
+            try expect(sparse(T, x) == sparseLinear(T, x));
+            inline for (.{ min, min + 5, mid - 6, mid, max - 11 }) |first|
+                try expect(dense(T, first, x) == denseLinear(T, first, x));
+        };
+    }
+};
+
+test "switch on integers of many sizes with many cases" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    inline for (.{ u8, i8, u11, i11, u16, i16, u17, i29, u32, i32, u33, i47, u63, u64, i64, usize, isize }) |T|
+        try Dispatch.testAll(T);
+}
+
+/// The value of a case is `first + n`, and that of the likely one is `first + 2`.
+const Aliases = struct {
+    fn table(comptime T: type, comptime first: T, x: T) u32 {
+        return switch (x) {
+            first => 1,
+            first + 1 => 2,
+            first + 2 => {
+                @branchHint(.likely);
+                return 3;
+            },
+            first + 3 => 4,
+            first + 4 => 5,
+            first + 5 => 6,
+            else => 0,
+        };
+    }
+    fn search(comptime T: type, comptime first: T, x: T) u32 {
+        return switch (x) {
+            first => 1,
+            first + 1 => 2,
+            first + 2 => {
+                @branchHint(.likely);
+                return 3;
+            },
+            first + 3...first + 4 => 4,
+            first + 60 => {
+                @branchHint(.cold);
+                return 5;
+            },
+            else => 0,
+        };
+    }
+    fn few(comptime T: type, comptime first: T, x: T) u32 {
+        return switch (x) {
+            first => 1,
+            first + 1 => 2,
+            first + 2 => {
+                @branchHint(.likely);
+                return 3;
+            },
+            else => 0,
+        };
+    }
+    fn loop(comptime T: type, comptime first: T, start: T, next: *const [2]T) u32 {
+        var steps: usize = 0;
+        return result: switch (start) {
+            first, first + 1, first + 2 => {
+                if (steps == 2) return 2;
+                steps += 1;
+                continue :result next[steps - 1];
+            },
+            first + 3 => 4,
+            first + 4 => 5,
+            first + 5 => 6,
+            else => @intCast(steps + 10),
+        };
+    }
+
+    // The operand has fewer bits than what it is made from.
+    fn truncated(comptime T: type, comptime first: T, x: @Int(.unsigned, 2 * @bitSizeOf(T))) u32 {
+        return switch (@as(T, @bitCast(@as(@Int(.unsigned, @bitSizeOf(T)), @truncate(x))))) {
+            first => 1,
+            first + 1 => 2,
+            first + 2 => {
+                @branchHint(.likely);
+                return 3;
+            },
+            first + 3 => 4,
+            first + 4 => 5,
+            first + 5 => 6,
+            else => 0,
+        };
+    }
+    fn Packed(comptime T: type) type {
+        return packed struct { a: u3, x: T, b: u7 };
+    }
+    fn field(comptime T: type, comptime first: T, p: *const Packed(T)) u32 {
+        return switch (p.x) {
+            first => 1,
+            first + 1...first + 2 => 2,
+            first + 3 => {
+                @branchHint(.likely);
+                return 4;
+            },
+            first + 5 => 6,
+            else => 0,
+        };
+    }
+
+    /// Adds each power of two to each case, which is another value with the same low bits.
+    fn testAll(comptime T: type, comptime first: T) !void {
+        const Unsigned = @Int(.unsigned, @bitSizeOf(T));
+        for (0..6) |n| {
+            const case: Unsigned = @bitCast(first + @as(T, @intCast(n)));
+            try expectOperands(T, first, case);
+            for (3..@bitSizeOf(T)) |bit| {
+                const power = @as(Unsigned, 1) << @intCast(bit);
+                try expectOperands(T, first, case +% power);
+                try expectOperands(T, first, case -% power);
+            }
+        }
+    }
+    fn expectOperands(comptime T: type, comptime first: T, bits: @Int(.unsigned, @bitSizeOf(T))) !void {
+        const x: T = @bitCast(bits);
+        const n: u32 = if (x < first or x > first + 5) 0 else @as(u32, @intCast(x - first)) + 1;
+        const search_n: u32 = if (x == first + 60) 5 else if (n == 5) 4 else if (n == 6) 0 else n;
+        try expect(table(T, first, x) == n);
+        try expect(search(T, first, x) == search_n);
+        try expect(few(T, first, x) == if (n > 3) 0 else n);
+        const last: u32 = if (n == 0) 12 else if (n <= 3) 2 else n;
+        try expect(loop(T, first, first, &.{ first + 1, x }) == last);
+        try expect(truncated(T, first, bits | @as(@Int(.unsigned, 2 * @bitSizeOf(T)), 0b1101) << @bitSizeOf(T)) == n);
+        try expect(field(T, first, &.{ .a = 5, .x = x, .b = 0x7d }) == @as(u32, switch (n) {
+            3 => 2,
+            5 => 0,
+            else => n,
+        }));
+    }
+};
+
+test "switch on integers that only have the low bits of a case" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    inline for (.{ u8, u13, u16, u31, u32, u33, u40, u63, u64 }) |T| {
+        try Aliases.testAll(T, 0);
+        try Aliases.testAll(T, 9);
+        try Aliases.testAll(T, std.math.maxInt(T) - 60);
+    }
+    inline for (.{ i8, i13, i16, i32, i33, i40, i63, i64 }) |T| {
+        try Aliases.testAll(T, -2);
+        try Aliases.testAll(T, std.math.minInt(T));
+        try Aliases.testAll(T, std.math.maxInt(T) - 60);
+    }
+    // `first + 60` does not fit in these.
+    try expect(Aliases.truncated(u5, 3, 0b11111_00101) == 3);
+    try expect(Aliases.truncated(i5, -2, 0b11111_00000) == 3);
+    for (0..32) |i| {
+        const x: u5 = @intCast(i);
+        try expect(Aliases.table(u5, 3, x) == if (x < 3 or x > 8) 0 else @as(u32, x) - 2);
+        try expect(Aliases.field(u5, 3, &.{ .a = 7, .x = x, .b = 0x7f }) == ([_]u32{ 1, 2, 2, 4, 0, 6, 0 })[@min(x -% 3, 6)]);
+    }
+}
+
+test "switch on enums with many gaps between their values" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        const E = enum(i32) { a = std.math.minInt(i32), b = -70000, c = -1, d = 0, e = 5, f = 900, g = 70000, h = std.math.maxInt(i32) };
+        const Open = enum(u32) { a = 7, b = 100, c = 3000, d = 0x7fff_ffff, e = 0x8000_0000, f = 0xffff_ffff, _ };
+        const U = union(E) { a: u8, b: u16, c, d: u32, e, f: u8, g, h: u64 };
+
+        fn exhaustive(e: E) u32 {
+            return switch (e) {
+                .h => 8,
+                .a => 1,
+                .c => 3,
+                .b => 2,
+                .g => 7,
+                .d => 4,
+                .f => 6,
+                .e => 5,
+            };
+        }
+        fn open(e: Open) u32 {
+            return switch (e) {
+                .f => 6,
+                .a => 1,
+                .c => 3,
+                .b => 2,
+                .d => 4,
+                .e => 5,
+                _ => |other| @intCast(@backingInt(other) % 1000),
+            };
+        }
+        fn payload(u: *const U) u64 {
+            return switch (u.*) {
+                .h => |x| x,
+                inline .a, .b, .d, .f => |x| x + 1,
+                .c => 30,
+                .e, .g => 50,
+            };
+        }
+    };
+    for ([_]S.E{ .a, .b, .c, .d, .e, .f, .g, .h }, 1..) |e, i| try expect(S.exhaustive(e) == i);
+    for ([_]S.Open{ .a, .b, .c, .d, .e, .f }, 1..) |e, i| try expect(S.open(e) == i);
+    for ([_]u32{ 0, 6, 8, 99, 101, 2999, 3001, 0x7fff_fffe, 0x8000_0001, 0xffff_fffe }) |i|
+        try expect(S.open(@fromBackingInt(i)) == i % 1000);
+    const unions = [_]S.U{ .{ .a = 1 }, .{ .b = 2 }, .c, .{ .d = 3 }, .e, .{ .f = 4 }, .g, .{ .h = 1 << 40 } };
+    for (&unions, [_]u64{ 2, 3, 30, 4, 50, 5, 50, 1 << 40 }) |*u, result| try expect(S.payload(u) == result);
+}
+
+test "cases that touch each other" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        // The first four have everything below 5000 and the last ones everything from 60000 on.
+        fn f(x: u16) u8 {
+            return switch (x) {
+                3000...4999 => 1,
+                0...99, 100...199, 200 => 1,
+                201...2999 => 1,
+                20000...20010 => 2,
+                20011...20020 => 3,
+                20021 => 2,
+                60000...65534 => 4,
+                65535 => 4,
+                else => 5,
+            };
+        }
+        /// No value is left for a prong of its own.
+        fn full(x: i16) u8 {
+            return switch (x) {
+                0 => 3,
+                -32768...-20001 => 1,
+                100...32767 => 5,
+                1...99 => 4,
+                -20000...-1 => 2,
+            };
+        }
+    };
+    var i: u32 = 0;
+    while (i < 65536) : (i += 1) {
+        const x: u16 = @intCast(i);
+        const y: i16 = @bitCast(x);
+        try expect(S.f(x) == @as(u8, if (x < 5000) 1 else if (x < 20000) 5 else if (x < 20011) 2 else if (x < 20021) 3 else if (x == 20021) 2 else if (x < 60000) 5 else 4));
+        try expect(S.full(y) == @as(u8, if (y < -20000) 1 else if (y < 0) 2 else if (y == 0) 3 else if (y < 100) 4 else 5));
+    }
+}

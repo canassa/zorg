@@ -1016,3 +1016,79 @@ test "switch loop with a jump table, all registers in use and a counter" {
         try expect(S.run(base, 3, 1) == rest +% 11);
     }
 }
+
+test "switch loop with more values than registers" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        fn run(comptime T: type, comptime first: T, comptime is_sparse: bool, start: T) [2]u64 {
+            var v: [16]u64 = undefined;
+            for (&v, 0..) |*x, i| x.* = i * 77;
+            var a = v[1];
+            var b = v[2];
+            var c = v[3];
+            var d = v[4];
+            var e = v[5];
+            var f = v[6];
+            var g = v[7];
+            var h = v[8];
+            var i = v[9];
+            var j = v[10];
+            var k = v[11];
+            var l = v[12];
+            var steps: u64 = 0;
+            const step: T = if (is_sparse) 11 else 1;
+            const result = loop: switch (start) {
+                first => {
+                    a +%= b *% c;
+                    steps += 1;
+                    continue :loop if (steps < 20) first + step * 3 else first + step * 5;
+                },
+                first + step => {
+                    b ^= d +% e;
+                    c +%= 1;
+                    continue :loop first + step * 2;
+                },
+                first + step * 2 => {
+                    d +%= f *% g;
+                    e ^= a;
+                    continue :loop first;
+                },
+                first + step * 3 => {
+                    f +%= h;
+                    g ^= i *% j;
+                    continue :loop first + step * 4;
+                },
+                first + step * 4 => {
+                    h +%= k ^ l;
+                    i +%= 3;
+                    continue :loop first + step;
+                },
+                first + step * 5 => {
+                    j ^= a;
+                    k +%= b;
+                    l ^= c;
+                    continue :loop first + step * 6;
+                },
+                else => |last| a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ i ^ j ^ k ^ l ^ @as(u64, @intCast(last - first)),
+            };
+            return .{ result, steps };
+        }
+
+        fn doTheTest() !void {
+            @setEvalBranchQuota(20_000);
+            inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64 }) |T| {
+                inline for (.{ 0, std.math.minInt(T), std.math.maxInt(T) - 100 }) |first| inline for (.{ false, true }) |is_sparse| {
+                    var start: T = first;
+                    _ = &start;
+                    const expected = comptime run(T, first, is_sparse, first);
+                    const actual = run(T, first, is_sparse, start);
+                    try expect(actual[0] == expected[0]);
+                    try expect(actual[1] == 20);
+                };
+            }
+        }
+    };
+    try S.doTheTest();
+}

@@ -52,7 +52,8 @@ fn maxLen(mir: *const Mir, index: Mir.Inst.Index) u32 {
         // Prefix, REX, three opcode bytes and ModRM, or an EVEX prefix, opcode and ModRM.
         .r, .rr => 6 + 1,
         .ri_s, .ri_u => 4 + 6,
-        .rm => maxMemLen(mir, data.rx.payload),
+        // `lea \\ add \\ jmp`, see `Lower.tableJump`.
+        .rm => if (tag == .j) 7 + 8 + 3 else maxMemLen(mir, data.rx.payload),
         .mr => maxMemLen(mir, data.rx.payload),
         .m => maxMemLen(mir, data.x.payload),
         .mi_s, .mi_u => 4 + maxMemLen(mir, data.x.payload + 1),

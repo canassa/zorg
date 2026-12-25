@@ -15,6 +15,7 @@ const Emit = @import("Emit.zig");
 const Flags = @import("Flags.zig");
 const ColdPaths = @import("ColdPaths.zig");
 const Jumps = @import("Jumps.zig");
+const JumpTable = @import("JumpTable.zig");
 const LoopHeads = @import("LoopHeads.zig");
 const Lower = @import("Lower.zig");
 const LeaFold = @import("LeaFold.zig");
@@ -2057,6 +2058,23 @@ fn asmRegisterRegisterMemoryRegister(
             .payload = try self.addExtra(Mir.Memory.encode(m)),
         } },
     });
+}
+
+/// Jumps to an entry of the table that starts at `start`. `address_reg` is for the address of `JumpTable.distances`.
+fn asmTableJump(cg: *CodeGen, index_reg: Register, start: u31, address_reg: ?Register) !void {
+    const entry_size = @divExact(cg.target.ptrBitWidth(), 8);
+    const entry: Memory = .{
+        .base = .table,
+        .mod = .{ .rm = .{
+            .size = .ptr,
+            .index = index_reg.toSize(.ptr, cg.target),
+            .scale = .fromFactor(@intCast(entry_size)),
+            .disp = start * entry_size,
+        } },
+    };
+    const reg = address_reg orelse return cg.asmMemory(.{ ._mp, .j }, entry);
+    cg.checkFlags(.{ ._, .add });
+    try cg.asmRegisterMemory(.{ ._mp, .j }, reg.to64(), entry);
 }
 
 fn asmMemory(self: *CodeGen, tag: Mir.Inst.FixedTag, m: Memory) !void {
@@ -178363,7 +178381,7 @@ fn lowerSwitchBr(
     const liveness = try cg.liveness.getSwitchBr(allocator, inst, switch_br.cases_len + 1);
     defer allocator.free(liveness.deaths);
 
-    if (!cg.mod.pic and cg.target.ofmt == .elf) table: {
+    if (JumpTable.of(cg.pt.zcu.comp, cg.mod.pic)) |jump_table| table: {
         var prong_items: u32 = 0;
         var min: ?Value = null;
         var max: ?Value = null;
@@ -178454,6 +178472,11 @@ fn lowerSwitchBr(
             };
             const condition_index_lock = cg.register_manager.lockReg(condition_index_reg);
             defer if (condition_index_lock) |lock| cg.register_manager.unlockReg(lock);
+            // This can write to the stack, which has to happen before the first jump.
+            const address_reg: ?Register = switch (jump_table) {
+                .addresses => null,
+                .distances => try cg.register_manager.allocReg(null, abi.RegisterClass.gp),
+            };
             try cg.truncateRegister(index_ty, condition_index_reg);
             const else_reloc = if (switch_br.else_body_len > 0) else_reloc: {
                 var table_max_temp = try cg.tempFromValue(try cg.pt.intValue(unsigned_condition_ty, table_len - 1));
@@ -178467,16 +178490,7 @@ fn lowerSwitchBr(
                 break :else_reloc reloc;
             } else undefined;
             try cond_temp.die(cg);
-            const ptr_size = @divExact(cg.target.ptrBitWidth(), 8);
-            try cg.asmMemory(.{ ._mp, .j }, .{
-                .base = .table,
-                .mod = .{ .rm = .{
-                    .size = .ptr,
-                    .index = condition_index_reg.toSize(.ptr, cg.target),
-                    .scale = .fromFactor(@intCast(ptr_size)),
-                    .disp = table_start * ptr_size,
-                } },
-            });
+            try cg.asmTableJump(condition_index_reg, table_start, address_reg);
             break :dispatch else_reloc;
         };
         const else_reloc_marker: u32 = 0;
@@ -178735,8 +178749,10 @@ fn airLoopSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
         if (switch_br.operand.toIndex()) |op_inst| try self.processDeath(op_inst, .{});
     }
 
-    // Ensure a register is available for dispatch.
-    if (!mat_cond.isRegister()) _ = try self.register_manager.allocReg(null, abi.RegisterClass.gp);
+    // Ensure registers are available for dispatch: for the condition, and for the address of a table.
+    if (JumpTable.of(self.pt.zcu.comp, self.mod.pic) == .distances)
+        _ = try self.register_manager.allocRegs(2, @splat(null), abi.RegisterClass.gp)
+    else if (!mat_cond.isRegister()) _ = try self.register_manager.allocReg(null, abi.RegisterClass.gp);
     // That can move the condition to the stack.
     const loop_cond = self.inst_tracking.getPtr(inst).?.short;
 
@@ -178846,15 +178862,15 @@ fn airSwitchDispatch(self: *CodeGen, inst: Air.Inst.Index) !void {
             const condition_index_lock = self.register_manager.lockReg(condition_index_reg);
             defer if (condition_index_lock) |lock| self.register_manager.unlockReg(lock);
             try self.truncateRegister(index_ty, condition_index_reg);
-            const ptr_size = @divExact(self.target.ptrBitWidth(), 8);
-            try self.asmMemory(.{ ._mp, .j }, .{
-                .base = .table,
-                .mod = .{ .rm = .{
-                    .size = .ptr,
-                    .index = condition_index_reg.toSize(.ptr, self.target),
-                    .scale = .fromFactor(@intCast(ptr_size)),
-                    .disp = @intCast(table.start * ptr_size),
-                } },
+            try self.asmTableJump(condition_index_reg, table.start, switch (JumpTable.of(self.pt.zcu.comp, self.mod.pic).?) {
+                .addresses => null,
+                .distances => address_reg: {
+                    // `airLoopSwitchBr` kept one free.
+                    var free_registers = loop_data.state.free_registers.differenceWith(self.register_manager.reserved_registers)
+                        .intersectWith(abi.RegisterClass.gp);
+                    free_registers.unset(RegisterManager.indexOfRegIntoTracked(condition_index_reg).?);
+                    break :address_reg RegisterManager.regAtTrackedIndex(@intCast(free_registers.findFirstSet().?));
+                },
             });
         }
 

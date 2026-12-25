@@ -156,6 +156,9 @@
         .strip_empty_loop = .{
             .path = "strip_empty_loop",
         },
+        .switch_dispatch = .{
+            .path = "switch_dispatch",
+        },
         .strip_struct_init = .{
             .path = "strip_struct_init",
         },

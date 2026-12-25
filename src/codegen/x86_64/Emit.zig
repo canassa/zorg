@@ -711,7 +711,21 @@ pub fn emitMir(emit: *Emit) Error!void {
     if (emit.lower.mir.table.len > 0) {
         const ptr_size = @divExact(emit.lower.target.ptrBitWidth(), 8);
         var table_offset = std.mem.alignForward(u32, @intCast(emit.w.end), ptr_size);
-        if (emit.bin_file.cast(.elf)) |elf_file| {
+        if (JumpTable.of(comp, emit.pic).? == .distances) {
+            // The function contains both ends of each distance, so it can move without relocations.
+            for (emit.table_relocs.items) |table_reloc| {
+                const next_offset = table_reloc.source_offset + 4;
+                std.mem.writeInt(
+                    i32,
+                    emit.w.buffered()[table_reloc.source_offset..][0..4],
+                    @intCast(@as(i64, table_offset) + table_reloc.target_offset - next_offset),
+                    .little,
+                );
+            }
+            try emit.w.splatByteAll(0, table_offset - emit.w.end);
+            for (emit.lower.mir.table) |entry|
+                try emit.w.writeInt(i64, @as(i64, emit.code_offset_mapping.items[entry]) - table_offset, .little);
+        } else if (emit.bin_file.cast(.elf)) |elf_file| {
             const zo = elf_file.zigObjectPtr().?;
             const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;
 
@@ -1166,6 +1180,7 @@ const Instruction = encoder.Instruction;
 const InternPool = @import("../../InternPool.zig");
 const link = @import("../../link.zig");
 const JumpDistance = @import("JumpDistance.zig");
+const JumpTable = @import("JumpTable.zig");
 const log = std.log.scoped(.emit);
 const LoopHeads = @import("LoopHeads.zig");
 const Lower = @import("Lower.zig");

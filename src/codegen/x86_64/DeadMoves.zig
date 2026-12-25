@@ -376,6 +376,12 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
         info.reads = .all;
         return;
     }
+    if (tag == .j and op == .rm) {
+        // The first operand gets the address of the table, which an addition makes that of the target.
+        info.reads = reads;
+        info.writes = Set.whole(bitOf(first)).merge(.{ .flags = true });
+        return;
+    }
 
     switch (tag) {
         .j => info.reads.flags = op == .inst and data.inst.fixes != ._mp,

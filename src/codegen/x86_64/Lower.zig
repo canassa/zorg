@@ -87,6 +87,7 @@ pub fn lowerMir(lower: *Lower, index: Mir.Inst.Index) Error!struct {
     const inst = lower.mir.instructions.get(index);
     switch (inst.tag) {
         else => try lower.generic(inst),
+        .j => if (inst.ops == .rm) try lower.tableJump(inst.data.rx) else try lower.generic(inst),
         .pseudo => switch (inst.ops) {
             .pseudo_cmov_z_and_np_rr => {
                 assert(inst.data.rr.fixes == ._);
@@ -406,6 +407,27 @@ fn mem(lower: *Lower, op_index: InstOpIndex, payload: u32) Memory {
         else => {},
     }
     return m;
+}
+
+/// The entries are the distances of the targets from the start of all tables of the function.
+fn tableJump(lower: *Lower, rx: @FieldType(Mir.Inst.Data, "rx")) Error!void {
+    assert(rx.fixes == ._mp);
+    const entry = lower.mir.resolveMemoryExtra(rx.payload).decode().sib;
+    assert(entry.base == .table);
+    _ = lower.reloc(1, .table, 0);
+    try lower.encode(.none, .lea, &.{
+        .{ .reg = rx.r1 },
+        .{ .mem = .initRip(.none, 0) },
+    });
+    try lower.encode(.none, .add, &.{
+        .{ .reg = rx.r1 },
+        .{ .mem = .initSib(.qword, .{
+            .base = .{ .reg = rx.r1 },
+            .scale_index = entry.scale_index,
+            .disp = entry.disp,
+        }) },
+    });
+    try lower.encode(.none, .jmp, &.{.{ .reg = rx.r1 }});
 }
 
 fn reloc(lower: *Lower, op_index: InstOpIndex, target: Reloc.Target, off: i32) Immediate {

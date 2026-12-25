@@ -1373,7 +1373,14 @@ fn verifyMir(check: *SlotCheck, index: Index, lowered_len: usize) Error!void {
     switch (old.ops) {
         // The address is not in the lowered instruction.
         .nav, .uav, .lazy_sym, .extern_func => if (isChanged(check.before, check.after, index)) return check.fail(index, "another symbol"),
-        else => {},
+        else => if (old.tag == .j) if (Slots.memoryPayload(old.ops, old.data)) |payload| {
+            const old_mem = Slots.memory(check.before.extra, payload);
+            const new_mem = Slots.memory(check.after.extra, Slots.memoryPayload(new.ops, new.data) orelse
+                return check.fail(index, "another kind of jump"));
+            // Neither is where the entries of a table start.
+            if (old_mem.info.base == .table and (new_mem.info.base != .table or old_mem.off != new_mem.off))
+                return check.fail(index, "another table");
+        },
     }
     if (jumpTarget(old.tag, old.ops, old.data) != jumpTarget(new.tag, new.ops, new.data)) return check.fail(index, "a jump to elsewhere");
 }

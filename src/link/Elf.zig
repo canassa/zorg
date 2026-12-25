@@ -1147,6 +1147,9 @@ fn parseDso(
     var parsed = try SharedObject.parse(gpa, io, &header, handle);
     errdefer parsed.deinit(gpa);
 
+    // `parse` took the string table of the header, and has moved it if there are more names now.
+    if (parsed.soname()) |name| gop.key_ptr.* = name;
+
     const duped_path: Path = .{
         .root_dir = dso.path.root_dir,
         .sub_path = try gpa.dupe(u8, dso.path.sub_path),

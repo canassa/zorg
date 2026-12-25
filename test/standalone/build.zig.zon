@@ -150,6 +150,9 @@
         .growing_symbols = .{
             .path = "growing_symbols",
         },
+        .repeated_library = .{
+            .path = "repeated_library",
+        },
         .symbol_operands = .{
             .path = "symbol_operands",
         },

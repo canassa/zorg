@@ -1431,10 +1431,17 @@ const Compiler = struct {
                         else => unreachable,
                         .gdb => "(gdb) ",
                         .lldb => "(lldb) ",
-                    })) |cmd| script_fw.interface.print(
-                        \\{s}
-                        \\
-                    , .{cmd}) catch |err| switch (err) {
+                    })) |cmd| (print_cmd: {
+                        // Unlike lldb, gdb does not print the commands of a script.
+                        if (check == .gdb) script_fw.interface.print(
+                            \\echo (gdb) {s}\n
+                            \\
+                        , .{cmd}) catch |err| break :print_cmd err;
+                        break :print_cmd script_fw.interface.print(
+                            \\{s}
+                            \\
+                        , .{cmd});
+                    }) catch |err| switch (err) {
                         error.WriteFailed => switch (script_fw.err.?) {
                             error.Canceled => |e| return e,
                             else => |e| return runner.fail("unable to write debugger script {q}: {t}", .{

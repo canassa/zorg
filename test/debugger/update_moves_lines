@@ -1,0 +1,140 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+--image-base
+0x7c000000
+--name update_moves_lines
+-Mroot=main.zig
+#}
+
+#write main.zig {
+var data: [1 << 20]u8 = @splat(1);
+const table: [1 << 20]u8 linksection(".rodata") = @splat(3);
+var index: usize = 5;
+var total: u32 = 0;
+noinline fn leaf(a: u32, b: u32) u32 {
+    const sum = a + b;
+    total = sum;
+    return sum *% 3;
+}
+noinline fn middle(x: u32) void {
+    var local = x;
+    local = leaf(local, 7);
+    total += local + data[index] + table[index];
+}
+pub fn main() void {
+    middle(5);
+    if (total == 0) unreachable;
+}
+#}
+#update
+#check gdb {
+(gdb) break main.zig:7
+Breakpoint 1 at 0x#...: file main.zig, line 7.
+(gdb) run
+#...
+Breakpoint 1, main.leaf (a=5, b=7) at main.zig:7
+7	    total = sum;
+(gdb) backtrace 3
+#0  main.leaf (a=5, b=7) at main.zig:7
+#1  0x#... in main.middle (x=5) at main.zig:12
+#2  0x#... in main.main () at main.zig:16
+(gdb) info locals
+sum = 12
+(gdb) up
+#1  0x#... in main.middle (x=5) at main.zig:12
+12	    local = leaf(local, 7);
+(gdb) info locals
+local = 5
+#}
+
+#write main.zig {
+// one
+// more
+var data: [6 << 20]u8 = @splat(1);
+const table: [4 << 20]u8 linksection(".rodata") = @splat(3);
+var index: usize = 5;
+var total: u32 = 0;
+noinline fn leaf(a: u32, b: u32) u32 {
+    // here
+    const sum = a + b;
+    total = sum;
+    return sum *% 3;
+}
+noinline fn middle(x: u32) void {
+    var local = x;
+    local = leaf(local, 7);
+    total += local + data[index] + table[index];
+}
+pub fn main() void {
+    middle(5);
+    if (total == 0) unreachable;
+}
+#}
+#update
+#check gdb {
+(gdb) break main.zig:10
+Breakpoint 1 at 0x#...: file main.zig, line 10.
+(gdb) run
+#...
+Breakpoint 1, main.leaf (a=5, b=7) at main.zig:10
+10	    total = sum;
+(gdb) backtrace 3
+#0  main.leaf (a=5, b=7) at main.zig:10
+#1  0x#... in main.middle (x=5) at main.zig:15
+#2  0x#... in main.main () at main.zig:19
+(gdb) info locals
+sum = 12
+(gdb) up
+#1  0x#... in main.middle (x=5) at main.zig:15
+15	    local = leaf(local, 7);
+(gdb) info locals
+local = 5
+#}
+
+#write main.zig {
+// one
+var data: [20 << 20]u8 = @splat(1);
+const table: [12 << 20]u8 linksection(".rodata") = @splat(3);
+var index: usize = 5;
+var total: u32 = 0;
+noinline fn leaf(a: u32, b: u32) u32 {
+    const sum = a + b;
+    total = sum;
+    return sum *% 3;
+}
+noinline fn middle(x: u32) void {
+    var local = x;
+    local = leaf(local, 7);
+    total += local + data[index] + table[index];
+}
+pub fn main() void {
+    middle(5);
+    if (total == 0) unreachable;
+}
+#}
+#update {
+the segments are given new addresses
+#}
+#check gdb {
+(gdb) break main.zig:8
+Breakpoint 1 at 0x#...: file main.zig, line 8.
+(gdb) run
+#...
+Breakpoint 1, main.leaf (a=5, b=7) at main.zig:8
+8	    total = sum;
+(gdb) backtrace 3
+#0  main.leaf (a=5, b=7) at main.zig:8
+#1  0x#... in main.middle (x=5) at main.zig:13
+#2  0x#... in main.main () at main.zig:17
+(gdb) info locals
+sum = 12
+(gdb) up
+#1  0x#... in main.middle (x=5) at main.zig:13
+13	    local = leaf(local, 7);
+(gdb) info locals
+local = 5
+#}

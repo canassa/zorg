@@ -506,6 +506,8 @@ const Section = struct {
     ///
     /// When not emitting a relocatable, or for special section types, this is `.null`.
     lsi: Symbol.LocalIndex,
+    /// Whether the section has the flag `SHF_TLS`, without a look at the header in the output.
+    is_tls: bool,
     /// The section was created for an input section or a variable, and is not one of `.text`, `.data` and
     /// so on. A program can read it as an array. So it contains nothing but the variables and input
     /// sections which the program has now, and no room to grow.
@@ -6612,14 +6614,21 @@ fn getNodeVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
         => elf.computeNodeVAddr(ni),
     };
 }
-/// The address of a node in `.tdata` is an offset into the TLS block, because that is what the
+/// The address of a node in a TLS section is an offset into the TLS block, because that is what the
 /// value of a TLS symbol is. A runtime relocation however applies to the TLS initialization image,
 /// so its offset is a real virtual address. This returns the difference, which is 0 for every node
-/// outside of `.tdata`.
+/// outside of a TLS section.
 fn nodeTlsImageVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
-    if (elf.shndx.tdata == .UNDEF) return 0;
-    const shndx = elf.getNodeShndx(ni);
-    return if (shndx == elf.shndx.tdata) shndx.vaddr(elf) else 0;
+    return elf.sectionTlsImageVAddr(elf.getNodeShndx(ni));
+}
+fn sectionTlsImageVAddr(elf: *Elf, shndx: Section.Index) u64 {
+    if (!shndx.get(elf).is_tls) return 0;
+    return switch (elf.getNode(elf.ni.tls.unwrap().?)) {
+        .segment => |phndx| switch (elf.phdrSlice()) {
+            inline else => |phdr| elf.targetLoad(&phdr[phndx].vaddr),
+        },
+        else => 0, // relocatable
+    };
 }
 fn computeNodeVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
     const parent_ni = ni.parent(&elf.mf).unwrap().?;
@@ -6635,7 +6644,7 @@ fn computeNodeVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
         .segment => |phndx| switch (elf.phdrSlice()) {
             inline else => |phdr| elf.targetLoad(&phdr[phndx].vaddr),
         },
-        .section, .section_manual_size => |shndx| if (shndx == elf.shndx.tdata) 0 else shndx.vaddr(elf),
+        .section, .section_manual_size => |shndx| shndx.vaddr(elf) - elf.sectionTlsImageVAddr(shndx),
         .input_section, .copied_global => unreachable,
         inline .nav,
         .uav,
@@ -9417,6 +9426,7 @@ fn addSection(elf: *Elf, segment_ni: MappedFile.Node.Index, opts: struct {
             .shndx = shndx,
         }) else .null,
         .ni = ni,
+        .is_tls = opts.flags.TLS,
         .rela = switch (opts.type) {
             .REL => unreachable,
             .RELA => .{ .free_head = .none },

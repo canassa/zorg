@@ -1439,8 +1439,10 @@ fn updateNavCode(
                 sym.value = 0;
                 esym.st_value = 0;
             }
-        } else if (code.len < old_size) {
-            // TODO shrink section size
+        } else if (atom_ptr.nextAtom(elf_file) == null) {
+            // The capacity of the last atom has no limit, but the section ends behind it.
+            self.resizeLastAtom(atom_ptr, elf_file) catch |err|
+                return elf_file.base.cgFail(nav_index, "failed to grow section: {s}", .{@errorName(err)});
         }
     } else {
         self.allocateAtom(atom_ptr, !tight, elf_file) catch |err|
@@ -2099,17 +2101,7 @@ pub fn allocateAtom(self: *ZigObject, atom_ptr: *Atom, requires_padding: bool, e
         true;
     if (expand_section) {
         last_atom_ref.* = atom_ptr.ref();
-        if (self.dwarf) |_| {
-            // The .debug_info section has `low_pc` and `high_pc` values which is the virtual address
-            // range of the compilation unit. When we expand the text section, this range changes,
-            // so the DW_TAG.compile_unit tag of the .debug_info section becomes dirty.
-            self.debug_info_section_dirty = true;
-            // This becomes dirty for the same reason. We could potentially make this more
-            // fine-grained with the addition of support for more compilation units. It is planned to
-            // model each package as a different compilation unit.
-            self.debug_aranges_section_dirty = true;
-            self.debug_rnglists_section_dirty = true;
-        }
+        self.markAddressRangeDirty();
     }
     shdr.sh_addralign = @max(shdr.sh_addralign, atom_ptr.alignment.toByteUnits().?);
 
@@ -2133,6 +2125,29 @@ pub fn allocateAtom(self: *ZigObject, atom_ptr: *Atom, requires_padding: bool, e
     }
 
     log.debug("  prev {f}, next {f}", .{ atom_ptr.prev_atom_ref, atom_ptr.next_atom_ref });
+}
+
+/// Lets the section end where its last atom does, which stays in its place.
+fn resizeLastAtom(self: *ZigObject, atom_ptr: *Atom, elf_file: *Elf) !void {
+    const shndx = atom_ptr.output_section_index;
+    const shdr = elf_file.sections.items(.shdr)[shndx];
+    const needed_size = @as(u64, @intCast(atom_ptr.value)) + atom_ptr.size;
+    if (needed_size == shdr.sh_size) return;
+    try elf_file.growSection(shndx, needed_size, @max(shdr.sh_addralign, 1));
+    self.markAddressRangeDirty();
+}
+
+fn markAddressRangeDirty(self: *ZigObject) void {
+    if (self.dwarf == null) return;
+    // The .debug_info section has `low_pc` and `high_pc` values which is the virtual address
+    // range of the compilation unit. When we expand the text section, this range changes,
+    // so the DW_TAG.compile_unit tag of the .debug_info section becomes dirty.
+    self.debug_info_section_dirty = true;
+    // This becomes dirty for the same reason. We could potentially make this more
+    // fine-grained with the addition of support for more compilation units. It is planned to
+    // model each package as a different compilation unit.
+    self.debug_aranges_section_dirty = true;
+    self.debug_rnglists_section_dirty = true;
 }
 
 pub fn resetShdrIndexes(self: *ZigObject, backlinks: []const u32) void {

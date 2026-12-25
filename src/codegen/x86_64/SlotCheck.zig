@@ -557,6 +557,9 @@ fn walk(check: *SlotCheck, verify: bool) Error!bool {
         if (jumpTarget(tag, op, data)) |label| changed = try check.setEdge(.{ .from = index, .to = label }, state.?) or changed;
         switch (tag) {
             .ret, .ud => state = null,
+            .call => if (check.calls.get(index)) |call| {
+                if (!call.returns) state = null;
+            },
             .j => if (op != .inst or data.inst.fixes == ._mp) {
                 state = null;
             },

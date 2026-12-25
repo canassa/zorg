@@ -364,7 +364,10 @@ fn reuse(slots: *Slots, dead: *DeadMoves) Allocator.Error!void {
             .end => reachable = false,
             .unknown => state = .{},
         }
-        if (effect == .call) state.copies.call();
+        if (effect == .call) {
+            state.copies.call();
+            if (dead.infos[index].ends) reachable = false;
+        }
         dead.add(@intCast(index), effect);
     }
 }

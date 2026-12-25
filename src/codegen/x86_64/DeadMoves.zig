@@ -39,6 +39,8 @@ pub const Call = struct {
     reads: u16,
     /// The callee can leave anything in these.
     writes: u16,
+    /// Otherwise nothing runs from here into the code behind it, which is often another cold path.
+    returns: bool,
 };
 
 const Set = packed struct(u32) {
@@ -70,6 +72,8 @@ pub const Info = struct {
     live: Set = .none,
     /// Everything that the instruction can change, if it can go away.
     result: Set = .all,
+    /// This is a call that does not return.
+    ends: bool = false,
 };
 
 /// `infos` has one more entry than there are instructions. `add` has to run for each instruction after this.
@@ -88,6 +92,7 @@ pub fn init(slots: *const Slots, table: []const Mir.Inst.Index, interface: Inter
     };
     for (abi.getCalleePreservedRegs(interface.cc)) |reg| dead.returned |= bitOf(reg);
     @memset(infos, .{});
+    for (interface.calls) |call| infos[call.inst].ends = !call.returns;
     infos[dead.tags.len].live = .all;
     return dead;
 }
@@ -99,6 +104,7 @@ pub fn run(dead: *DeadMoves, calls: []const Call) void {
         dead.infos[call.inst] = .{
             .reads = .{ .regs = call.reads | callee },
             .writes = .{ .regs = call.writes, .flags = true },
+            .ends = !call.returns,
         };
     }
     if (std.mem.findScalar(u32, dead.labels, Slots.opaque_label) != null) while (dead.walk(false)) {};
@@ -123,6 +129,9 @@ fn walk(dead: *DeadMoves, comptime is_last: bool) bool {
         if (op != .pseudo_dead_none) {
             switch (tag) {
                 .ret, .ud => live = .none,
+                .call => if (info.ends) {
+                    live = .none;
+                },
                 .j => if (op != .inst) {
                     live = .none;
                     for (dead.table) |target| live = live.merge(dead.infos[target].live);
@@ -418,5 +427,26 @@ test "a write of only some bytes of a register needs the others" {
         dead.run(&.{});
         errdefer std.debug.print("{t} {t}\n", .{ tag, op });
         try std.testing.expectEqual(is_needed, tags[0] == .mov);
+    }
+}
+
+test "nothing runs behind a call that does not return" {
+    for ([_]bool{ true, false }) |returns| {
+        var tags = [_]Mir.Inst.Tag{ .mov, .call, .mov, .ret };
+        var ops = [_]Mir.Inst.Ops{ .ri_u, .nav, .rr, .none };
+        var datas = [_]Mir.Inst.Data{ .{ .ri = .{ .r1 = .r15d, .i = 1 } }, undefined, .{ .rr = .{ .r1 = .rax, .r2 = .r15 } }, .{ .none = .{} } };
+        var labels: [5]u32 = @splat(Slots.no_label);
+        var infos: [5]Info = undefined;
+        var slots: Slots = undefined;
+        slots.tags = &tags;
+        slots.ops = &ops;
+        slots.datas = &datas;
+        slots.extra = &.{};
+        slots.labels = &labels;
+        const calls = [_]Call{.{ .inst = 1, .reads = 0, .writes = bitOf(.rax), .returns = returns }};
+        var dead: DeadMoves = .init(&slots, &.{}, .{ .calls = &calls, .ret = bitOf(.rax), .cc = .auto }, &infos);
+        for (tags, ops, datas, 0..) |t, o, d, i| dead.add(@intCast(i), Slots.effectOf(t, o, d));
+        dead.run(&calls);
+        try std.testing.expectEqual(returns, tags[0] == .mov);
     }
 }

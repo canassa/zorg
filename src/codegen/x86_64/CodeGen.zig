@@ -177625,7 +177625,7 @@ fn recordCall(cg: *CodeGen, fn_info: InternPool.Key.FuncType, call_info: *const 
     }
     var writes: u16 = 0;
     for (abi.getCallerPreservedRegs(fn_info.cc)) |reg| writes |= DeadMoves.bitOf(reg);
-    try cg.mir_calls.append(cg.gpa, .{ .inst = @intCast(cg.mir_instructions.len - 1), .reads = reads, .writes = writes });
+    try cg.mir_calls.append(cg.gpa, .{ .inst = @intCast(cg.mir_instructions.len - 1), .reads = reads, .writes = writes, .returns = fn_info.return_type != .noreturn_type });
 }
 
 fn airRet(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {

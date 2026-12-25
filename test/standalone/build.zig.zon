@@ -144,6 +144,9 @@
         .loop_alignment = .{
             .path = "loop_alignment",
         },
+        .noreturn_arguments = .{
+            .path = "noreturn_arguments",
+        },
         .strip_empty_loop = .{
             .path = "strip_empty_loop",
         },

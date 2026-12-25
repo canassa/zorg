@@ -541,6 +541,18 @@ fn reportUnhandledRelocError(self: Atom, rel: elf.Elf64_Rela, elf_file: *Elf) Re
     return error.RelocFailure;
 }
 
+fn reportOverflowError(self: Atom, rel: elf.Elf64_Rela, symbol: *const Symbol, elf_file: *Elf) RelocError {
+    const diags = &elf_file.base.comp.link_diags;
+    var err = try diags.addErrorWithNotes(1);
+    try err.addMsg("relocation overflow: {f} at offset 0x{x} does not reach '{s}'", .{
+        relocation.fmtRelocType(rel.r_type(), elf_file.getTarget().cpu.arch),
+        rel.r_offset,
+        symbol.name(elf_file),
+    });
+    err.addNote("in {f}:{s}", .{ self.file(elf_file).?.fmtPath(), self.name(elf_file) });
+    return error.RelocFailure;
+}
+
 fn reportTextRelocError(
     self: Atom,
     symbol: *const Symbol,
@@ -1095,8 +1107,10 @@ const x86_64 = struct {
                 );
             },
 
-            .PLT32 => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(S + A - P)), .little),
-            .PC32 => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(S + A - P)), .little),
+            .PLT32, .PC32 => {
+                const value = math.cast(i32, S + A - P) orelse return atom.reportOverflowError(rel, target, elf_file);
+                mem.writeInt(i32, code[r_offset..][0..4], value, .little);
+            },
             .PC64 => mem.writeInt(i64, code[r_offset..][0..8], S + A - P, .little),
 
             .GOTPCREL => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @intCast(G + GOT + A - P)), .little),
@@ -1122,7 +1136,10 @@ const x86_64 = struct {
             },
 
             .@"32" => mem.writeInt(u32, code[r_offset..][0..4], @as(u32, @truncate(@as(u64, @intCast(S + A)))), .little),
-            .@"32S" => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @truncate(S + A)), .little),
+            .@"32S" => {
+                const value = math.cast(i32, S + A) orelse return atom.reportOverflowError(rel, target, elf_file);
+                mem.writeInt(i32, code[r_offset..][0..4], value, .little);
+            },
 
             .TPOFF32 => mem.writeInt(i32, code[r_offset..][0..4], @as(i32, @truncate(S + A - TP)), .little),
             .TPOFF64 => mem.writeInt(i64, code[r_offset..][0..8], S + A - TP, .little),

@@ -138,15 +138,22 @@ pub fn initStartStopSymbols(self: *LinkerDefined, elf_file: *Elf) !void {
         }
     }
 
-    try self.start_stop_indexes.ensureTotalCapacityPrecise(gpa, nsyms);
+    try self.start_stop_indexes.ensureUnusedCapacity(gpa, nsyms);
     try self.symtab.ensureUnusedCapacity(gpa, nsyms);
     try self.symbols.ensureUnusedCapacity(gpa, nsyms);
     try self.symbols_extra.ensureUnusedCapacity(gpa, nsyms * @sizeOf(Symbol.Extra));
     try self.symbols_resolver.ensureUnusedCapacity(gpa, nsyms);
 
-    for (slice.items(.shdr)) |shdr| {
-        // TODO use getOrPut for incremental so that we don't create duplicates
+    const old_len = self.start_stop_indexes.items.len;
+    sections: for (slice.items(.shdr)) |shdr| {
         if (elf_file.getStartStopBasename(shdr)) |name| {
+            // An earlier update could have made both symbols of this section.
+            var old: usize = 0;
+            while (old < old_len) : (old += 2) {
+                const start = self.symbols.items[self.start_stop_indexes.items[old]];
+                if (mem.eql(u8, self.getString(start.name_offset)["__start_".len..], name)) continue :sections;
+            }
+
             const start_name = try std.fmt.allocPrintSentinel(gpa, "__start_{s}", .{name}, 0);
             defer gpa.free(start_name);
             const stop_name = try std.fmt.allocPrintSentinel(gpa, "__stop_{s}", .{name}, 0);

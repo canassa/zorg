@@ -26,6 +26,8 @@ table: []const Mir.Inst.Index,
 infos: []Info,
 /// These are always read.
 kept: Set,
+/// The registers that hold the address of a constant without a name at the instruction that `add` got last.
+constants: u16 = 0,
 /// A return reads these: the result, and what the caller expects back.
 returned: u16,
 cc: std.lang.CallingConvention,
@@ -243,6 +245,10 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
     const info = &dead.infos[index];
     info.effect = effect;
     info.changed = writtenBy(tag, op, data, effect);
+    if (dead.labels[index] != Slots.no_label) dead.constants = 0;
+    const is_constant = dead.readsConstant(op, data);
+    dead.constants &= if (info.written()) |regs| ~regs else 0;
+    if (tag == .lea and is_constant and data.rx.r1.size() == .qword) dead.constants |= bitOf(data.rx.r1);
     if (tag == .pseudo) switch (op) {
         .pseudo_dbg_arg_ro, .pseudo_dbg_var_ro => {
             dead.kept = dead.kept.merge(.whole(bitOf(data.ro.reg)));
@@ -427,8 +433,8 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
         info.reads = .none;
 
     if (!is_written or first.class() != .general_purpose) return;
-    // Other loads could be meant to fail.
-    if (base != null and base != .frame and tag != .lea) return;
+    // Other loads could be meant to fail, or be volatile.
+    if (base != null and base != .frame and tag != .lea and !is_constant) return;
     const changes_flags = switch (tag) {
         .mov, .not => if (is_plain) false else return,
         .movzx, .movsx, .lea, .set, .cmov => false,
@@ -437,6 +443,18 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
         else => return,
     };
     info.result = Set.whole(first_bit).merge(.{ .flags = changes_flags });
+}
+
+/// Whether the memory operand is inside of a constant without a name. A load from there never fails, and nobody can
+/// tell whether it happened.
+fn readsConstant(dead: *const DeadMoves, op: Mir.Inst.Ops, data: Mir.Inst.Data) bool {
+    const mem = Slots.memory(dead.extra, Slots.memoryPayload(op, data) orelse return false);
+    if (mem.info.mod != .rm or mem.info.index != .none) return false;
+    return switch (mem.info.base) {
+        .uav => true,
+        .reg => bitOf(@fromBackingInt(@intCast(mem.base))) & dead.constants != 0,
+        else => false,
+    };
 }
 
 /// See `Info.written`.
@@ -607,5 +625,69 @@ test "nothing runs behind a call that does not return" {
         for (tags, ops, datas, 0..) |t, o, d, i| dead.add(@intCast(i), Slots.effectOf(t, o, d));
         dead.run(&calls);
         try std.testing.expectEqual(returns, tags[0] == .mov);
+    }
+}
+
+test "a load from a constant whose result is not read goes away" {
+    const lea: Mir.Inst.Tag = .lea;
+    const address = struct {
+        fn of(base: bits.Memory.Base, index: Register, off: i32) Mir.Memory {
+            return .encode(.{ .base = base, .mod = .{ .rm = .{ .size = .dword, .index = index, .scale = .@"1", .disp = off } } });
+        }
+    }.of;
+    const uav: bits.Memory.Base = .{ .uav = .{ .val = .none, .orig_ty = .none } };
+    const Step = struct { Mir.Inst.Tag, Register, ?Mir.Memory };
+    const through_rcx = address(.{ .reg = .rcx }, .none, 4);
+    const Case = struct { is_needed: bool, steps: [4]Step, label: ?u32 = null };
+    const constant: Step = .{ lea, .rcx, address(uav, .none, 0) };
+    const other: Step = .{ .mov, .r8, null };
+    const load: Step = .{ .mov, .edx, through_rcx };
+    // Whether the load at the end is needed. Only r9 is read later.
+    for ([_]Case{
+        .{ .is_needed = false, .steps = .{ constant, other, other, load } },
+        .{ .is_needed = false, .steps = .{ other, other, constant, .{ .movzx, .edx, through_rcx } } },
+        .{ .is_needed = false, .steps = .{ other, other, other, .{ .mov, .edx, address(uav, .none, 4) } } },
+        .{ .is_needed = false, .steps = .{ other, other, constant, .{ .mov, .ecx, through_rcx } } },
+        .{ .is_needed = true, .steps = .{ other, other, constant, .{ .mov, .r9d, through_rcx } } },
+        .{ .is_needed = true, .steps = .{ constant, other, .{ .mov, .rcx, null }, load } },
+        .{ .is_needed = true, .steps = .{ constant, other, .{ .mov, .cl, null }, load } },
+        .{ .is_needed = true, .steps = .{ constant, other, .{ .mov, .ecx, through_rcx }, load } },
+        .{ .is_needed = true, .steps = .{ constant, other, other, load }, .label = 2 },
+        .{ .is_needed = true, .steps = .{ other, other, constant, .{ .mov, .edx, address(.{ .reg = .rcx }, .r8, 4) } } },
+        .{ .is_needed = true, .steps = .{ other, other, constant, .{ .mov, .edx, address(.{ .reg = .r8 }, .rcx, 4) } } },
+        .{ .is_needed = true, .steps = .{ other, other, .{ lea, .rcx, address(.{ .reg = .r8 }, .none, 0) }, load } },
+        .{ .is_needed = true, .steps = .{ other, other, .{ .mov, .rcx, address(uav, .none, 0) }, load } },
+        .{ .is_needed = true, .steps = .{ other, other, other, .{ .mov, .edx, address(uav, .r8, 4) } } },
+    }, 0..) |case, number| {
+        var tags: [5]Mir.Inst.Tag = undefined;
+        var ops: [5]Mir.Inst.Ops = undefined;
+        var datas: [5]Mir.Inst.Data = undefined;
+        var extra: [16]u32 = undefined;
+        for (case.steps, 0..) |step, i| {
+            tags[i], const reg, const memory = step;
+            if (memory) |mem| {
+                extra[i * 4 ..][0..4].* = .{ @bitCast(mem.info), mem.base, mem.off, mem.extra };
+                ops[i] = .rm;
+                datas[i] = .{ .rx = .{ .r1 = reg, .payload = @intCast(i * 4) } };
+            } else {
+                ops[i] = .ri_u;
+                datas[i] = .{ .ri = .{ .r1 = reg, .i = 1 } };
+            }
+        }
+        tags[4], ops[4], datas[4] = .{ .ret, .none, .{ .none = .{} } };
+        var labels: [6]u32 = @splat(Slots.no_label);
+        if (case.label) |label| labels[label] = Slots.opaque_label;
+        var infos: [6]Info = undefined;
+        var slots: Slots = undefined;
+        slots.tags = &tags;
+        slots.ops = &ops;
+        slots.datas = &datas;
+        slots.extra = &extra;
+        slots.labels = &labels;
+        var dead: DeadMoves = .init(&slots, &.{}, .{ .calls = &.{}, .ret = bitOf(.r9), .cc = .auto }, &infos);
+        for (tags, ops, datas, 0..) |t, o, d, i| dead.add(@intCast(i), Slots.effectOf(t, o, d));
+        dead.run(&.{});
+        errdefer std.debug.print("case {d}\n", .{number});
+        try std.testing.expectEqual(case.is_needed, tags[3] != .pseudo);
     }
 }

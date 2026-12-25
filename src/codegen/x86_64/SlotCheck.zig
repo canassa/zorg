@@ -1128,7 +1128,7 @@ fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!
     if (verify) try check.verifyMir(index, before.len);
     if (before.len == 1 and after.len == 0) {
         const old = before[0];
-        if (verify) try check.verifyMissing(index, old);
+        if (verify) try check.verifyMissing(index, state, old, code_before.offsetOf(0, 1));
         check.is_kept = false;
         for (old.ops) |op| if (check.slotOf(op)) |mem| try state.spread(check.temp(), mem);
         state.nameAddress(index, old);
@@ -1386,7 +1386,7 @@ fn verifyMir(check: *SlotCheck, index: Index, lowered_len: usize) Error!void {
 }
 
 /// Checks that an instruction which is gone did nothing but to write a register or a slot.
-fn verifyMissing(check: *SlotCheck, index: Index, old: Instruction) Error!void {
+fn verifyMissing(check: *SlotCheck, index: Index, state: *const State, old: Instruction, symbol_off: i32) Error!void {
     if (old.prefix != .none or kindOf(old) != .writes_first or old.encoding.mnemonic == .pop) return check.fail(index, "a missing instruction");
     if (check.slotOf(old.ops[0])) |mem| {
         if (check.addressed.contains(mem.frame)) return check.fail(index, "a missing store to memory with an address");
@@ -1400,8 +1400,16 @@ fn verifyMissing(check: *SlotCheck, index: Index, old: Instruction) Error!void {
     // Lowered code finds slots through them.
     if (id == Register.rsp.id() or id == Register.rbp.id()) return check.fail(index, "a missing write to a register of the frame");
     if (old.encoding.mnemonic != .lea) for (old.ops) |op| {
-        if (op == .mem and check.slotOf(op) == null) return check.fail(index, "a missing load of memory with an address");
+        if (op == .mem and check.slotOf(op) == null and !isInConstant(state, op.mem, symbol_off))
+            return check.fail(index, "a missing load of memory with an address");
     };
+}
+
+/// Whether the address is that of a constant without a name, plus a number. Such a load does not fail and is not volatile.
+fn isInConstant(state: *const State, mem: Instruction.Memory, symbol_off: i32) bool {
+    const address = state.addressOf(&state.regs, mem, symbol_off) orelse return false;
+    for (address.terms) |term| if (term.factor != 0) return false;
+    return address.base == .uav;
 }
 
 /// Checks that an instruction reads the same values as before, and has the same effects.
@@ -1974,6 +1982,66 @@ const extensions = struct {
     };
     const symbol: bits.Memory.Base = .{ .uav = .{ .val = @fromBackingInt(500), .orig_ty = @fromBackingInt(501) } };
 };
+
+const constants = struct {
+    const at = Test.at;
+    const rcx: bits.Memory.Base = .{ .reg = .rcx };
+    const symbol: bits.Memory.Base = .{ .uav = .{ .val = @fromBackingInt(500), .orig_ty = @fromBackingInt(501) } };
+    const lea: Test.Line = .{ .lea = .{ .rcx, at(symbol, 0, .qword) } };
+    const load: Test.Line = .{ .load = .{ .rdx, at(rcx, 8, .qword) } };
+    const read: Test.Line = .{ .move = .{ .rax, .rdx } };
+    const number: Test.Line = .{ .number = .{ .mov, .ecx, 1 } };
+    /// Without any slot, copy or `lea`, the passes do not start.
+    const copy: Test.Line = .{ .move = .{ .rax, .rbx } };
+    const indexed: bits.Memory = .{ .base = symbol, .mod = .{ .rm = .{ .size = .qword, .index = .rbx, .scale = .@"8" } } };
+
+    /// Whether the new code does the same, whether the pass removes the load, and both.
+    const Case = struct { []const u8, bool, bool, []const Test.Line, []const Test.Line };
+    const list = [_]Case{
+        .{ "through a register", true, true, &.{ lea, load, .ret }, &.{ .dead, .dead, .ret } },
+        .{ "with the symbol", true, true, &.{ copy, .{ .load = .{ .rdx, at(symbol, 8, .qword) } }, .ret }, &.{ copy, .dead, .ret } },
+        .{ "a byte", true, true, &.{ lea, .{ .load = .{ .dl, at(rcx, 8, .byte) } }, .ret }, &.{ .dead, .dead, .ret } },
+        .{ "of two loads", true, true, &.{ lea, load, .{ .load = .{ .rax, at(rcx, 16, .qword) } }, .ret }, &.{ .dead, .dead, .{ .load = .{ .rax, at(symbol, 16, .qword) } }, .ret } },
+        .{ "that is read", false, false, &.{ lea, load, read, .ret }, &.{ .dead, .dead, read, .ret } },
+        .{ "from any pointer", false, false, &.{ copy, load, .ret }, &.{ copy, .dead, .ret } },
+        .{ "from any pointer with an offset", false, false, &.{ .{ .lea = .{ .rcx, at(.{ .reg = .rbx }, 8, .qword) } }, load, .ret }, &.{ .dead, .dead, .ret } },
+        .{ "from a pointer in a constant", false, false, &.{ .{ .load = .{ .rcx, at(symbol, 0, .qword) } }, load, .ret }, &.{ .dead, .dead, .ret } },
+        .{ "with an index", false, false, &.{ copy, .{ .load = .{ .rdx, indexed } }, .ret }, &.{ copy, .dead, .ret } },
+        .{ "after another write", false, false, &.{ lea, number, load, .ret }, &.{ .dead, .dead, .dead, .ret } },
+        .{
+            "that one path gets to with another address",
+            false,
+            false,
+            &.{ .{ .jump = .{ ._z, 3 } }, lea, .{ .jump = .{ ._mp, 4 } }, .{ .move = .{ .rcx, .rbx } }, load, .ret },
+            &.{ .{ .jump = .{ ._z, 3 } }, .dead, .{ .jump = .{ ._mp, 4 } }, .dead, .dead, .ret },
+        },
+    };
+};
+
+test "a load from a constant that is not there anymore" {
+    for (constants.list) |case| {
+        const name, const is_right, _, const before, const after = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const result = Test.check(before, after);
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "the passes remove a load from a constant if nothing reads it" {
+    for (constants.list) |case| {
+        const name, _, const is_removed, const before, _ = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        var code: Test = try .init(before);
+        defer code.deinit();
+        const sizes: [bits.FrameIndex.named_count + 2]u31 = @splat(64);
+        const insts = code.insts.slice();
+        const index = for (before, 0..) |line, i| {
+            if (line == .load and line.load[0].id() == Register.rdx.id()) break i;
+        } else unreachable;
+        try Slots.runVerified(Test.gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = &.{}, .ret = DeadMoves.bitOf(.rax), .cc = .auto, .symbols = .absolute }, &encoder.test_target);
+        try std.testing.expectEqual(is_removed, insts.items(.ops)[index] == .pseudo_dead_none);
+    }
+}
 
 test "a load that extends its result instead of an instruction behind it" {
     for (extensions.list) |case| {

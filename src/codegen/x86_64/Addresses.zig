@@ -22,6 +22,8 @@ pub const Symbols = enum {
 /// Most addresses are used at once, and this bounds the time that the others take.
 const max_distance = 48;
 const max_uses = 16;
+/// An instruction less is worth this many bytes.
+const max_added_bytes = 3;
 /// Larger offsets could leave the part of the address space that relocations reach, or overflow in the frame.
 const max_offset = 1 << 24;
 
@@ -92,6 +94,7 @@ pub fn fold(dead: *DeadMoves, lea: Mir.Inst.Index, live: DeadMoves.Set) ?u16 {
         if (written & needed != 0) is_changed = true;
     }
 
+    if (addedBytes(dead, address, uses[0..uses_len]) > max_added_bytes) return null;
     for (uses[0..uses_len]) |use| {
         const payload = Slots.memoryPayload(dead.ops[use], dead.datas[use]).?;
         const folded = combine(address, Slots.memory(dead.extra, payload)).?;
@@ -100,6 +103,31 @@ pub fn fold(dead: *DeadMoves, lea: Mir.Inst.Index, live: DeadMoves.Set) ?u16 {
         reads.* = reads.without(.whole(bit)).merge(.whole(regs));
     }
     return regs;
+}
+
+/// How many bytes the code grows by, about, if all `uses` have the address in their own operand instead of the `lea`.
+fn addedBytes(dead: *const DeadMoves, address: Mir.Memory, uses: []const Mir.Inst.Index) i32 {
+    // The `lea` has a prefix, an opcode and a byte for its registers, as a `mov` of an absolute address does.
+    var added: i32 = -3 - operandBytes(dead, address, true);
+    for (uses) |use| {
+        const mem = Slots.memory(dead.extra, Slots.memoryPayload(dead.ops[use], dead.datas[use]).?);
+        added += operandBytes(dead, combine(address, mem).?, dead.tags[use] == .lea) - operandBytes(dead, mem, false);
+    }
+    return added;
+}
+
+/// The size of the offset and of the byte for an index in a memory operand.
+fn operandBytes(dead: *const DeadMoves, mem: Mir.Memory, is_lea: bool) i32 {
+    const off: i32 = @bitCast(mem.off);
+    switch (mem.info.base) {
+        .nav, .uav => return if (dead.symbols == .absolute and !is_lea) 5 else 4,
+        // The offset in the frame is not known here.
+        .frame => return 2,
+        else => {},
+    }
+    const base: u3 = @truncate(@as(Register, @fromBackingInt(@intCast(mem.base))).enc());
+    const offset_bytes: i32 = if (off == 0 and base != 5) 0 else if (std.math.cast(i8, off) != null) 1 else 4;
+    return offset_bytes + @intFromBool(mem.info.index != .none or base == 4);
 }
 
 /// Whether other instructions than `mov` and `lea` can have this address.
@@ -198,3 +226,57 @@ const Register = bits.Register;
 const Set = DeadMoves.Set;
 const Slots = @import("Slots.zig");
 const std = @import("std");
+
+test "an address goes into its uses if that does not take many more bytes" {
+    const mem = struct {
+        fn mem(base: bits.Memory.Base, off: i32) Mir.Memory {
+            return .encode(.{ .base = base, .mod = .{ .rm = .{ .size = .qword, .disp = off } } });
+        }
+    }.mem;
+    const uav: bits.Memory.Base = .{ .uav = .{ .val = .none, .orig_ty = .none } };
+    const reg: bits.Memory.Base = .{ .reg = .r8 };
+    const max_len = 9;
+    const Case = struct { is_folded: bool, address: Mir.Memory, offs: []const i32, symbols: Symbols = .absolute };
+    for ([_]Case{
+        .{ .is_folded = true, .address = mem(uav, 0), .offs = &.{0} },
+        .{ .is_folded = true, .address = mem(uav, 0), .offs = &.{ 0, 8 } },
+        .{ .is_folded = true, .address = mem(uav, 0), .offs = &.{ 0, 8 }, .symbols = .pcrel },
+        .{ .is_folded = false, .address = mem(uav, 0), .offs = &.{ 0, 8, 16, 24 } },
+        .{ .is_folded = false, .address = mem(uav, 0), .offs = &.{ 0, 8, 16, 24 }, .symbols = .pcrel },
+        // The offset is as long in the register form.
+        .{ .is_folded = true, .address = mem(uav, 0), .offs = &.{ 1000, 1008, 1016, 1024 } },
+        .{ .is_folded = true, .address = mem(reg, 0), .offs = &.{ 0, 8, 16, 24, 32, 40 } },
+        .{ .is_folded = true, .address = mem(reg, 16), .offs = &.{ 8, 16, 24, 32, 40, 48 } },
+        .{ .is_folded = false, .address = mem(reg, 1000), .offs = &.{ 0, 8, 16, 24, 32, 40 } },
+        .{ .is_folded = true, .address = mem(.{ .frame = .stack_frame }, 0), .offs = &.{ 0, 8, 16 } },
+    }, 0..) |case, number| {
+        const len = case.offs.len;
+        var tags: [max_len]Mir.Inst.Tag = undefined;
+        var ops: [max_len]Mir.Inst.Ops = undefined;
+        var datas: [max_len]Mir.Inst.Data = undefined;
+        var extra: [max_len * 4]u32 = undefined;
+        for (0..len + 1) |i| {
+            const m = if (i == 0) case.address else mem(.{ .reg = .rcx }, case.offs[i - 1]);
+            extra[i * 4 ..][0..4].* = .{ @bitCast(m.info), m.base, m.off, m.extra };
+            // All of the loads are needed.
+            tags[i] = if (i < 2) .mov else .add;
+            if (i == 0) tags[i] = .lea;
+            ops[i] = .rm;
+            datas[i] = .{ .rx = .{ .r1 = if (i == 0) .rcx else .rdx, .payload = @intCast(i * 4) } };
+        }
+        tags[len + 1], ops[len + 1], datas[len + 1] = .{ .ret, .none, .{ .none = .{} } };
+        var labels: [max_len + 1]u32 = @splat(Slots.no_label);
+        var infos: [max_len + 1]DeadMoves.Info = undefined;
+        var slots: Slots = undefined;
+        slots.tags = tags[0 .. len + 2];
+        slots.ops = ops[0 .. len + 2];
+        slots.datas = datas[0 .. len + 2];
+        slots.extra = &extra;
+        slots.labels = labels[0 .. len + 3];
+        var dead: DeadMoves = .init(&slots, &.{}, .{ .calls = &.{}, .ret = Slots.bit(.rdx), .cc = .auto, .symbols = case.symbols }, infos[0 .. len + 3]);
+        for (slots.tags, slots.ops, slots.datas, 0..) |t, o, d, i| dead.add(@intCast(i), Slots.effectOf(t, o, d));
+        dead.run(&.{});
+        errdefer std.debug.print("case {d}\n", .{number});
+        try std.testing.expectEqual(case.is_folded, tags[0] != .lea);
+    }
+}

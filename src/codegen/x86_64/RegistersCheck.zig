@@ -270,14 +270,15 @@ fn sizeOf(reg: Register) u8 {
     };
 }
 
-/// Checks the registers in the address of an operand.
-fn needAddress(check: *const RegistersCheck, index: Index, state: *const State, op: Operand, verify: bool) SlotCheck.Error!void {
-    if (op != .mem) return;
+/// Whether the registers in the address of an operand are the same.
+fn isSameAddress(state: *const State, op: Operand) bool {
+    if (op != .mem) return true;
     switch (op.mem.base()) {
-        .reg => |reg| if (idOf(reg)) |id| try check.needSame(index, state, id, 8, verify),
+        .reg => |reg| if (idOf(reg)) |id| if (state.same[id] < 8) return false,
         else => {},
     }
-    if (op.mem.scaleIndex()) |si| if (idOf(si.index)) |id| try check.needSame(index, state, id, 8, verify);
+    if (op.mem.scaleIndex()) |si| if (idOf(si.index)) |id| if (state.same[id] < 8) return false;
+    return true;
 }
 
 fn isSame(state: *const State, op: Operand) bool {
@@ -326,7 +327,10 @@ fn stepSame(check: *RegistersCheck, index: Index, state: *State, inst: Instructi
     var is_same = !flags.reads or state.same_flags;
     const is_zeroing = isZeroing(inst);
     for (inst.ops, 0..) |op, i| {
-        try check.needAddress(index, state, op, verify);
+        if (!isSameAddress(state, op)) {
+            // This one reads no memory, so only its result is another one.
+            if (mnemonic == .lea) is_same = false else if (verify) return check.fail(index, "another address");
+        }
         if (is_zeroing) continue;
         // Only its other bytes stay as they were.
         if (i == 0 and op == .reg and kind == .writes_first and overwritesFirst(inst)) continue;
@@ -703,6 +707,14 @@ test "an instruction whose result is not read" {
     const stored: []const Line = &.{ .{ .store = .{ cell, .rdi } }, .{ .two = .{ .add, .rsi, .rcx } }, .{ .store = .{ Test.qword(.{ .reg = .r8 }, 0), .rsi } }, .{ .load = .{ .rax, cell } }, .ret };
     const jump: []const Line = &.{ .{ .store = .{ cell, .rdi } }, .{ .two = .{ .cmp, .rsi, .rcx } }, .{ .jump = .{ ._z, 3 } }, .{ .load = .{ .rax, cell } }, .ret };
     const address: []const Line = &.{ .{ .store = .{ cell, .rdi } }, .{ .load = .{ .rsi, Test.qword(.{ .reg = .rcx }, 0) } }, .{ .load = .{ .rax, cell } }, .ret };
+    const lea: Line = .{ .lea = .{ .rsi, Test.qword(.{ .reg = .rcx }, 8) } };
+    const lea_index: Line = .{ .lea = .{ .rsi, .{ .base = .{ .reg = .rdx }, .mod = .{ .rm = .{ .size = .qword, .index = .rcx, .scale = .@"4" } } } } };
+    const dead_lea: []const Line = &.{ .{ .store = .{ cell, .rdi } }, lea, .{ .load = .{ .rax, cell } }, .ret };
+    const dead_index: []const Line = &.{ .{ .store = .{ cell, .rdi } }, lea_index, .{ .load = .{ .rax, cell } }, .ret };
+    const stored_lea: []const Line = &.{ .{ .store = .{ cell, .rdi } }, lea, .{ .store = .{ Test.qword(.{ .reg = .r8 }, 0), .rsi } }, .{ .load = .{ .rax, cell } }, .ret };
+    const stored_index: []const Line = &.{ .{ .store = .{ cell, .rdi } }, lea_index, .{ .store = .{ Test.qword(.{ .reg = .r8 }, 0), .rsi } }, .{ .load = .{ .rax, cell } }, .ret };
+    const read_lea: []const Line = &.{ .{ .store = .{ cell, .rdi } }, lea, .{ .load = .{ .r9, Test.qword(.{ .reg = .rsi }, 0) } }, .{ .load = .{ .rax, cell } }, .ret };
+    const passed_lea: []const Line = &.{ .{ .store = .{ cell, .rdi } }, .{ .lea = .{ .rdi, Test.qword(.{ .reg = .rcx }, 8) } }, .{ .load = .{ .rax, cell } }, .call, .ret };
     const from: Line = .{ .move = .{ .rcx, .rdi } };
     const to: Line = .{ .move = .{ .rax, .rcx } };
     for ([_]Case{
@@ -711,6 +723,12 @@ test "an instruction whose result is not read" {
         .{ .name = "it is stored", .before = stored, .changes = &.{ .{ 0, from }, .{ 3, to } } },
         .{ .name = "a branch depends on it", .before = jump, .changes = &.{ .{ 0, from }, .{ 3, to } } },
         .{ .name = "a load from another address", .before = address, .changes = &.{ .{ 0, from }, .{ 2, to } } },
+        .{ .name = "an address that nothing reads", .before = dead_lea, .changes = &.{ .{ 0, from }, .{ 2, to } }, .is_right = true },
+        .{ .name = "one with an index that nothing reads", .before = dead_index, .changes = &.{ .{ 0, from }, .{ 2, to } }, .is_right = true },
+        .{ .name = "another address is stored", .before = stored_lea, .changes = &.{ .{ 0, from }, .{ 3, to } } },
+        .{ .name = "one with another index is stored", .before = stored_index, .changes = &.{ .{ 0, from }, .{ 3, to } } },
+        .{ .name = "a load from another address of a lea", .before = read_lea, .changes = &.{ .{ 0, from }, .{ 3, to } } },
+        .{ .name = "another address is an argument", .before = passed_lea, .changes = &.{ .{ 0, from }, .{ 2, to } } },
     }) |case| try case.check();
 }
 

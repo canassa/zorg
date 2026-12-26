@@ -25,6 +25,12 @@ lower_after: *Lower,
 addressed: std.array_hash_map.Auto(u32, void) = .empty,
 /// The states on all edges to each label.
 edges: std.array_hash_map.Auto(Edge, State) = .empty,
+/// How often `walk` has run.
+rounds: u32 = 0,
+/// The places at labels that had a new name after `widen_round`.
+widened: std.array_hash_map.Auto(struct { Index, Loc }, void) = .empty,
+/// What `join` found for each label after `narrow_round`.
+narrowed: std.array_hash_map.Auto(Index, State) = .empty,
 /// The jumps to each label.
 preds: std.array_hash_map.Auto(Index, std.ArrayList(Index)) = .empty,
 /// What the new instructions do with slots, in order.
@@ -48,6 +54,9 @@ const Use = struct { kind: enum { read, write }, mem: Mem };
 
 const Edge = struct { from: Index, to: Index };
 const fallthrough = std.math.maxInt(Index);
+/// Most functions need fewer than 10 rounds.
+const widen_round = 20;
+const narrow_round = 40;
 const all_regs = std.math.maxInt(u16);
 
 /// Identifies a value by where it comes from.
@@ -601,10 +610,9 @@ pub fn run(
     try check.findPreds();
     try check.findUses();
     check.findVariables();
-    var rounds: u32 = 0;
     while (try check.walk(false)) {
-        rounds += 1;
-        if (rounds == 200) return check.fail(0, "the values do not settle");
+        check.rounds += 1;
+        if (check.rounds == 200) return check.fail(0, "the values do not settle");
     }
     _ = try check.walk(true);
 }
@@ -820,7 +828,11 @@ fn join(check: *SlotCheck, label: Index, preds: []const Index) Error!?State {
             const is_same = for (values[1..]) |value| {
                 if (!std.meta.eql(value, values[0])) break false;
             } else values[0].kind != .phi or values[0].inst != at;
-            const value: Value = if (is_same) values[0] else .{ .kind = .phi, .inst = at, .loc = loc };
+            // Nested loops can hand a name around in a circle, where each label in turn has the same value on
+            // all edges and gives up its own name. A new name is always right, so then keep it.
+            const is_new = !is_same or c.widened.contains(.{ at, loc });
+            if (is_new and c.rounds >= widen_round) try c.widened.put(c.arena, .{ at, loc }, {});
+            const value: Value = if (is_new) .{ .kind = .phi, .inst = at, .loc = loc } else values[0];
             try map.put(c.temp(), try c.temp().dupe(Value, values), value);
             return value;
         }
@@ -909,8 +921,34 @@ fn join(check: *SlotCheck, label: Index, preds: []const Index) Error!?State {
         for (computed.address.frame) |reg| if (reg.kind == .phi and reg.inst == label) continue :next;
         try result.computed.append(check.temp(), computed);
     }
+    if (check.rounds >= narrow_round) try check.dropNew(label, &result);
     result.dropComputed();
     return result;
+}
+
+/// Drops what was not there in the last round. A slot can have several names, and whether one more exists at the
+/// start of a loop can depend on whether it was there at the end. It is always right to know less.
+fn dropNew(check: *SlotCheck, label: Index, state: *State) Error!void {
+    const gop = try check.narrowed.getOrPut(check.arena, label);
+    if (gop.found_existing) {
+        const last = gop.value_ptr;
+        inline for (.{ &state.slots, &state.computed }, .{ last.slots.items, last.computed.items }) |list, known| {
+            var len: usize = 0;
+            for (list.items) |item| {
+                for (known) |other| {
+                    if (std.meta.eql(item, other)) break;
+                } else continue;
+                list.items[len] = item;
+                len += 1;
+            }
+            list.shrinkRetainingCapacity(len);
+        }
+    } else gop.value_ptr.* = .{ .regs = undefined, .new_regs = undefined };
+    const last = gop.value_ptr;
+    last.slots.clearRetainingCapacity();
+    try last.slots.appendSlice(check.arena, state.slots.items);
+    last.computed.clearRetainingCapacity();
+    try last.computed.appendSlice(check.arena, state.computed.items);
 }
 
 const Kind = enum { nothing, reads, writes_first, writes_ax_dx, call, anything };

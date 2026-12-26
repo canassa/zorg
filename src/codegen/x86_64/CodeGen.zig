@@ -1203,13 +1203,16 @@ fn generateInner(
         } else try Slots.run(gpa, ip, insts, extra, table, frame_sizes, interface, registers);
     }
 
-    const loop_heads: []const Mir.Inst.Index = if (alignsLoops(bin_file, mod) and
+    const loop_blocks: []const LoopHeads.Block = if (alignsLoops(bin_file, mod) and
         ip.getNav(func.owner_nav).resolved.?.@"align" == .none and
         std.mem.findScalar(Air.Inst.Tag, function.air.instructions.items(.tag), .assembly) == null)
-        try LoopHeads.find(gpa, function.mir_instructions.slice())
+        try LoopHeads.find(gpa, function.mir_instructions.slice(), switch (zcu.comp.debug_relax) {
+            .off, .jumps => .heads,
+            .on, .loops, .verify => .all,
+        })
     else
         &.{};
-    errdefer gpa.free(loop_heads);
+    errdefer gpa.free(loop_blocks);
 
     try function.mir_extra.shrinkToLen(gpa);
     try function.mir_string_bytes.shrinkToLen(gpa);
@@ -1224,7 +1227,7 @@ fn generateInner(
         .table = function.mir_table.toOwnedSliceAssert(),
         .frame_locs = function.frame_locs.toOwnedSlice(),
         .requires_stack_probe = function.requires_stack_probe,
-        .loop_heads = loop_heads,
+        .loop_blocks = loop_blocks,
     };
 }
 

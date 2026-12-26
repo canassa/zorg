@@ -38,6 +38,7 @@ const Cache = std.Build.Cache;
 const c_codegen = @import("codegen/c.zig");
 const libtsan = @import("libs/libtsan.zig");
 const Zir = std.zig.Zir;
+const RelaxMode = @import("codegen/x86_64/Relax.zig").Mode;
 const SlotsMode = @import("codegen/x86_64/Slots.zig").Mode;
 const RegisterStress = @import("RegisterStress.zig");
 const Air = @import("Air.zig");
@@ -188,6 +189,8 @@ debug_inline_stats: bool,
 debug_slots: SlotsMode,
 /// `--debug-slot-registers`
 debug_slot_registers: bool,
+/// `--debug-relax`
+debug_relax: RelaxMode,
 /// `--debug-registers`. Always `null` without debug extensions.
 debug_registers: ?RegisterStress,
 alloc_failure_occurred: bool = false,
@@ -1581,6 +1584,7 @@ pub const CreateOptions = struct {
     debug_inline_stats: bool = false,
     debug_slots: SlotsMode = .on,
     debug_slot_registers: bool = true,
+    debug_relax: RelaxMode = .on,
     debug_registers: ?RegisterStress = null,
     /// Normally when you create a `Compilation`, Zig will automatically build
     /// and link in required dependencies, such as compiler-rt and libc. When
@@ -2159,6 +2163,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .auto_inline = options.auto_inline,
             .debug_slots = options.debug_slots,
             .debug_slot_registers = options.debug_slot_registers,
+            .debug_relax = options.debug_relax,
             .debug_registers = options.debug_registers,
             .debug_inline_stats = options.debug_inline_stats,
             .root_name = root_name,
@@ -2321,6 +2326,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 hash.add(Air.Inline.Override.cacheKey(options.auto_inline));
                 hash.add(options.debug_slots);
                 hash.add(options.debug_slot_registers);
+                hash.add(options.debug_relax);
                 hash.add(RegisterStress.cacheKey(options.debug_registers));
 
                 // Here we put the root source file path name, but *not* with addFile.
@@ -3411,6 +3417,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
         man.hash.add(Air.Inline.Override.cacheKey(comp.auto_inline));
         man.hash.add(comp.debug_slots);
         man.hash.add(comp.debug_slot_registers);
+        man.hash.add(comp.debug_relax);
         man.hash.add(RegisterStress.cacheKey(comp.debug_registers));
     } else {
         cache_helpers.addModule(&man.hash, comp.root_mod);
@@ -7517,6 +7524,7 @@ fn buildOutputFromZig(
         .auto_inline = if (optimize_mode == .debug) comp.auto_inline else null,
         .debug_slots = comp.debug_slots,
         .debug_slot_registers = comp.debug_slot_registers,
+        .debug_relax = comp.debug_relax,
         .debug_registers = comp.debug_registers,
     }) catch |err| switch (err) {
         error.CreateFail => {

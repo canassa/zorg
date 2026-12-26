@@ -15,14 +15,23 @@ prev_di_pc: usize,
 code_offset_mapping: std.ArrayList(u32),
 relocs: std.ArrayList(Reloc),
 table_relocs: std.ArrayList(TableReloc),
-/// The loops of `Mir.loop_heads` that are still to come.
-loop_heads: []const Mir.Inst.Index,
+/// The blocks of `Mir.loop_blocks` that are still to come.
+loop_blocks: []const LoopHeads.Block,
+/// Null if the lengths of jumps and the padding of loops are chosen while the code is emitted.
+late: ?LateOffsets,
+/// Where the code is that the current debug information is about.
+debug_offset: usize = undefined,
 
 pub const Error = Lower.Error || codegen.Error || std.Io.Writer.Error || error{
     EmitFail,
 } || std.posix.MMapError || std.posix.MRemapError || link.File.UpdateDebugInfoError;
 
 pub fn emitMir(emit: *Emit) Error!void {
+    return if (emit.late == null) emit.emitMirInner(false) else emit.emitMirInner(true);
+}
+
+/// `is_late` is whether `late` is used, known at compile time to have no cost for each instruction.
+fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
     const comp = emit.bin_file.comp;
     const gpa = comp.gpa;
     const inst_count = emit.lower.mir.instructions.len;
@@ -30,18 +39,14 @@ pub fn emitMir(emit: *Emit) Error!void {
     emit.relocs.clearRetainingCapacity();
     emit.table_relocs.clearRetainingCapacity();
     var local_index: usize = 0;
-    for (0..inst_count) |mir_i| {
-        const mir_index: Mir.Inst.Index = @intCast(mir_i);
-        if (emit.loop_heads.len > 0 and emit.loop_heads[0] == mir_index) {
-            emit.loop_heads = emit.loop_heads[1..];
-            try emit.alignLoop();
-        }
-        emit.code_offset_mapping.items[mir_index] = @intCast(emit.w.end);
+    var next_index: Mir.Inst.Index = 0;
+    while (try emit.nextInst(is_late, &next_index)) |mir_index| {
         const lowered = try emit.lower.lowerMir(mir_index);
         var lowered_relocs = lowered.relocs;
         lowered_inst: for (lowered.insts, 0..) |lowered_inst, lowered_index| {
             if (lowered_inst.prefix == .directive) {
-                const start_offset: u32 = @intCast(emit.w.end);
+                if (try emit.postpone(is_late, mir_index, .unwind)) continue;
+                const start_offset: u32 = @intCast(emit.debug_offset);
                 switch (emit.debug_output) {
                     inline .dwarf, .dwarf2, .eh_frame => |dwarf| switch (lowered_inst.encoding.mnemonic) {
                         .@".cfi_def_cfa" => try dwarf.genDebugFrame(start_offset, .{ .def_cfa = .{
@@ -93,6 +98,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                 }
                 continue;
             }
+            if (is_late and emit.late.?.is_final) continue;
             var reloc_info_buf: [2]RelocInfo = undefined;
             var reloc_info_index: usize = 0;
             const ip = &emit.pt.zcu.intern_pool;
@@ -464,11 +470,12 @@ pub fn emitMir(emit: *Emit) Error!void {
             };
             const relocs_len = emit.relocs.items.len;
             try emit.encodeInst(lowered_inst, reloc_info);
-            if (emit.relocs.items.len > relocs_len) emit.shortenJump(mir_index);
+            if (emit.relocs.items.len > relocs_len) emit.shortenJump(is_late, mir_index);
         }
         assert(lowered_relocs.len == 0);
 
         if (lowered.insts.len == 0) {
+            if (try emit.postpone(is_late, mir_index, .debug_info)) continue;
             const mir_inst = emit.lower.mir.instructions.get(mir_index);
             assert(mir_inst.tag == .pseudo);
             switch (mir_inst.ops) {
@@ -512,7 +519,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         log.debug("mirDbgEnterBlock (line={d}, col={d})", .{
                             emit.prev_di_loc.line, emit.prev_di_loc.column,
                         });
-                        try dwarf.enterBlock(emit.w.end);
+                        try dwarf.enterBlock(emit.debug_offset);
                     },
                     .eh_frame, .none => {},
                 },
@@ -521,7 +528,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         log.debug("mirDbgLeaveBlock (line={d}, col={d})", .{
                             emit.prev_di_loc.line, emit.prev_di_loc.column,
                         });
-                        try dwarf.leaveBlock(emit.w.end);
+                        try dwarf.leaveBlock(emit.debug_offset);
                     },
                     .eh_frame, .none => {},
                 },
@@ -530,7 +537,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         log.debug("mirDbgEnterInline (line={d}, col={d})", .{
                             emit.prev_di_loc.line, emit.prev_di_loc.column,
                         });
-                        try dwarf.enterInlineFunc(mir_inst.data.ip_index, emit.w.end, emit.prev_di_loc.line, emit.prev_di_loc.column);
+                        try dwarf.enterInlineFunc(mir_inst.data.ip_index, emit.debug_offset, emit.prev_di_loc.line, emit.prev_di_loc.column);
                     },
                     .eh_frame, .none => {},
                 },
@@ -539,7 +546,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                         log.debug("mirDbgLeaveInline (line={d}, col={d})", .{
                             emit.prev_di_loc.line, emit.prev_di_loc.column,
                         });
-                        try dwarf.leaveInlineFunc(mir_inst.data.ip_index, emit.w.end);
+                        try dwarf.leaveInlineFunc(mir_inst.data.ip_index, emit.debug_offset);
                     },
                     .eh_frame, .none => {},
                 },
@@ -692,11 +699,8 @@ pub fn emitMir(emit: *Emit) Error!void {
             }
         }
     }
-    // A label can follow the last MIR instruction, including a branch to an
-    // unreachable block that emits no instructions.
-    emit.code_offset_mapping.items[inst_count] = @intCast(emit.w.end);
     for (emit.relocs.items) |reloc| {
-        const target = emit.code_offset_mapping.items[reloc.target];
+        const target = if (is_late) reloc.target_code else emit.code_offset_mapping.items[reloc.target];
         const disp = @as(i64, @intCast(target)) - @as(i64, @intCast(reloc.inst_offset + reloc.inst_length)) + reloc.target_offset;
         const inst_bytes = emit.w.buffered()[reloc.inst_offset..][0..reloc.inst_length];
         switch (reloc.source_length) {
@@ -709,6 +713,7 @@ pub fn emitMir(emit: *Emit) Error!void {
             ),
         }
     }
+    if (is_late) try emit.late.?.check(emit);
     if (emit.lower.mir.table.len > 0) {
         const ptr_size = @divExact(emit.lower.target.ptrBitWidth(), 8);
         var table_offset = std.mem.alignForward(u32, @intCast(emit.w.end), ptr_size);
@@ -725,7 +730,7 @@ pub fn emitMir(emit: *Emit) Error!void {
             }
             try emit.w.splatByteAll(0, table_offset - emit.w.end);
             for (emit.lower.mir.table) |entry|
-                try emit.w.writeInt(i64, @as(i64, emit.code_offset_mapping.items[entry]) - table_offset, .little);
+                try emit.w.writeInt(i64, @as(i64, emit.finalOffset(entry)) - table_offset, .little);
         } else if (emit.bin_file.cast(.elf)) |elf_file| {
             const zo = elf_file.zigObjectPtr().?;
             const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;
@@ -739,7 +744,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                 try atom.addReloc(gpa, .{
                     .r_offset = table_offset,
                     .r_info = @as(u64, @backingInt(emit.atom_id)) << 32 | @backingInt(std.elf.R_X86_64.@"64"),
-                    .r_addend = emit.code_offset_mapping.items[entry],
+                    .r_addend = emit.finalOffset(entry),
                 }, zo);
                 table_offset += ptr_size;
             }
@@ -757,7 +762,7 @@ pub fn emitMir(emit: *Emit) Error!void {
                     emit.atom_id,
                     table_offset,
                     elf.symbolForAtom(emit.atom_id),
-                    emit.code_offset_mapping.items[entry],
+                    emit.finalOffset(entry),
                     .{ .X86_64 = .@"64" },
                 );
                 table_offset += ptr_size;
@@ -767,15 +772,52 @@ pub fn emitMir(emit: *Emit) Error!void {
     }
 }
 
+/// The next instruction to emit. After the last one, those come once more that need the final offsets.
+inline fn nextInst(emit: *Emit, comptime is_late: bool, next: *Mir.Inst.Index) Error!?Mir.Inst.Index {
+    const index = next.*;
+    const offsets = emit.code_offset_mapping.items;
+    if (index < offsets.len) {
+        if (!is_late and emit.loop_blocks.len > 0 and emit.loop_blocks[0].start == index) {
+            emit.loop_blocks = emit.loop_blocks[1..];
+            try emit.alignLoop();
+        }
+        // A label can follow the last MIR instruction, including a branch to an
+        // unreachable block that emits no instructions.
+        offsets[index] = @intCast(emit.w.end);
+        next.* = index + 1;
+        if (index + 1 < offsets.len) return index;
+    }
+    return if (is_late) emit.late.?.nextInst(emit) else null;
+}
+
+/// Whether an instruction for a debugger or for unwinding has to wait for its final offset. If not, sets
+/// `debug_offset`.
+inline fn postpone(
+    emit: *Emit,
+    comptime is_late: bool,
+    mir_index: Mir.Inst.Index,
+    kind: LateOffsets.Record.Kind,
+) Error!bool {
+    emit.debug_offset = emit.w.end;
+    return if (is_late) emit.late.?.postpone(emit, mir_index, kind) else false;
+}
+
+/// Where the code for an instruction is, once all code is emitted.
+fn finalOffset(emit: *const Emit, inst: Mir.Inst.Index) u32 {
+    const offset = emit.code_offset_mapping.items[inst];
+    return if (emit.late) |*late| late.at(offset) else offset;
+}
+
 pub fn deinit(emit: *Emit) void {
     const gpa = emit.bin_file.comp.gpa;
+    if (emit.late) |*late| late.deinit(gpa);
     emit.code_offset_mapping.deinit(gpa);
     emit.relocs.deinit(gpa);
     emit.table_relocs.deinit(gpa);
     emit.* = undefined;
 }
 
-const RelocInfo = struct {
+pub const RelocInfo = struct {
     op_index: Lower.InstOpIndex,
     off: i32 = 0,
     target: Target,
@@ -842,6 +884,19 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
             .source_offset = end_offset - 4,
             .target_offset = reloc.off,
         }),
+        else => if (emit.late) |*late|
+            try late.relocs.append(gpa, .{ .end = end_offset, .info = reloc })
+        else
+            try emit.addReloc(end_offset, &reloc),
+    };
+}
+
+/// Tells the linker about the address in the last four bytes of the instruction that ends at `end_offset`.
+pub inline fn addReloc(emit: *Emit, end_offset: u32, reloc: *const RelocInfo) Error!void {
+    const comp = emit.bin_file.comp;
+    const gpa = comp.gpa;
+    switch (reloc.target) {
+        .inst, .table => unreachable,
         .symbol => |target| if (emit.bin_file.cast(.elf)) |elf_file| {
             const zo = elf_file.zigObjectPtr().?;
             const atom = zo.symbol(@backingInt(emit.atom_id)).atom(elf_file).?;
@@ -991,7 +1046,7 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
         ) else return emit.fail("TODO implement {s} reloc for {s}", .{
             @tagName(reloc.target), @tagName(emit.bin_file.tag),
         }),
-    };
+    }
 }
 
 /// Several instructions replace this one, or one that only has the same register. They know nothing about an index
@@ -1072,29 +1127,12 @@ fn encodeExternTls(emit: *Emit, lowered_inst: Instruction, off: i32, symbol: lin
 }
 
 fn alignLoop(emit: *Emit) std.Io.Writer.Error!void {
-    // One long instruction takes less time than many short ones.
-    const nops: [9][]const u8 = .{
-        "\x90",
-        "\x66\x90",
-        "\x0f\x1f\x00",
-        "\x0f\x1f\x40\x00",
-        "\x0f\x1f\x44\x00\x00",
-        "\x66\x0f\x1f\x44\x00\x00",
-        "\x0f\x1f\x80\x00\x00\x00\x00",
-        "\x0f\x1f\x84\x00\x00\x00\x00\x00",
-        "\x66\x0f\x1f\x84\x00\x00\x00\x00\x00",
-    };
-    var padding: usize = @intCast(LoopHeads.alignment.forward(emit.w.end) - emit.w.end);
-    while (padding > 0) {
-        const nop = nops[@min(padding, nops.len) - 1];
-        try emit.w.writeAll(nop);
-        padding -= nop.len;
-    }
+    try Relax.writePadding(emit.w, @intCast(LoopHeads.alignment.forward(emit.w.end) - emit.w.end));
 }
 
 /// Encodes the jump that was just emitted for `mir_index` with a one byte offset if that is sure to
-/// reach its target.
-fn shortenJump(emit: *Emit, mir_index: Mir.Inst.Index) void {
+/// reach its target. `Relax` does better when all code is known.
+fn shortenJump(emit: *Emit, comptime is_late: bool, mir_index: Mir.Inst.Index) void {
     const reloc = &emit.relocs.items[emit.relocs.items.len - 1];
     const inst_bytes = emit.w.buffered()[reloc.inst_offset..];
     const short_opcode = switch (inst_bytes[0]) {
@@ -1103,15 +1141,12 @@ fn shortenJump(emit: *Emit, mir_index: Mir.Inst.Index) void {
         else => return,
     };
     const short_length = 2;
-    if (reloc.target > mir_index) {
-        var distance = JumpDistance.max(&emit.lower.mir, mir_index, reloc.target);
-        for (emit.loop_heads) |head| {
-            if (head > reloc.target or distance > std.math.maxInt(i8)) break;
-            distance += LoopHeads.max_padding;
-        }
-        if (distance > std.math.maxInt(i8)) return;
-    } else if (reloc.inst_offset + short_length - emit.code_offset_mapping.items[reloc.target] >
-        -std.math.minInt(i8)) return;
+    if (is_late) {
+        // Leaves the jump as it is, but remembers what would happen without `Relax`.
+        if (emit.late.?.mode == .loops) reloc.stays_long = !emit.isSureToReach(reloc, mir_index, short_length);
+        return;
+    }
+    if (!emit.isSureToReach(reloc, mir_index, short_length)) return;
     assert(reloc.target_offset == 0);
     inst_bytes[0] = short_opcode;
     emit.w.undo(inst_bytes.len - short_length);
@@ -1120,7 +1155,19 @@ fn shortenJump(emit: *Emit, mir_index: Mir.Inst.Index) void {
     reloc.source_length = 1;
 }
 
-fn fail(emit: *Emit, comptime format: []const u8, args: anytype) Error {
+inline fn isSureToReach(emit: *Emit, reloc: *const Reloc, mir_index: Mir.Inst.Index, short_length: u32) bool {
+    if (reloc.target > mir_index) {
+        var distance = JumpDistance.max(&emit.lower.mir, mir_index, reloc.target);
+        for (emit.loop_blocks) |block| {
+            if (block.start > reloc.target or distance > std.math.maxInt(i8)) break;
+            if (block.is_head and block.start > mir_index) distance += LoopHeads.max_padding;
+        }
+        return distance <= std.math.maxInt(i8);
+    }
+    return reloc.inst_offset + short_length - emit.code_offset_mapping.items[reloc.target] <= -std.math.minInt(i8);
+}
+
+pub fn fail(emit: *Emit, comptime format: []const u8, args: anytype) Error {
     return switch (emit.lower.fail(format, args)) {
         error.LowerFail => error.EmitFail,
         else => |e| e,
@@ -1140,6 +1187,10 @@ const Reloc = struct {
     target: Mir.Inst.Index,
     /// Offset from the target.
     target_offset: i32,
+    /// For a jump with an offset of four bytes, see `Relax.Jump.stays_long`.
+    stays_long: bool = false,
+    /// Where the target is, only set by `LateOffsets`.
+    target_code: u32 = undefined,
 };
 
 const TableReloc = struct {
@@ -1160,13 +1211,13 @@ fn dbgAdvanceLineAndPc(emit: *Emit, loc: Loc) Error!void {
     switch (emit.debug_output) {
         inline .dwarf, .dwarf2 => |dwarf| {
             const delta_line = @as(i33, loc.line) - @as(i33, emit.prev_di_loc.line);
-            const delta_pc: usize = emit.w.end - emit.prev_di_pc;
+            const delta_pc: usize = emit.debug_offset - emit.prev_di_pc;
             log.debug("  (advance pc={d} and line={d})", .{ delta_pc, delta_line });
             if (loc.is_stmt) |is_stmt| if (is_stmt != emit.prev_di_loc.is_stmt) try dwarf.negateStmt();
             if (loc.column != emit.prev_di_loc.column) try dwarf.setColumn(loc.column);
             try dwarf.advanceLineAndPc(delta_line, delta_pc, loc.end);
             emit.prev_di_loc = loc;
-            emit.prev_di_pc = emit.w.end;
+            emit.prev_di_pc = emit.debug_offset;
         },
         .eh_frame, .none => {},
     }
@@ -1183,9 +1234,11 @@ const link = @import("../../link.zig");
 const JumpDistance = @import("JumpDistance.zig");
 const JumpTable = @import("JumpTable.zig");
 const log = std.log.scoped(.emit);
+const LateOffsets = @import("LateOffsets.zig");
 const LoopHeads = @import("LoopHeads.zig");
 const Lower = @import("Lower.zig");
 const Mir = @import("Mir.zig");
+const Relax = @import("Relax.zig");
 const std = @import("std");
 const Type = @import("../../Type.zig");
 const Zcu = @import("../../Zcu.zig");

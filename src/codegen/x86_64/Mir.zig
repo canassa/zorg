@@ -18,7 +18,7 @@ frame_locs: std.MultiArrayList(FrameLoc).Slice,
 /// Whether the prologue probes the stack during alignment or allocation.
 requires_stack_probe: bool = false,
 /// See `LoopHeads`. Empty if this function does not align its loops.
-loop_heads: []const Inst.Index = &.{},
+loop_blocks: []const LoopHeads.Block = &.{},
 
 pub const Inst = struct {
     tag: Tag,
@@ -1967,7 +1967,7 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     gpa.free(mir.locals);
     gpa.free(mir.table);
     gpa.free(mir.memoized_encodings);
-    gpa.free(mir.loop_heads);
+    gpa.free(mir.loop_blocks);
     mir.frame_locs.deinit(gpa);
     mir.* = undefined;
 }
@@ -2017,7 +2017,8 @@ pub fn emit(
         .code_offset_mapping = .empty,
         .relocs = .empty,
         .table_relocs = .empty,
-        .loop_heads = mir.loop_heads,
+        .loop_blocks = mir.loop_blocks,
+        .late = .init(comp.debug_relax, mod.optimize_mode),
     };
     defer em.deinit();
     em.emitMir() catch |err| switch (err) {
@@ -2062,7 +2063,8 @@ pub fn emitLazy(
         .code_offset_mapping = .empty,
         .relocs = .empty,
         .table_relocs = .empty,
-        .loop_heads = &.{},
+        .loop_blocks = &.{},
+        .late = .init(comp.debug_relax, mod.optimize_mode),
     };
     defer em.deinit();
     em.emitMir() catch |err| switch (err) {
@@ -2131,6 +2133,7 @@ const InternPool = @import("../../InternPool.zig");
 const Mir = @This();
 const Register = bits.Register;
 const Emit = @import("Emit.zig");
+const LoopHeads = @import("LoopHeads.zig");
 const codegen = @import("../../codegen.zig");
 const link = @import("../../link.zig");
 const Zcu = @import("../../Zcu.zig");

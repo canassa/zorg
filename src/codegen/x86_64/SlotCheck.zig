@@ -575,6 +575,19 @@ const State = struct {
         }
     }
 
+    /// The low `size` bytes of `old` were stored, and `new` has the same ones in the new code.
+    fn nameStored(state: *State, old: u4, new: u4, size: u8) void {
+        const source = state.regs[old];
+        const reg = &state.new_regs[new];
+        if (source.whole.kind == .unknown or source.common(reg.*) >= size) return;
+        reg.value = source.whole;
+        reg.size = size;
+        if (reg.zero_from < size) {
+            reg.zero_from = 8;
+            reg.zero_to = 8;
+        }
+    }
+
     fn addSlot(state: *State, gpa: Allocator, slot: Slot) Allocator.Error!void {
         for (state.slots.items) |old| {
             if (std.meta.eql(old, slot)) return;
@@ -1284,14 +1297,28 @@ fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!
                 try check.stepOtherResult(index, state, old, new, code_before.offsetOf(i, 1));
                 continue;
             }
+            const stored = check.storedBytes(state, old, new);
             try check.step(index, state, old, code_before.offsetOf(i, 1));
             stepNew(state, new, check.writtenByCall(index));
+            // `step` named the slot like the register of the old code.
+            if (stored > 0) state.nameStored(regId(old.ops[1]).?, regId(new.ops[1]).?, stored);
         }
     }
     if (verify) for (0..16) |id| {
         if (check.variables & @as(u16, 1) << @intCast(id) != 0 and state.sameBytes(@intCast(id), @intCast(id)) < 8)
             return check.fail(index, "a register with a variable has another value");
     };
+}
+
+/// How many bytes both store from registers to the same slot, if those bytes are the same. Otherwise 0.
+fn storedBytes(check: *const SlotCheck, state: *const State, old: Instruction, new: Instruction) u8 {
+    if (old.encoding.mnemonic != .mov or new.encoding.mnemonic != .mov) return 0;
+    const mem = check.slotOf(old.ops[0]) orelse return 0;
+    if (!std.meta.eql(@as(?Mem, mem), check.slotOf(new.ops[0]))) return 0;
+    if (mem.size == 0 or mem.size > 8 or check.addressed.contains(mem.frame)) return 0;
+    for ([_]Operand{ old.ops[1], new.ops[1] }) |op| if (op != .reg or op.reg.class() != .general_purpose) return 0;
+    if (state.sameBytes(regId(old.ops[1]).?, regId(new.ops[1]).?) < mem.size) return 0;
+    return @intCast(mem.size);
 }
 
 /// Whether a load of a few bytes became one that also extends them, maybe into another register.
@@ -1670,6 +1697,22 @@ fn verifyMem(check: *SlotCheck, index: Index, state: *const State, old_op: Opera
     if (state.addressOf(&state.regs, old, old_off)) |old_address| if (state.addressOf(&state.new_regs, new, new_off)) |new_address| {
         if (std.meta.eql(old_address, new_address)) return;
     };
+    if (old_sib.scale_index.scale != 0 and old_sib.scale_index.scale == new_sib.scale_index.scale) {
+        // An index can have no name in common while the base comes from another instruction.
+        const old_id = regId(.{ .reg = old_sib.scale_index.index });
+        const new_id = regId(.{ .reg = new_sib.scale_index.index });
+        if (old_id != null and new_id != null and old_sib.scale_index.index.size() == new_sib.scale_index.index.size() and
+            state.sameBytes(old_id.?, new_id.?) == 8)
+        {
+            var old_rest = old;
+            var new_rest = new;
+            old_rest.sib.scale_index.scale = 0;
+            new_rest.sib.scale_index.scale = 0;
+            if (state.addressOf(&state.regs, old_rest, old_off)) |old_address| if (state.addressOf(&state.new_regs, new_rest, new_off)) |new_address| {
+                if (std.meta.eql(old_address, new_address)) return;
+            };
+        }
+    }
     // The registers can have no name in common and still be the same.
     if (old_sib.disp != new_sib.disp or old_off != new_off or old_sib.scale_index.scale != new_sib.scale_index.scale or
         std.meta.activeTag(old_sib.base) != std.meta.activeTag(new_sib.base)) return check.fail(index, "another address");
@@ -2357,6 +2400,80 @@ test "a slot that is a copy as a whole on one path and in parts on the other" {
         const result = Test.check(
             &(head ++ [_]Test.Line{.{ .load = .{ .cl, at(copy, offset, .byte) } }} ++ end),
             &(head ++ [_]Test.Line{.{ .load = .{ .cl, at(slot, 8 + offset, .byte) } }} ++ end),
+        );
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "an index in another register with an address that is part of the instruction" {
+    const at = Test.at;
+    const rbx: bits.Memory.Base = .{ .reg = .rbx };
+    const slot: bits.Memory.Base = .{ .frame = Test.slot };
+    const symbol: bits.Memory.Base = .{ .uav = .{ .val = @fromBackingInt(500), .orig_ty = @fromBackingInt(501) } };
+    const number = at(slot, 8, .dword);
+    const Case = struct { []const u8, bool, Register, Test.Line, bits.Memory };
+    for ([_]Case{
+        .{ "the same index", true, .ecx, .dead, Test.indexed(symbol, 0, .rcx, .@"4") },
+        .{ "an index with other bytes above those of the slot", false, .rcx, .dead, Test.indexed(symbol, 0, .rcx, .@"4") },
+        .{ "another scale", false, .ecx, .dead, Test.indexed(symbol, 0, .rcx, .@"8") },
+        .{ "another distance", false, .ecx, .dead, Test.indexed(symbol, 8, .rcx, .@"4") },
+        .{ "another register", false, .ecx, .dead, Test.indexed(symbol, 0, .rsi, .@"4") },
+        .{ "another base", false, .ecx, .dead, Test.indexed(rbx, 0, .rcx, .@"4") },
+        .{ "a byte of the index changes", false, .ecx, .{ .number = .{ .mov, .cl, 1 } }, Test.indexed(symbol, 0, .rcx, .@"4") },
+        .{ "the slot changes", false, .ecx, .{ .store = .{ number, .esi } }, Test.indexed(symbol, 0, .rcx, .@"4") },
+    }) |case| {
+        const name, const is_right, const loaded, const between, const address = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const head = [_]Test.Line{
+            .{ .load = .{ loaded, at(rbx, 0, if (loaded == .rcx) .qword else .dword) } },
+            .{ .store = .{ number, .ecx } },
+            .{ .jump = .{ ._z, 5 } },
+            .{ .load = .{ loaded, at(rbx, 8, if (loaded == .rcx) .qword else .dword) } },
+            .{ .store = .{ number, .ecx } },
+            // 5: The register and the slot get names of their own here.
+            between,
+        };
+        const result = Test.check(
+            &(head ++ [_]Test.Line{ .{ .load = .{ .edx, number } }, .{ .lea = .{ .rdi, at(symbol, 0, .qword) } }, .{ .load = .{ .rax, Test.indexed(.{ .reg = .rdi }, 0, .rdx, .@"4") } }, .ret }),
+            &(head ++ [_]Test.Line{ .dead, .dead, .{ .load = .{ .rax, address } }, .ret }),
+        );
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "a register that was stored has the bytes of the slot" {
+    const at = Test.at;
+    const rbx: bits.Memory.Base = .{ .reg = .rbx };
+    const slot: bits.Memory.Base = .{ .frame = Test.slot };
+    const word = at(slot, 8, .word);
+    const Case = struct { []const u8, bool, Register, Test.Line, Test.Line, Test.Line };
+    const load: Test.Line = .{ .load = .{ .ax, word } };
+    for ([_]Case{
+        .{ "the same bytes", true, .cx, .dead, load, .{ .move = .{ .ax, .cx } } },
+        .{ "another register", false, .cx, .dead, load, .{ .move = .{ .ax, .dx } } },
+        .{ "more bytes than the store has", false, .cx, .dead, .{ .load = .{ .eax, at(slot, 8, .dword) } }, .{ .move = .{ .eax, .ecx } } },
+        .{ "other bytes of the slot", false, .cx, .dead, .{ .load = .{ .ax, at(slot, 10, .word) } }, .{ .move = .{ .ax, .cx } } },
+        .{ "the register changes after the store", false, .cx, .{ .number = .{ .mov, .cl, 1 } }, load, .{ .move = .{ .ax, .cx } } },
+        .{ "the slot changes after the store", false, .cx, .{ .store = .{ at(slot, 9, .byte), .dl } }, load, .{ .move = .{ .ax, .cx } } },
+        .{ "all bytes of the register", false, .cx, .dead, .{ .store = .{ at(rbx, 0, .dword), .ecx } }, .{ .store = .{ at(rbx, 0, .dword), .ecx } } },
+        .{ "a store of another register", false, .dx, .dead, load, .{ .move = .{ .ax, .cx } } },
+    }) |case| {
+        const name, const is_right, const stored, const between, const old, const new = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const paths = [_]Test.Line{
+            .{ .jump = .{ ._z, 6 } },
+            // The first byte has another name than the second one on this path.
+            .{ .load = .{ .cx, at(rbx, 8, .word) } },
+            .{ .load = .{ .cl, at(slot, 20, .byte) } },
+            .{ .jump = .{ ._mp, 7 } },
+            // 6
+            .{ .load = .{ .cx, at(rbx, 16, .word) } },
+        };
+        const first: Test.Line = .{ .store = .{ at(slot, 20, .byte), .dl } };
+        // Only the old code writes the other bytes of the register.
+        const result = Test.check(
+            &([_]Test.Line{ first, .{ .number = .{ .mov, .ecx, 7 } } } ++ paths ++ [_]Test.Line{ .{ .store = .{ word, .cx } }, between, old, .ret }),
+            &([_]Test.Line{ first, .dead } ++ paths ++ [_]Test.Line{ .{ .store = .{ word, stored } }, between, new, .ret }),
         );
         if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
     }

@@ -33,6 +33,8 @@ widened: std.array_hash_map.Auto(struct { Index, Loc }, void) = .empty,
 narrowed: std.array_hash_map.Auto(Index, State) = .empty,
 /// The jumps to each label.
 preds: std.array_hash_map.Auto(Index, std.ArrayList(Index)) = .empty,
+/// Where the tables start that instructions use, in bytes.
+table_starts: std.ArrayList(u32) = .empty,
 /// What the new instructions do with slots, in order.
 uses: std.ArrayList(Use) = .empty,
 /// The first of `uses` for each instruction and for the end.
@@ -144,6 +146,14 @@ const Reg = struct {
             }
         }
         return most;
+    }
+
+    /// The name of the bytes with a source and zeros above them, if those are the low `size` bytes. `State.copied`
+    /// gives it to the whole register where all other bytes are zero.
+    fn withZeros(reg: Reg, size: u8) ?Value {
+        if (reg.size == 0 or reg.zero_from != reg.size or reg.zero_to < size) return null;
+        if (reg.value.lastExtension()) |last| if (last.fill == .zero) return null;
+        return reg.value.extend(.{ .size = @intCast(reg.size), .fill = .zero });
     }
 
     /// Whether the name and the zeros say everything about the low `size` bytes.
@@ -467,7 +477,7 @@ const State = struct {
 
     /// The low `size` bytes of `source` with copies of the sign above them. `null` if there is no name for that.
     fn signExtended(source: Reg, size: u8, dest_size: u8) ?Reg {
-        const value = if (source.size >= size) source.value else source.whole;
+        const value = if (source.size >= size) source.value else source.withZeros(size) orelse source.whole;
         const whole = value.extend(.{ .size = @intCast(size), .fill = switch (dest_size) {
             4 => .sign_to_4,
             8 => .sign_to_8,
@@ -712,15 +722,39 @@ fn findAddressed(check: *SlotCheck) Error!void {
 
 fn findPreds(check: *SlotCheck) Error!void {
     const insts = check.before.instructions;
-    var tables: std.ArrayList(Index) = .empty;
+    for (insts.items(.ops), insts.items(.data)) |op, data| {
+        const start = tableOffset(check.before, op, data) orelse continue;
+        if (check.isTableStart(start)) try check.table_starts.append(check.arena, start);
+    }
     for (insts.items(.tag), insts.items(.ops), insts.items(.data), 0..) |tag, op, data, index| {
         if (jumpTarget(tag, op, data)) |label| try check.addPred(label, @intCast(index));
-        if (Slots.memoryPayload(op, data)) |payload| {
-            if (Slots.memory(check.before.extra, payload).info.base == .table) try tables.append(check.arena, @intCast(index));
-        }
+        for (check.tableLabels(@intCast(index))) |label| try check.addPred(label, @intCast(index));
     }
-    // Any use of a jump table can lead to all of its labels.
-    for (check.before.table) |label| for (tables.items) |index| try check.addPred(label, index);
+}
+
+fn tableOffset(mir: Mir, op: Mir.Inst.Ops, data: Mir.Inst.Data) ?u32 {
+    const mem = Slots.memory(mir.extra, Slots.memoryPayload(op, data) orelse return null);
+    return if (mem.info.base == .table) mem.off else null;
+}
+
+fn isTableStart(check: *const SlotCheck, offset: u32) bool {
+    const entry_size = @divExact(check.lower_before.target.ptrBitWidth(), 8);
+    return offset % entry_size == 0 and offset < check.before.table.len * entry_size;
+}
+
+/// All labels that the old instruction can lead to through a table: from the offset that it has, up to where
+/// another instruction says that a table starts. All of the function if it has a strange offset.
+fn tableLabels(check: *const SlotCheck, index: Index) []const Index {
+    const insts = check.before.instructions;
+    const table = check.before.table;
+    const start = tableOffset(check.before, insts.items(.ops)[index], insts.items(.data)[index]) orelse return &.{};
+    if (!check.isTableStart(start)) return table;
+    const entry_size = @divExact(check.lower_before.target.ptrBitWidth(), 8);
+    var labels = table[start / entry_size ..];
+    for (check.table_starts.items) |other| {
+        if (other > start) labels = labels[0..@min(labels.len, (other - start) / entry_size)];
+    }
+    return labels;
 }
 
 fn addPred(check: *SlotCheck, label: Index, from: Index) Error!void {
@@ -761,13 +795,7 @@ fn walk(check: *SlotCheck, verify: bool) Error!bool {
         const op = check.before.instructions.items(.ops)[index];
         const tag = check.before.instructions.items(.tag)[index];
         const data = check.before.instructions.items(.data)[index];
-        const uses_table = if (Slots.memoryPayload(op, data)) |payload|
-            Slots.memory(check.before.extra, payload).info.base == .table
-        else
-            false;
-        if (uses_table) {
-            for (check.before.table) |label| changed = try check.setEdge(.{ .from = index, .to = label }, state.?) or changed;
-        }
+        for (check.tableLabels(index)) |label| changed = try check.setEdge(.{ .from = index, .to = label }, state.?) or changed;
         if (jumpTarget(tag, op, data)) |label| changed = try check.setEdge(.{ .from = index, .to = label }, state.?) or changed;
         switch (tag) {
             .ret, .ud => state = null,
@@ -1682,9 +1710,8 @@ fn verifyDeadStore(check: *SlotCheck, start: Index, mem: Mem) Error!void {
             } else false;
             if (is_overwritten) break;
             if (jumpTarget(tag, op, data)) |label| try todo.append(check.temp(), label);
-            if (Slots.memoryPayload(op, data)) |payload| {
-                if (Slots.memory(check.after.extra, payload).info.base == .table) try todo.appendSlice(check.temp(), check.after.table);
-            }
+            // The table is the same as before.
+            try todo.appendSlice(check.temp(), check.tableLabels(index));
             if (tag == .ret or tag == .ud or tag == .j and (op != .inst or data.inst.fixes == ._mp)) break;
         }
     }
@@ -1801,6 +1828,10 @@ const Test = struct {
         pop: Register,
         /// Goes to this line if a flag is set, or always.
         jump: struct { Mir.Inst.Fixes, Index },
+        /// Goes to where an entry of the table says.
+        table_jump: bits.Memory,
+        /// The same with distances, whose address needs this register.
+        distance_jump: struct { Register, bits.Memory },
         call,
         variable: Register,
         dead,
@@ -1840,6 +1871,8 @@ const Test = struct {
             .push => |reg| .{ .tag = .push, .ops = .r, .data = .{ .r = .{ .r1 = reg } } },
             .pop => |reg| .{ .tag = .pop, .ops = .r, .data = .{ .r = .{ .r1 = reg } } },
             .jump => |x| .{ .tag = .j, .ops = .inst, .data = .{ .inst = .{ .fixes = x[0], .inst = x[1] } } },
+            .table_jump => |mem| .{ .tag = .j, .ops = .m, .data = .{ .x = .{ .fixes = ._mp, .payload = try code.add(mem) } } },
+            .distance_jump => |x| .{ .tag = .j, .ops = .rm, .data = .{ .rx = .{ .fixes = ._mp, .r1 = x[0], .payload = try code.add(x[1]) } } },
             .call => .{ .tag = .call, .ops = .r, .data = .{ .r = .{ .r1 = .r12 } } },
             .variable => |reg| .{ .tag = .pseudo, .ops = .pseudo_dbg_var_ro, .data = .{ .ro = .{ .reg = reg, .off = 0 } } },
             .dead => .{ .tag = .pseudo, .ops = .pseudo_dead_none, .data = .{ .none = .{} } },
@@ -1871,13 +1904,13 @@ const Test = struct {
         code.extra.deinit(gpa);
     }
 
-    fn mir(code: *const Test) Mir {
+    fn mir(code: *const Test, table: []const Index) Mir {
         return .{
             .instructions = code.insts.slice(),
             .extra = code.extra.items,
             .string_bytes = &.{},
             .locals = &.{},
-            .table = &.{},
+            .table = table,
             .frame_locs = .empty,
         };
     }
@@ -1952,6 +1985,10 @@ const Test = struct {
     }
 
     fn check(before: []const Line, after: []const Line) !void {
+        return checkTables(&.{}, before, after);
+    }
+
+    fn checkTables(table: []const Index, before: []const Line, after: []const Line) !void {
         var old: Test = try .init(before);
         defer old.deinit();
         var new: Test = try .init(after);
@@ -1959,7 +1996,7 @@ const Test = struct {
         const calls = try callsOf(before);
         defer gpa.free(calls);
         // Only thread-local variables need the `InternPool`, and there are none here.
-        try run(gpa, undefined, &encoder.test_target, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto }, old.mir(), new.mir());
+        try run(gpa, undefined, &encoder.test_target, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto }, old.mir(table), new.mir(table));
     }
 };
 
@@ -2109,6 +2146,29 @@ test "a load that extends its result instead of an instruction behind it" {
         errdefer std.debug.print("{s}\n", .{name});
         if (is_right) try Test.check(before, after) else try std.testing.expectError(error.SlotCheckFailed, Test.check(before, after));
     }
+}
+
+test "a load of a byte with zeros above it that extends the sign of both" {
+    const at = Test.at;
+    const rbx: bits.Memory.Base = .{ .reg = .rbx };
+    const slot: bits.Memory.Base = .{ .frame = Test.slot };
+    const fill = [_]Test.Line{
+        .{ .load = .{ .cl, at(rbx, 8, .byte) } },
+        .{ .extend = .{ .movzx, .ecx, .cl } },
+        .{ .store = .{ at(slot, 8, .word), .cx } },
+        // Now only the slot has it.
+        .{ .number = .{ .mov, .ecx, 1 } },
+    };
+    const load: Test.Line = .{ .load = .{ .ax, at(slot, 8, .word) } };
+    const zeros: Test.Line = .{ .extend = .{ .movzx, .eax, .ax } };
+    const sign: Test.Line = .{ .extend = .{ .movsx, .eax, .ax } };
+    const before = fill ++ [_]Test.Line{ load, zeros, sign, .ret };
+    try Test.check(&before, &(fill ++ [_]Test.Line{ .{ .load_extended = .{ .movsx, .eax, at(slot, 8, .word) } }, .dead, .dead, .ret }));
+    // The sign of the byte is another number.
+    for ([_]Test.Line{
+        .{ .load_extended = .{ .movsx, .eax, at(slot, 8, .byte) } },
+        .{ .load_extended = .{ .movsx, .rax, at(slot, 8, .byte) } },
+    }) |other| try std.testing.expectError(error.SlotCheckFailed, Test.check(&before, &(fill ++ [_]Test.Line{ other, .dead, .dead, .ret })));
 }
 
 test "loads are merged with extensions if nothing else reads them" {
@@ -2560,4 +2620,72 @@ test "copies go away if what they copy can be computed in place" {
         failed += 1;
     }
     try std.testing.expectEqual(0, failed);
+}
+
+/// Two switches: one jumps to lines that read rcx, the other one to lines that read rdx.
+const jump_tables = struct {
+    const Line = Test.Line;
+    const ecx: Line = .{ .number = .{ .mov, .ecx, 1 } };
+    const edx: Line = .{ .number = .{ .mov, .edx, 2 } };
+    const targets = [_]Line{
+        // 5
+        .{ .move = .{ .rax, .rcx } },
+        .ret,
+        // 7
+        .{ .move = .{ .rax, .rdx } },
+        .ret,
+        // 9
+        .{ .number = .{ .mov, .eax, 3 } },
+        .ret,
+    };
+    const reads_rcx = [_]Index{ 5, 9, 5 };
+    const reads_rdx = [_]Index{ 9, 7 };
+    const both = reads_rcx ++ reads_rdx;
+
+    fn entry(disp: i32) bits.Memory {
+        return Test.indexed(.table, disp, .rsi, .@"8");
+    }
+
+    fn code(first: Line, first_jump: Line, second: Line, second_jump: Line) [11]Line {
+        return [_]Line{ .{ .jump = .{ ._z, 3 } }, first, first_jump, second, second_jump } ++ targets;
+    }
+
+    const to_rcx: Line = .{ .table_jump = entry(0) };
+    const to_rdx: Line = .{ .table_jump = entry(3 * 8) };
+
+    /// The tables, the code before and after, and whether that is right.
+    const Case = struct { []const u8, []const Index, [11]Line, [11]Line, bool };
+    const list = [_]Case{
+        .{ "only the other table needs it", &both, code(edx, to_rcx, ecx, to_rdx), code(.dead, to_rcx, .dead, to_rdx), true },
+        .{ "the tables in another order", &(reads_rdx ++ reads_rcx), code(edx, .{ .table_jump = entry(2 * 8) }, ecx, .{ .table_jump = entry(0) }), code(.dead, .{ .table_jump = entry(2 * 8) }, .dead, .{ .table_jump = entry(0) }), true },
+        .{ "its own table needs it", &both, code(ecx, to_rcx, edx, to_rdx), code(ecx, to_rcx, edx, to_rdx), true },
+        .{ "the first table needs it", &both, code(ecx, to_rcx, edx, to_rdx), code(.dead, to_rcx, edx, to_rdx), false },
+        .{ "the second table needs it", &both, code(ecx, to_rcx, edx, to_rdx), code(ecx, to_rcx, .dead, to_rdx), false },
+        .{ "the first jump takes the second table", &both, code(ecx, to_rcx, edx, to_rdx), code(ecx, to_rdx, edx, to_rdx), false },
+        .{ "the second jump takes the first table", &both, code(ecx, to_rcx, edx, to_rdx), code(ecx, to_rcx, edx, to_rcx), false },
+        .{ "two jumps through one table", &reads_rcx, code(ecx, to_rcx, edx, to_rcx), code(ecx, to_rcx, .dead, to_rcx), true },
+        .{ "a second jump through a table", &both, code(edx, to_rdx, edx, to_rdx), code(edx, to_rdx, .dead, to_rdx), false },
+        .{ "distances", &both, code(edx, .{ .distance_jump = .{ .rdi, entry(0) } }, ecx, .{ .distance_jump = .{ .rdi, entry(3 * 8) } }), code(.dead, .{ .distance_jump = .{ .rdi, entry(0) } }, .dead, .{ .distance_jump = .{ .rdi, entry(3 * 8) } }), true },
+        .{ "distances to where it is needed", &both, code(ecx, .{ .distance_jump = .{ .rdi, entry(0) } }, edx, .{ .distance_jump = .{ .rdi, entry(3 * 8) } }), code(ecx, .{ .distance_jump = .{ .rdi, entry(0) } }, .dead, .{ .distance_jump = .{ .rdi, entry(3 * 8) } }), false },
+        // Nothing says where the first table ends.
+        .{ "no jump through the second table", &both, code(edx, to_rcx, ecx, to_rcx), code(edx, to_rcx, ecx, to_rcx), true },
+        .{ "a register for a table without a jump", &both, code(edx, to_rcx, ecx, to_rcx), code(.dead, to_rcx, ecx, to_rcx), false },
+        // Nothing says which table it is.
+        .{ "a jump into the middle of an entry", &both, code(edx, .{ .table_jump = entry(4) }, ecx, to_rdx), code(edx, .{ .table_jump = entry(4) }, .dead, to_rdx), true },
+        .{ "a jump behind the tables", &both, code(edx, .{ .table_jump = entry(5 * 8) }, ecx, to_rdx), code(edx, .{ .table_jump = entry(5 * 8) }, .dead, to_rdx), true },
+        .{ "a jump in front of the tables", &both, code(edx, .{ .table_jump = entry(-8) }, ecx, to_rdx), code(edx, .{ .table_jump = entry(-8) }, .dead, to_rdx), true },
+        .{ "a register for an unknown table", &both, code(edx, .{ .table_jump = entry(4) }, ecx, to_rdx), code(.dead, .{ .table_jump = entry(4) }, .dead, to_rdx), false },
+        // Line 3 or 0 is a target of the first table, so what it leads to counts too.
+        .{ "a table that leads to the other jump", &([_]Index{ 9, 3 } ++ reads_rdx), code(edx, .{ .table_jump = entry(0) }, ecx, .{ .table_jump = entry(2 * 8) }), code(edx, .{ .table_jump = entry(0) }, .dead, .{ .table_jump = entry(2 * 8) }), true },
+        .{ "a table that leads back", &([_]Index{ 9, 0 } ++ reads_rcx), code(ecx, .{ .table_jump = entry(0) }, edx, .{ .table_jump = entry(2 * 8) }), code(ecx, .{ .table_jump = entry(0) }, .dead, .{ .table_jump = entry(2 * 8) }), true },
+    };
+};
+
+test "registers that only the targets of another jump table read" {
+    for (&jump_tables.list) |*case| {
+        const name, const table, const before, const after, const is_right = case.*;
+        errdefer std.debug.print("{s}\n", .{name});
+        const result = Test.checkTables(table, &before, &after);
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
 }

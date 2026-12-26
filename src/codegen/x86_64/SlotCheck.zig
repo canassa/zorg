@@ -956,7 +956,13 @@ fn join(check: *SlotCheck, label: Index, preds: []const Index) Error!?State {
                 const is_size: u32 = @intFromBool(other.size == first.size);
                 const score = 1 + is_size + 2 * if (by_name) is_first * 32 + is_kind * 16 + size else size * 4 + is_first * 2 + is_kind;
                 // Slots with the same names have to choose the same one, whatever their order is.
-                if (score < best_score or score == best_score and std.mem.order(u32, &other.value.key(), &best.?.value.key()) != .lt) continue;
+                if (score < best_score) continue;
+                if (score == best_score) switch (std.mem.order(u32, &other.value.key(), &best.?.value.key())) {
+                    .lt => {},
+                    // The same name can be there without the zeros above it, too.
+                    .eq => if (other.end <= best.?.end) continue,
+                    .gt => continue,
+                };
                 best = other;
                 best_score = score;
             }
@@ -2474,6 +2480,40 @@ test "a register that was stored has the bytes of the slot" {
         const result = Test.check(
             &([_]Test.Line{ first, .{ .number = .{ .mov, .ecx, 7 } } } ++ paths ++ [_]Test.Line{ .{ .store = .{ word, .cx } }, between, old, .ret }),
             &([_]Test.Line{ first, .dead } ++ paths ++ [_]Test.Line{ .{ .store = .{ word, stored } }, between, new, .ret }),
+        );
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "a slot with the same name twice keeps the zeros above it at a label" {
+    const at = Test.at;
+    const rbx: bits.Memory.Base = .{ .reg = .rbx };
+    const slot: bits.Memory.Base = .{ .frame = Test.slot };
+    const copy: bits.Memory.Base = .{ .frame = Test.other_slot };
+    const Case = struct { []const u8, bool, Test.Line, Test.Line };
+    const load: Test.Line = .{ .load = .{ .ecx, at(rbx, 0, .dword) } };
+    for ([_]Case{
+        .{ "zeros in both", true, load, .dead },
+        .{ "a register with other bytes above", false, .{ .load = .{ .rcx, at(rbx, 0, .qword) } }, .dead },
+        .{ "a register that changes on one path", false, load, .{ .number = .{ .mov, .cl, 1 } } },
+        .{ "a slot whose zeros change on one path", false, load, .{ .store = .{ at(copy, 4, .dword), .edx } } },
+        .{ "a slot whose low bytes change on one path", false, load, .{ .store = .{ at(copy, 0, .word), .dx } } },
+    }) |case| {
+        const name, const is_right, const first, const path = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const head = [_]Test.Line{
+            first,
+            .{ .store = .{ at(slot, 0, .dword), .ecx } },
+            // Now the first slot has two names, and the second one gets both beside those of rax.
+            .{ .load = .{ .eax, at(slot, 0, .dword) } },
+            .{ .store = .{ at(copy, 0, .qword), .rax } },
+            .{ .number = .{ .mov, .eax, 5 } },
+            .{ .jump = .{ ._z, 7 } },
+            path,
+        };
+        const result = Test.check(
+            &(head ++ [_]Test.Line{ .{ .load = .{ .rax, at(copy, 0, .qword) } }, .ret }),
+            &(head ++ [_]Test.Line{ .{ .move = .{ .rax, .rcx } }, .ret }),
         );
         if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
     }

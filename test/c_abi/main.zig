@@ -18158,6 +18158,43 @@ export fn zig_sse_exhausted_f32_f32(
     expect(h == 14) catch @panic("test failure: zig_sse_exhausted_f32_f32 h");
 }
 
+test "variable arguments that are passed in memory" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const static = struct {
+        extern fn c_varargs_in_memory(count: c_int, ...) void;
+    };
+    // Without and with registers that are left for the first pair of `f32`.
+    static.c_varargs_in_memory(
+        8,
+        @as(f64, 0),
+        @as(f64, 1),
+        @as(f64, 2),
+        @as(f64, 3),
+        @as(f64, 4),
+        @as(f64, 5),
+        @as(f64, 6),
+        @as(f64, 7),
+        @as(Struct_f32_f32, .{ .a = 1, .b = 2 }),
+        @as(Struct_f64_f64, .{ .a = 3, .b = 4 }),
+        @as(Struct_u64_u64_u64, .{ .a = 5, .b = 6, .c = 7 }),
+        @as(c_longdouble, 8),
+        @as(c_int, 9),
+        @as(f64, 10),
+    );
+    static.c_varargs_in_memory(
+        2,
+        @as(f64, 0),
+        @as(f64, 1),
+        @as(Struct_f32_f32, .{ .a = 1, .b = 2 }),
+        @as(Struct_f64_f64, .{ .a = 3, .b = 4 }),
+        @as(Struct_u64_u64_u64, .{ .a = 5, .b = 6, .c = 7 }),
+        @as(c_longdouble, 8),
+        @as(c_int, 9),
+        @as(f64, 10),
+    );
+}
+
 const preserve_none_cc: ?std.lang.CallingConvention = if (builtin.zig_backend != .stage2_llvm)
     null
 else switch (builtin.cpu.arch) {

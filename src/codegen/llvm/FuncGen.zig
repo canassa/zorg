@@ -915,7 +915,13 @@ fn buildCall(
         it = iterateParamTypes(o, fn_info.cc, fn_info.param_types, ret_strat);
         var remaining_inreg_int = cc_info.inreg_int_params;
         var remaining_inreg_float = cc_info.inreg_float_params;
-        while (try it.next()) |lowering| switch (lowering) {
+        while (try it.nextCall(arg_types)) |lowering| if (it.zig_index > fn_info.param_types.len) {
+            // A variable argument. If it is passed in memory, LLVM has to copy it there.
+            if (lowering == .byref) if (it.byval_attr) |byval_attr| {
+                const arg_ty: Type = .fromInterned(arg_types[it.zig_index - 1]);
+                try o.addByRefParamAttrs(&attributes, it.llvm_index - 1, byval_attr, arg_ty);
+            };
+        } else switch (lowering) {
             .byval => {
                 const param_index = it.zig_index - 1;
                 const param_ty = Type.fromInterned(fn_info.param_types[param_index]);
@@ -7078,11 +7084,10 @@ const ParamTypeIterator = struct {
     pub fn next(it: *ParamTypeIterator) Allocator.Error!?Lowering {
         if (it.zig_index >= it.param_types.len) return null;
         const ty = it.param_types[it.zig_index];
-        it.byval_attr = null;
         return nextInner(it, Type.fromInterned(ty));
     }
 
-    /// `airCall` uses this instead of `next` so that it can take into account variadic functions.
+    /// `buildCall` uses this instead of `next` so that it can take into account variadic functions.
     fn nextCall(it: *ParamTypeIterator, arg_types: []const InternPool.Index) Allocator.Error!?Lowering {
         if (it.zig_index >= it.param_types.len) {
             if (it.zig_index >= arg_types.len) {
@@ -7097,6 +7102,7 @@ const ParamTypeIterator = struct {
 
     fn nextInner(it: *ParamTypeIterator, ty: Type) Allocator.Error!?Lowering {
         const zcu = it.object.zcu;
+        it.byval_attr = null;
         ty.assertHasLayout(zcu);
         if (!ty.hasRuntimeBits(zcu)) {
             it.zig_index += 1;

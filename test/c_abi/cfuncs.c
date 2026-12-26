@@ -1,6 +1,7 @@
 #include <complex.h>
 #include <inttypes.h>
 #include <stdalign.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16370,6 +16371,28 @@ void c_test_sse_exhausted_f32_f32(void) {
     struct Struct_f32_f32 r = {12.0f, 13.0f};
     zig_sse_exhausted_f32_f32(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, p, q, r, 14.0);
 }
+
+#if defined(__x86_64__) && !defined(_WIN32)
+void c_varargs_in_memory(int count, ...) {
+    va_list va;
+    va_start(va, count);
+    for (int i = 0; i < count; i++) assert_or_panic(va_arg(va, double) == i);
+    struct Struct_f32_f32 p = va_arg(va, struct Struct_f32_f32);
+    assert_or_panic(p.a == 1.0f);
+    assert_or_panic(p.b == 2.0f);
+    struct Struct_f64_f64 q = va_arg(va, struct Struct_f64_f64);
+    assert_or_panic(q.a == 3.0);
+    assert_or_panic(q.b == 4.0);
+    struct Struct_u64_u64_u64 r = va_arg(va, struct Struct_u64_u64_u64);
+    assert_or_panic(r.a == 5);
+    assert_or_panic(r.b == 6);
+    assert_or_panic(r.c == 7);
+    assert_or_panic(va_arg(va, long double) == 8.0L);
+    assert_or_panic(va_arg(va, int) == 9);
+    assert_or_panic(va_arg(va, double) == 10.0);
+    va_end(va);
+}
+#endif
 
 struct BigStruct c_big_struct_both(struct BigStruct x) {
     assert_or_panic(x.a == 1);

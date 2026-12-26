@@ -560,7 +560,9 @@ test "clobbered registers are not used for class operands (x86_64)" {
     try expectEqual(778, S.inputOutput(777));
     try expectEqual(778, S.tied(777));
     try expectEqual(778, S.oneLeft(777));
-    try expectEqual(3.0, S.sse(1.5));
+    // LLVM does not know the ymm registers without AVX, and ignores that one is clobbered.
+    if (builtin.zig_backend != .stage2_llvm or builtin.cpu.has(.x86, .avx))
+        try expectEqual(3.0, S.sse(1.5));
     try expectEqual(777, S.named(777));
 }
 

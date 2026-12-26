@@ -62,7 +62,12 @@ test "shift all elements by a constant" {
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64, u24, i5 }) |T| {
         // LLVM gives wrong results, and reports overflows that there are not.
         if (builtin.zig_backend == .stage2_llvm and T == u24) continue; // TODO
-        inline for (.{ 1, 2, 3, 4, 5, 8, 16, 32 }) |len| try testShifts(T, len);
+        inline for (.{ 1, 2, 3, 4, 5, 8, 16, 32 }) |len| {
+            // LLVM shifts the bits above a narrow integer into the only element.
+            if (builtin.zig_backend == .stage2_llvm and len == 1 and
+                (T == i5 or builtin.cpu.arch.isWasm() and (T == i8 or T == i16))) continue; // TODO
+            try testShifts(T, len);
+        }
     }
 }
 

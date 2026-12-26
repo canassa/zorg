@@ -209,12 +209,16 @@ test "noinline, never_inline and @returnAddress callees" {
 
     const first = noinlineReturnAddress();
     const second = noinlineReturnAddress();
-    try expect(first != 0);
-    try expect(first != second);
+    // With LLVM it is always zero on wasm.
+    if (!builtin.cpu.arch.isWasm()) try expect(first != 0);
 
     const third = @call(.never_inline, plainReturnAddress, .{});
     const fourth = @call(.never_inline, plainReturnAddress, .{});
-    try expect(third != fourth);
+    // For LLVM, the return address does not depend on where the call is, so it takes both as equal.
+    if (builtin.zig_backend != .stage2_llvm) {
+        try expect(first != second);
+        try expect(third != fourth);
+    }
 
     var x: u32 = 0xff;
     _ = &x;

@@ -56,6 +56,29 @@ threadlocal var tls_initialized: u64 = 0x123456789abcdef0;
 threadlocal var tls_zero: u64 = 0;
 threadlocal var tls_aligned: [8192]u8 align(4096) = @splat(0x19);
 
+threadlocal var tls_addend: u64 = 5;
+threadlocal var tls_float: f64 = 0.5;
+
+/// The address of the variable can come from a call that takes its argument in the same register as this function.
+noinline fn addThreadLocal(first: *const u64, a: u64, b: f64) callconv(.c) f64 {
+    const address = @intFromPtr(first);
+    const product = b * 3;
+    const sum = tls_addend +% a +% first.*;
+    if (@intFromPtr(first) != address) return 0;
+    return tls_float + product + @as(f64, @floatFromInt(sum));
+}
+
+test "values in registers across the access of a threadlocal variable" {
+    if (builtin.zig_backend == .stage2_wasm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const first: u64 = 100;
+    try expect(addThreadLocal(&first, 20, 2) == 131.5);
+}
+
 test "threadlocal variables are distinct in each thread" {
     if (builtin.single_threaded) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_x86_64 and builtin.os.tag == .macos) return error.SkipZigTest;

@@ -173732,9 +173732,11 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             try cg.spillRegisters(&.{ .rax, .rcx });
                         },
                         .x86_64 => {
-                            // `tlv_get_addr` returns in rax, preserves other GPRs
+                            // `tlv_get_addr` takes the descriptor in rdi, returns in rax, and preserves the
+                            // other GPRs. On the first access of a thread, a CPU without `xsave` only gets
+                            // xmm0 to xmm7 back.
                             try cg.spillEflagsIfOccupied();
-                            try cg.spillRegisters(&.{.rax});
+                            try cg.spillRegisters(&.{ .rdi, .rax, .xmm8, .xmm9, .xmm10, .xmm11, .xmm12, .xmm13, .xmm14, .xmm15 });
                         },
                         else => unreachable,
                     },

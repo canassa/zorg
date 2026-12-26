@@ -1147,9 +1147,8 @@ fn generateInner(
     }
 
     if (promote and fn_info.cc != .naked) {
-        try function.promotion.analyze(gpa, &function.air, zcu);
-        var it = function.promotion.registers.valueIterator();
-        while (it.next()) |reg| function.register_manager.reserveReg(reg.*);
+        try function.promotion.analyze(&function);
+        for (function.promotion.locals.values()) |local| function.register_manager.reserveReg(local.reg);
     }
     if (zcu.comp.debug_registers) |options| if (fn_info.cc != .naked) function.register_manager.enableStress(
         options,
@@ -1159,7 +1158,7 @@ fn generateInner(
     );
 
     function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
-        error.OutOfRegisters => return if (function.promotion.registers.count() > 0)
+        error.OutOfRegisters => return if (function.promotion.locals.count() > 0)
             error.RetryWithoutPromotion
         else
             function.fail("ran out of registers (Zig compiler bug)", .{}),
@@ -61122,7 +61121,8 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 try res[0].withOverflow(&res[1], ty_pl.ty, cg);
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .alloc => if (cg.promotion.registers.contains(inst)) {
+            .alloc => if (cg.promotion.locals.getPtr(inst)) |local| {
+                if (local.is_stored) local.slot = try cg.allocFrameIndex(.initType(local.ty, zcu));
                 cg.inst_tracking.putAssumeCapacityNoClobber(inst, .init(.none));
             } else {
                 const ty = air_datas[@backingInt(inst)].ty;
@@ -89397,16 +89397,19 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .dbg_var_ptr => op_ty.childType(zcu),
                     .dbg_var_val, .dbg_arg_inline => op_ty,
                 };
-                if (cg.promotedLocal(pl_op.operand)) |local_reg| {
+                if (cg.promotedLocal(pl_op.operand)) |local| {
                     try cg.mir_locals.append(cg.gpa, .{
                         .name = try cg.addString(air_name.toSlice(cg.air)),
                         .type = local_ty.toIntern(),
                     });
-                    _ = try cg.addInst(.{
-                        .tag = .pseudo,
-                        .ops = .pseudo_dbg_var_ro,
-                        .data = .{ .ro = .{ .reg = local_reg } },
-                    });
+                    if (local.is_stored)
+                        try cg.genLocalDebugInfo(air_tag, local_ty, .{ .lea_frame = .{ .index = local.slot.? } }, null)
+                    else
+                        _ = try cg.addInst(.{
+                            .tag = .pseudo,
+                            .ops = .pseudo_dbg_var_ro,
+                            .data = .{ .ro = .{ .reg = local.reg } },
+                        });
                     try cg.finishAir(inst, .none, .{ pl_op.operand, .none, .none });
                     break :dbg_var;
                 }
@@ -89646,11 +89649,12 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 const is_non_err = try cg.tempInit(.bool, .{ .eflags = .e });
                 try is_non_err.finish(inst, &.{un_op}, &ops, cg);
             },
-            .load => if (cg.promotedLocal(air_datas[@backingInt(inst)].ty_op.operand)) |local_reg| {
+            .load => if (cg.promotedLocal(air_datas[@backingInt(inst)].ty_op.operand)) |local| {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
-                const reg = try cg.register_manager.allocReg(inst, abi.RegisterClass.gp);
-                const result: MCValue = .{ .register = registerAlias(reg, @intCast(ty_op.ty.abiSize(zcu))) };
-                try cg.genCopy(ty_op.ty, result, .{ .register = local_reg }, .{});
+                const reg = try cg.register_manager.allocReg(inst, if (local.reg.isClass(.general_purpose)) abi.RegisterClass.gp else abi.RegisterClass.sse);
+                const abi_size: u32 = @intCast(ty_op.ty.abiSize(zcu));
+                const result: MCValue = .{ .register = registerAlias(reg, abi_size) };
+                try cg.genCopy(ty_op.ty, result, .{ .register = registerAlias(local.reg, abi_size) }, .{});
                 try cg.finishAir(inst, result, .{ ty_op.operand, .none, .none });
             } else {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
@@ -89717,11 +89721,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             .ret => try cg.airRet(inst, false),
             .ret_safe => try cg.airRet(inst, true),
             .ret_load => try cg.airRetLoad(inst),
-            .store, .store_safe => |air_tag| if (cg.promotedLocal(air_datas[@backingInt(inst)].bin_op.lhs)) |local_reg| {
+            .store, .store_safe => |air_tag| if (cg.promotedLocal(air_datas[@backingInt(inst)].bin_op.lhs)) |local| {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
+                const local_reg = registerAlias(local.reg, @intCast(local.ty.abiSize(zcu)));
                 try cg.genCopy(cg.typeOf(bin_op.rhs), .{ .register = local_reg }, try cg.resolveInst(bin_op.rhs), .{
                     .safety = air_tag == .store_safe,
                 });
+                if (local.is_stored) try cg.genCopy(local.ty, .{ .load_frame = .{ .index = local.slot.? } }, .{ .register = local_reg }, .{});
                 try cg.finishAir(inst, .none, .{ bin_op.lhs, bin_op.rhs, .none });
             } else {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
@@ -173705,10 +173711,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             },
             .runtime_nav_ptr => {
                 const ty_nav = air_datas[@backingInt(inst)].ty_nav;
-                const nav = ip.getNav(ty_nav.nav);
-                // A variable without runtime bits has no symbol.
-                const has_symbol = Type.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu) or nav.getExtern(ip) != null;
-                const is_threadlocal = has_symbol and zcu.comp.config.any_non_single_threaded and nav.resolved.?.@"threadlocal";
+                const has_symbol = cg.navHasSymbol(ty_nav.nav);
+                const is_threadlocal = cg.isThreadLocal(ty_nav.nav);
+                const is_call = cg.callsForAddress(ty_nav.nav);
+                if (is_call) try cg.copyPromotedLocals(.save);
 
                 if (is_threadlocal) switch (cg.target.ofmt) {
                     .elf => if (cg.mod.pic) {
@@ -173749,6 +173755,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 else // the same address as in `codegen.lowerValue`
                     .{ .immediate = zcu.navAlignment(ty_nav.nav).forward(@intCast((@as(u66, 1) << @intCast(cg.target.ptrBitWidth() + 1)) / 3)) });
                 if (is_threadlocal) while (try res.toRegClass(true, .general_purpose, cg)) {};
+                if (is_call) try cg.copyPromotedLocals(.restore);
                 try res.finish(inst, &.{}, &.{}, cg);
             },
             .c_va_arg => try cg.airVaArg(inst),
@@ -177022,10 +177029,49 @@ fn dyingLea(cg: *CodeGen, inst: Air.Inst.Index, ptr: Air.Inst.Ref) ?Mir.Inst.Ind
     });
 }
 
-/// The register of a promoted local, given its pointer.
-fn promotedLocal(cg: *CodeGen, ptr: Air.Inst.Ref) ?Register {
-    if (cg.promotion.registers.count() == 0) return null;
-    return cg.promotion.registers.get(ptr.toIndex() orelse return null);
+/// The promoted local that `ptr` points to.
+fn promotedLocal(cg: *CodeGen, ptr: Air.Inst.Ref) ?Promotion.Local {
+    if (cg.promotion.locals.count() == 0) return null;
+    return cg.promotion.locals.get(ptr.toIndex() orelse return null);
+}
+
+/// A variable without runtime bits has no symbol.
+fn navHasSymbol(cg: *CodeGen, nav_index: InternPool.Nav.Index) bool {
+    const zcu = cg.pt.zcu;
+    const nav = zcu.intern_pool.getNav(nav_index);
+    return Type.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu) or nav.getExtern(&zcu.intern_pool) != null;
+}
+
+fn isThreadLocal(cg: *CodeGen, nav_index: InternPool.Nav.Index) bool {
+    const zcu = cg.pt.zcu;
+    return zcu.comp.config.any_non_single_threaded and
+        zcu.intern_pool.getNav(nav_index).resolved.?.@"threadlocal" and cg.navHasSymbol(nav_index);
+}
+
+/// Whether `Emit` can turn `runtime_nav_ptr` of this variable into a call.
+pub fn callsForAddress(cg: *CodeGen, nav_index: InternPool.Nav.Index) bool {
+    return switch (cg.target.ofmt) {
+        // The linker may still replace the call.
+        .elf => cg.mod.pic,
+        .macho => true,
+        else => false,
+    } and cg.isThreadLocal(nav_index);
+}
+
+/// Before and after a call: stores the promoted locals in vector registers, or loads them again.
+fn copyPromotedLocals(cg: *CodeGen, direction: enum { save, restore }) !void {
+    // They come last.
+    var locals = cg.promotion.locals.values();
+    locals = locals[locals.len - cg.promotion.vector_count ..];
+    for (locals) |*local| {
+        if (local.slot == null) local.slot = try cg.allocFrameIndex(.initSpill(local.ty, cg.pt.zcu));
+        const slot: MCValue = .{ .load_frame = .{ .index = local.slot.? } };
+        const reg: MCValue = .{ .register = registerAlias(local.reg, @intCast(local.ty.abiSize(cg.pt.zcu))) };
+        switch (direction) {
+            .save => if (!local.is_stored) try cg.genCopy(local.ty, slot, reg, .{}),
+            .restore => try cg.genCopy(local.ty, reg, slot, .{}),
+        }
+    }
 }
 
 fn isRegInSet(set: RegisterManager.RegisterBitSet, reg: Register) bool {
@@ -177245,6 +177291,8 @@ fn genCall(cg: *CodeGen, info: union(enum) {
     else
         .empty;
     try cg.spillCallerPreservedRegs(fn_info.cc, call_info.err_ret_trace_reg, placed_regs);
+    const returns = fn_info.return_type != .noreturn_type;
+    if (returns) try cg.copyPromotedLocals(.save);
 
     // set stack arguments first because this can clobber registers
     // also clobber spill arguments as we go
@@ -177632,6 +177680,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
         .extern_func => |extern_func| try cg.asmImmediate(.{ ._, .call }, .{ .extern_func = try cg.addString(extern_func.sym) }),
     }
     try cg.recordCall(fn_info, &call_info, reg_locks.items);
+    if (returns) try cg.copyPromotedLocals(.restore);
     return call_info.return_value.short;
 }
 
@@ -184988,7 +185037,7 @@ fn regBitSize(self: *CodeGen, ty: Type) u64 {
     };
 }
 
-fn hasFeature(cg: *CodeGen, feature: std.Target.x86.Feature) bool {
+pub fn hasFeature(cg: *CodeGen, feature: std.Target.x86.Feature) bool {
     return switch (feature) {
         .@"64bit" => switch (cg.target.cpu.arch) {
             else => unreachable,
@@ -195701,6 +195750,7 @@ fn select(
                         assert(cg.register_manager.lockRegIndexAssumeUnused(tracked_index).tracked_index == tracked_index);
                     },
                 }
+                try cg.copyPromotedLocals(.save);
             }
 
             @memcpy(s_src_temps[0..src_temps.len], src_temps);
@@ -195772,6 +195822,7 @@ fn select(
                         cg.register_manager.unlockReg(.{ .tracked_index = RegisterManager.indexOfKnownRegIntoTracked(reg) orelse break :skip });
                     },
                 }
+                try cg.copyPromotedLocals(.restore);
             }
             for (tmp_owned, s_tmp_temps) |owned, temp| if (owned) try temp.die(cg);
             for (dst_tys, case.dst_temps[0..dst_temps.len], dst_temps) |dst_ty, dst_kind, *dst_temp| try Select.TempSpec.finish(.{ .type = dst_ty, .kind = dst_kind }, dst_temp, cg);

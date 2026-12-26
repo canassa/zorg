@@ -232,6 +232,9 @@
         .extern_thread_local = .{
             .path = "extern_thread_local",
         },
+        .thread_local_call = .{
+            .path = "thread_local_call",
+        },
         .run_args = .{
             .path = "run_args",
         },

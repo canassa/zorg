@@ -295,7 +295,8 @@ pub fn emitMir(emit: *Emit) Error!void {
                 .branch, .tls => unreachable,
                 .tlv => |target| {
                     // These are the only instructions which write registers that MIR does not name.
-                    // `Slots.usesThreadLocal` and `SlotCheck.isThreadLocal` know about them.
+                    // `Slots.usesThreadLocal` and `SlotCheck.isThreadLocal` know about them, and
+                    // `CodeGen.callsForAddress` knows which of them are calls.
                     try emit.verifySymbolLoad(lowered_inst, reloc.op_index);
                     if (emit.bin_file.cast(.elf) != null or emit.bin_file.cast(.elf2) != null) {
                         if (target.is_extern) {

@@ -82,13 +82,13 @@ noinline fn smallTypes(n: u32) struct { bool, enum(u8) { a, b, c }, anyerror, ?*
         opt = if (opt == null) &values[i % 3] else null;
         ptr = &values[(i + 1) % 3];
     }
-    return .{ flag, @enumFromInt(@intFromEnum(e)), err, opt, ptr };
+    return .{ flag, @fromBackingInt(@intCast(@backingInt(e))), err, opt, ptr };
 }
 
 test "promoted bool, enum, error, optional pointer and pointer locals" {
     const r = smallTypes(7);
     try expectEqual(true, r[0]);
-    try expectEqual(@as(u8, 1), @intFromEnum(r[1]));
+    try expectEqual(@as(u8, 1), @backingInt(r[1]));
     try expectEqual(error.Second, r[2]);
     try expectEqual(@as(u32, 10), r[3].?.*);
     try expectEqual(@as(u32, 20), r[4].*);
@@ -923,4 +923,517 @@ test "store of a shared bit cast into a promoted local" {
     try expectEqual(comptime storeSharedBitCast(5, 9, false, 4), storeSharedBitCast(5, 9, false, 4));
     try expectEqual(comptime storeSharedBitCast(5, 9, true, 4), storeSharedBitCast(5, 9, true, 4));
     try expectEqual(comptime storeSharedBitCast(0xffff_fff0, 1, false, 3), storeSharedBitCast(0xffff_fff0, 1, false, 3));
+}
+
+/// Writes to all vector registers that the calling convention leaves to it, where there are enough values.
+noinline fn clobberVectors(comptime cc: std.lang.CallingConvention, x: f64) f64 {
+    const S = struct {
+        noinline fn f(y: f64) callconv(cc) f64 {
+            var v: [20]f64 = undefined;
+            for (&v, 0..) |*p, i| p.* = y + @as(f64, @floatFromInt(i));
+            const a, const b, const c, const d, const e, const g, const h, const k = v[0..8].*;
+            const l, const m, const n, const o, const p, const q, const r, const s = v[8..16].*;
+            const t = (a * b - c * d) * (e * g - h * k) - (l * m - n * o) * (p * q - r * s);
+            const u = (a + b * c + d) * (e + g * h + k) - (l + m * n + o) * (p + q * r + s);
+            return if (t == u) 0 else y * 0.5;
+        }
+    };
+    return S.f(x);
+}
+
+/// `calls` is in how many of 8 rounds there is a call.
+noinline fn sumWithCalls(comptime T: type, comptime cc: std.lang.CallingConvention, xs: []const T, calls: u32) [3]T {
+    var sum: T = 0;
+    var alt: T = 1;
+    var last: T = 0;
+    for (xs, 0..) |x, i| {
+        sum += x * alt;
+        alt = -alt;
+        if (i % 8 < calls) {
+            @branchHint(.unlikely);
+            last += @floatCast(clobberVectors(cc, @floatCast(x)));
+        }
+    }
+    return .{ sum, alt, last };
+}
+
+noinline fn sumWithHotCalls(comptime T: type, xs: []const T) [2]T {
+    var sum: T = 0;
+    var last: T = 0;
+    for (xs) |x| {
+        sum += x;
+        sum += x;
+        sum -= x;
+        sum += x;
+        last = @floatCast(clobberVectors(.auto, @floatCast(x)));
+    }
+    return .{ sum, last };
+}
+
+test "promoted float locals with calls" {
+    inline for (.{ f16, f32, f64 }) |T| {
+        const xs = [_]T{ 1, 2, 4, 8, 16, 32, 64, 128, 0.5 };
+        inline for (.{ std.lang.CallingConvention.auto, std.lang.CallingConvention.c }) |cc| {
+            try expectEqual([3]T{ -84.5, -1, 0 }, sumWithCalls(T, cc, &xs, 0));
+            try expectEqual([3]T{ -84.5, -1, 1.75 }, sumWithCalls(T, cc, &xs, 2));
+            try expectEqual([3]T{ -84.5, -1, 127.75 }, sumWithCalls(T, cc, &xs, 8));
+        }
+        try expectEqual([2]T{ 511, 0.25 }, sumWithHotCalls(T, &xs));
+    }
+}
+
+noinline fn sumOfSines(n: u32, x: f64) [2]f64 {
+    var sum: f64 = 0;
+    var product: f64 = 1;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        product *= 0.5;
+        sum += product;
+        if (sum > 100) {
+            @branchHint(.cold);
+            sum -= @sin(x) + @exp(x);
+        }
+        sum += x;
+    }
+    return .{ sum, product };
+}
+
+test "promoted float locals with calls of the runtime library" {
+    try expectEqual([2]f64{ 0.9375, 0.0625 }, sumOfSines(4, 0));
+    const r = sumOfSines(4, 60);
+    // 60.5, 120.75 (- e^60 - sin 60), and from there all is lost in rounding.
+    try expect(r[0] < -1e26);
+    try expectEqual(0.0625, r[1]);
+}
+
+/// More than there are registers, in nested loops.
+noinline fn manyFloats(rounds: u32, x: f32) [8]f32 {
+    var a: f32 = 0;
+    var b: f32 = 1;
+    var c: f32 = 2;
+    var d: f32 = 3;
+    var e: f32 = 4;
+    var f: f32 = 5;
+    var g: f32 = 6;
+    var h: f32 = 7;
+    var i: u32 = 0;
+    while (i < rounds) : (i += 1) {
+        a += b;
+        b += x;
+        var j: u32 = 0;
+        while (j < 3) : (j += 1) {
+            c += d;
+            d -= x;
+            if (c > 10) {
+                e += 1;
+                continue;
+            }
+            f += e;
+        }
+        g = @max(g, f);
+        const old = h;
+        h = g - a;
+        g += old;
+    }
+    return .{ a, b, c, d, e, f, g, h };
+}
+
+test "more promotable float locals than registers" {
+    const expected = comptime manyFloats(5, 0.5);
+    try expectEqual(expected, manyFloats(5, 0.5));
+}
+
+noinline fn vectors(comptime V: type, xs: []const V, calls: u32) V {
+    var sum: V = @splat(0);
+    var largest: V = @splat(0);
+    for (xs, 0..) |x, i| {
+        sum += x;
+        largest = @max(largest, x);
+        if (i < calls) {
+            @branchHint(.unlikely);
+            if (clobberVectors(.auto, 3) != 1.5) return @splat(0);
+        }
+    }
+    return sum - largest;
+}
+
+test "promoted vector locals" {
+    inline for (.{ @Vector(4, f32), @Vector(2, f64), @Vector(4, u32), @Vector(16, u8), @Vector(8, f32), @Vector(4, f64), @Vector(8, u32), @Vector(2, f32), @Vector(3, f32) }) |V| {
+        const len = @typeInfo(V).vector.len;
+        var xs: [6]V = undefined;
+        for (&xs, 0..) |*x, i| {
+            var lanes: [len]std.meta.Child(V) = undefined;
+            for (&lanes, 0..) |*lane, j| lane.* = switch (@typeInfo(std.meta.Child(V))) {
+                .float => @floatFromInt(i * 2 + j),
+                else => @intCast(i * 2 + j),
+            };
+            x.* = lanes;
+        }
+        for ([_]u32{ 0, 1, 6 }) |calls| {
+            const result: [len]std.meta.Child(V) = vectors(V, &xs, calls);
+            for (result, 0..) |lane, j| try expectEqual(switch (@typeInfo(std.meta.Child(V))) {
+                .float => @as(std.meta.Child(V), @floatFromInt(20 + 5 * j)),
+                else => @as(std.meta.Child(V), @intCast(20 + 5 * j)),
+            }, lane);
+        }
+    }
+}
+
+const Failing = error{TooLarge};
+
+noinline fn halfOrError(x: f64) Failing!f64 {
+    return if (clobberVectors(.auto, x) > 8) error.TooLarge else x;
+}
+
+noinline fn sumOrPartial(xs: []const f64) struct { f64, u32 } {
+    var sum: f64 = 0;
+    var failed: u32 = 0;
+    var n: u32 = 0;
+    while (n < xs.len) : (n += 1) {
+        const y = if (xs[n] > 4) halfOrError(xs[n]) catch {
+            failed += 1;
+            continue;
+        } else xs[n];
+        sum += y;
+    }
+    return .{ sum, failed };
+}
+
+test "promoted float locals with failing calls" {
+    const r = sumOrPartial(&.{ 1, 2, 3, 5, 100, 4, 17, 6 });
+    try expectEqual(@as(f64, 21), r[0]);
+    try expectEqual(@as(u32, 2), r[1]);
+}
+
+/// Five integers in a loop without calls.
+noinline fn fiveInts(xs: []const u32) [5]u32 {
+    var a: u32 = 1;
+    var b: u32 = 2;
+    var c: u32 = 3;
+    var d: u32 = 4;
+    var e: u32 = 5;
+    for (xs) |x| {
+        a +%= x;
+        b ^= a;
+        c +%= b;
+        d ^= c;
+        e +%= d;
+    }
+    return .{ a, b, c, d, e };
+}
+
+test "five promoted integers" {
+    const xs = [_]u32{ 9, 8, 7, 1 << 31, 5 };
+    const expected = comptime fiveInts(&xs);
+    try expectEqual(expected, fiveInts(&xs));
+}
+
+/// Has the same promoted locals as its callers, which are itself and the ones below.
+noinline fn recursiveSum(depth: u32, x: f64) f64 {
+    var sum: f64 = 0;
+    var product: f64 = 1;
+    var alt: f64 = x;
+    var i: u32 = 0;
+    while (i < 6) : (i += 1) {
+        sum += x;
+        product *= 2;
+        alt = sum - alt;
+        if (i == 3 and depth > 0) {
+            @branchHint(.unlikely);
+            sum += recursiveSum(depth - 1, x + 1);
+        }
+    }
+    return sum + product + alt;
+}
+
+/// The same in integers, which have other registers.
+fn recursiveSumOfInts(depth: u32, x: i64) i64 {
+    var sum: i64 = 0;
+    var product: i64 = 1;
+    var alt: i64 = x;
+    for (0..6) |i| {
+        sum += x;
+        product *= 2;
+        alt = sum - alt;
+        if (i == 3 and depth > 0) sum += recursiveSumOfInts(depth - 1, x + 1);
+    }
+    return sum + product + alt;
+}
+
+test "promoted float locals in recursive functions" {
+    for (0..6) |depth| try expectEqual(
+        @as(f64, @floatFromInt(recursiveSumOfInts(@intCast(depth), 3))),
+        recursiveSum(@intCast(depth), 3),
+    );
+}
+
+const Callback = *const fn (context: *anyopaque, x: f64) callconv(.c) f64;
+
+noinline fn eachFromC(callback: Callback, context: *anyopaque, n: u32) callconv(.c) f64 {
+    var sum: f64 = 0;
+    var last: f64 = 1;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        last += sum;
+        sum += last;
+        if (i & 1 == 1) {
+            @branchHint(.unlikely);
+            sum += callback(context, last);
+        }
+    }
+    return sum + last;
+}
+
+const Context = struct {
+    calls: u32 = 0,
+
+    fn callback(context: *anyopaque, x: f64) callconv(.c) f64 {
+        const self: *Context = @ptrCast(@alignCast(context));
+        self.calls += 1;
+        var sum: f32 = 0;
+        var i: u32 = 0;
+        while (i < 4) : (i += 1) {
+            sum += 0.25;
+            if (i == self.calls) {
+                @branchHint(.unlikely);
+                sum += @floatCast(clobberVectors(.auto, 2));
+            }
+        }
+        return x * 0 + sum;
+    }
+};
+
+noinline fn sumOfCallbacks(xs: []const f64) f64 {
+    var context: Context = .{};
+    var sum: f64 = 0;
+    for (xs) |x| {
+        sum += x;
+        if (x < 0) {
+            @branchHint(.unlikely);
+            sum += eachFromC(&Context.callback, &context, 4);
+        }
+    }
+    return sum;
+}
+
+test "promoted float locals with calls back from C" {
+    // In `eachFromC`: last 1, sum 1; 2, 3, and 2 more; 7, 12; 19, 31, and 2 more.
+    try expectEqual(@as(f64, 1 - 2 + 52 + 4), sumOfCallbacks(&.{ 1, -2, 4 }));
+}
+
+var observed: [3]f64 = @splat(0);
+
+noinline fn observe(index: usize, x: f64) void {
+    observed[index] = x + clobberVectors(.auto, 0);
+}
+
+noinline fn sumWithDefers(xs: []const f64) error{ Negative, TooLarge }!f64 {
+    var sum: f64 = 0;
+    var rounds: f64 = 0;
+    defer observe(0, sum);
+    errdefer observe(1, sum + rounds);
+    for (xs) |x| {
+        defer rounds += 1;
+        errdefer observe(2, if (x < 0) -sum else sum);
+        sum += x / 2;
+        sum += x / 4;
+        sum += x / 4;
+        if (x < 0) return error.Negative;
+        if (x > 8) {
+            @branchHint(.unlikely);
+            _ = try halfOrError(x * 2);
+        }
+    }
+    return sum;
+}
+
+test "promoted float locals read by defer and errdefer" {
+    observed = @splat(0);
+    try expectEqual(@as(f64, 6), try sumWithDefers(&.{ 1, 2, 3 }));
+    try expectEqual([3]f64{ 6, 0, 0 }, observed);
+    observed = @splat(0);
+    try std.testing.expectError(error.Negative, sumWithDefers(&.{ 1, 2, -5, 9 }));
+    try expectEqual([3]f64{ -2, 1, 2 }, observed);
+    observed = @splat(0);
+    try std.testing.expectError(error.TooLarge, sumWithDefers(&.{ 1, 2, 9, 9 }));
+    try expectEqual([3]f64{ 12, 15, 12 }, observed);
+}
+
+/// Leaves other values in the registers that promoted floats are in.
+noinline fn overwriteVectorRegisters() void {
+    if (builtin.cpu.arch != .x86_64 or builtin.zig_backend == .stage2_c) return;
+    asm volatile (
+        \\pcmpeqd %%xmm12, %%xmm12
+        \\pcmpeqd %%xmm13, %%xmm13
+        \\pcmpeqd %%xmm14, %%xmm14
+        \\pcmpeqd %%xmm15, %%xmm15
+        ::: .{ .xmm12 = true, .xmm13 = true, .xmm14 = true, .xmm15 = true });
+}
+
+noinline fn sumAroundAsm(xs: []const f64) [2]f64 {
+    var sum: f64 = 0;
+    var difference: f64 = 0;
+    for (xs) |x| {
+        sum += x;
+        difference -= x;
+        if (x > 2) {
+            @branchHint(.unlikely);
+            overwriteVectorRegisters();
+        }
+    }
+    return .{ sum, difference };
+}
+
+/// The assembly is in the loop itself, with operands in registers that it names.
+noinline fn sumInAsm(xs: []const f64) f64 {
+    var sum: f64 = 0;
+    var product: f64 = 1;
+    for (xs) |x| {
+        product *= 2;
+        if (builtin.cpu.arch == .x86_64) asm volatile (
+            \\addsd %[x], %[sum]
+            \\xorps %%xmm14, %%xmm14
+            : [sum] "={xmm15}" (sum),
+            : [x] "{xmm13}" (x),
+              [old] "{xmm15}" (sum),
+            : .{ .xmm14 = true }) else sum += x;
+    }
+    return sum + product;
+}
+
+test "promoted float locals with inline assembly" {
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
+
+    const xs = [_]f64{ 1, 2, 3, 4, 0.5 };
+    try expectEqual([2]f64{ 10.5, -10.5 }, sumAroundAsm(&xs));
+    try expectEqual(@as(f64, 42.5), sumInAsm(&xs));
+}
+
+fn half(x: f32) f32 {
+    return @floatCast(clobberVectors(.auto, x));
+}
+
+noinline fn callModifiers(xs: []const f32) [2]f32 {
+    var sum: f32 = 0;
+    var halves: f32 = 0;
+    for (xs) |x| {
+        sum += x;
+        if (x > 4) {
+            @branchHint(.unlikely);
+            halves += @call(.never_inline, half, .{x});
+            halves += @call(.never_tail, half, .{x});
+            halves += @call(.always_inline, half, .{x});
+            halves += @call(.auto, &half, .{x});
+        }
+    }
+    return .{ sum, halves };
+}
+
+test "promoted float locals with other kinds of calls" {
+    try expectEqual([2]f32{ 23, 28 }, callModifiers(&.{ 1, 8, 2, 6, 3, 3 }));
+}
+
+const Op = enum { add, double, negate, call, jump, stop };
+
+noinline fn interpret(ops: []const Op, x: f64) [3]f64 {
+    var pc: usize = 0;
+    var acc: f64 = 0;
+    var previous: f64 = 0;
+    var steps: f64 = 0;
+    loop: switch (ops[pc]) {
+        .add => {
+            previous = acc;
+            acc += x;
+            steps += 1;
+            pc += 1;
+            continue :loop ops[pc];
+        },
+        .double => {
+            previous = acc;
+            acc += acc;
+            steps += 1;
+            pc += 1;
+            continue :loop ops[pc];
+        },
+        .negate => {
+            const old = previous;
+            previous = acc;
+            acc = -acc + old;
+            pc += 1;
+            continue :loop ops[pc];
+        },
+        .call => {
+            @branchHint(.unlikely);
+            acc += clobberVectors(.auto, previous);
+            pc += 1;
+            continue :loop ops[pc];
+        },
+        .jump => {
+            steps += 100;
+            if (steps < 250) {
+                pc = 0;
+                continue :loop ops[0];
+            }
+            continue :loop .stop;
+        },
+        .stop => return .{ acc, previous, steps },
+    }
+}
+
+test "promoted float locals in a labeled switch" {
+    const ops = [_]Op{ .add, .double, .negate, .call, .add, .jump };
+    const expected = expected: {
+        var acc: i64 = 0;
+        var previous: i64 = 0;
+        for (0..3) |_| {
+            acc += 2; // add
+            previous = acc;
+            acc += acc; // double
+            const old = previous;
+            previous = acc;
+            acc = -acc + old; // negate
+            acc += @divExact(previous, 2); // call
+            previous = acc;
+            acc += 2; // add
+        }
+        break :expected [3]f64{ @floatFromInt(acc), @floatFromInt(previous), 309 };
+    };
+    try expectEqual(expected, interpret(&ops, 2));
+}
+
+/// Only moves the values, so every bit has to stay.
+noinline fn rotateBits(comptime T: type, values: [4]T, n: u32, calls: u32) [4]T {
+    var a = values[0];
+    var b = values[1];
+    var c = values[2];
+    var d = values[3];
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        const old = a;
+        a = b;
+        b = c;
+        c = d;
+        d = old;
+        if (i < calls) {
+            @branchHint(.unlikely);
+            _ = clobberVectors(.auto, 1);
+            overwriteVectorRegisters();
+        }
+    }
+    return .{ a, b, c, d };
+}
+
+test "promoted float locals keep every bit" {
+    inline for (.{ .{ f16, u16 }, .{ f32, u32 }, .{ f64, u64 } }) |types| {
+        const T, const Int = types;
+        const inf: Int = @bitCast(std.math.inf(T));
+        const quiet: Int = @bitCast(std.math.nan(T));
+        const sign: Int = 1 << (@bitSizeOf(T) - 1);
+        // Negative zero, a signaling NaN, a quiet NaN with a payload and a sign, and the smallest subnormal number.
+        const bits = [4]Int{ sign, inf | 0x15, quiet | sign | 0x2a, 1 };
+        for ([_]u32{ 0, 1, 7 }) |calls| {
+            const result: [4]Int = @bitCast(rotateBits(T, @bitCast(bits), 7, calls));
+            try expectEqual([4]Int{ bits[3], bits[0], bits[1], bits[2] }, result);
+        }
+    }
 }

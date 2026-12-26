@@ -1330,12 +1330,16 @@ fn stepOtherResult(check: *SlotCheck, index: Index, state: *State, old: Instruct
     if (!check.is_kept) state.same[old_id] = 0;
     _ = state.nameWhole(old_id, index);
     const result = state.regs[old_id];
+    // Only zeros among the bytes that both instructions wrote are in the other register too.
+    const has_zeros = result.zero_from < @min(result.zero_to, size);
+    const zero_from = if (has_zeros) result.zero_from else 8;
+    const zero_to = if (has_zeros) @min(result.zero_to, size) else 8;
     state.new_regs[new_id] = if (same == 8)
         result
     else if (same > size)
         .{ .value = result.whole, .size = same }
     else
-        .{ .value = result.value, .size = @min(result.size, size) };
+        .{ .value = result.value, .size = @min(result.size, size), .zero_from = zero_from, .zero_to = zero_to };
     state.same[new_id] = 0;
     for (&state.same_dwords) |*news| news.* &= ~(@as(u16, 1) << new_id);
     if (flagsOf(new).writes == .all) state.same_flags = true;
@@ -2207,6 +2211,36 @@ test "a load of a byte with zeros above it that extends the sign of both" {
         .{ .load_extended = .{ .movsx, .eax, at(slot, 8, .byte) } },
         .{ .load_extended = .{ .movsx, .rax, at(slot, 8, .byte) } },
     }) |other| try std.testing.expectError(error.SlotCheckFailed, Test.check(&before, &(fill ++ [_]Test.Line{ other, .dead, .dead, .ret })));
+}
+
+test "a copy of a byte with zeros above it to another register" {
+    const Line = Test.Line;
+    const at = Test.at;
+    const rbx: bits.Memory.Base = .{ .reg = .rbx };
+    const byte = [_]Line{ .{ .load = .{ .cl, at(rbx, 8, .byte) } }, .{ .extend = .{ .movzx, .ecx, .cl } }, .{ .move = .{ .r12w, .cx } } };
+    const word = [_]Line{ .{ .load = .{ .cx, at(rbx, 8, .word) } }, .{ .extend = .{ .movzx, .ecx, .cx } }, .{ .move = .{ .r12w, .cx } } };
+    const Case = struct { []const u8, bool, [3]Line, [2]Line, [2]Line };
+    for ([_]Case{
+        .{ "both bytes", true, byte, .{ .{ .move = .{ .dx, .r12w } }, .{ .extend = .{ .movzx, .edx, .dx } } }, .{ .{ .move = .{ .r8w, .r12w } }, .{ .extend = .{ .movzx, .r8d, .r8w } } } },
+        .{ "the sign of both bytes", true, byte, .{ .{ .move = .{ .dx, .r12w } }, .{ .extend = .{ .movsx, .edx, .dx } } }, .{ .{ .move = .{ .r8w, .r12w } }, .{ .extend = .{ .movsx, .r8d, .r8w } } } },
+        // The second byte is still that from before, which is another one in each register.
+        .{ "only the new code writes one byte", false, byte, .{ .{ .move = .{ .dx, .r12w } }, .{ .extend = .{ .movzx, .edx, .dx } } }, .{ .{ .move = .{ .r8b, .r12b } }, .{ .extend = .{ .movzx, .r8d, .r8w } } } },
+        .{ "both write one byte", false, byte, .{ .{ .move = .{ .dl, .r12b } }, .{ .extend = .{ .movzx, .edx, .dx } } }, .{ .{ .move = .{ .r8b, .r12b } }, .{ .extend = .{ .movzx, .r8d, .r8w } } } },
+        .{ "more bytes than the copy has", false, byte, .{ .{ .move = .{ .dx, .r12w } }, .{ .move = .{ .rdx, .rdx } } }, .{ .{ .move = .{ .r8w, .r12w } }, .{ .move = .{ .r8, .r8 } } } },
+        // The first instruction has already set all bytes of the old register, so that the copy changes nothing.
+        .{ "zeros above the copy that only the old register has", false, byte, .{ .{ .extend = .{ .movzx, .edx, .r12w } }, .{ .move = .{ .dx, .r12w } } }, .{ .dead, .{ .move = .{ .r8w, .r12w } } } },
+        .{ "zeros above two bytes that only the old register has", false, word, .{ .{ .extend = .{ .movzx, .edx, .r12w } }, .{ .move = .{ .dx, .r12w } } }, .{ .dead, .{ .move = .{ .r8w, .r12w } } } },
+        .{ "a second byte that is not zero", true, word, .{ .{ .move = .{ .dx, .r12w } }, .{ .extend = .{ .movzx, .edx, .dx } } }, .{ .{ .move = .{ .r8w, .r12w } }, .{ .extend = .{ .movzx, .r8d, .r8w } } } },
+        .{ "a second byte that is not zero and goes away", false, word, .{ .{ .move = .{ .dx, .r12w } }, .{ .extend = .{ .movzx, .edx, .dx } } }, .{ .{ .move = .{ .r8w, .r12w } }, .{ .extend = .{ .movzx, .r8d, .r8b } } } },
+        .{ "a second byte that is not zero and comes back", false, word, .{ .{ .move = .{ .dx, .r12w } }, .{ .extend = .{ .movzx, .edx, .dl } } }, .{ .{ .move = .{ .r8w, .r12w } }, .{ .extend = .{ .movzx, .r8d, .r8w } } } },
+    }) |case| {
+        const name, const is_right, const source, const old, const new = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const end = [_]Line{ .{ .number = .{ .mov, .r12d, 0 } }, .ret };
+        const out = at(.{ .reg = .rsi }, 0, .qword);
+        const result = Test.check(&(source ++ old ++ [_]Line{.{ .store = .{ out, .rdx } }} ++ end), &(source ++ new ++ [_]Line{.{ .store = .{ out, .r8 } }} ++ end));
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
 }
 
 test "loads are merged with extensions if nothing else reads them" {

@@ -1242,7 +1242,7 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction, symbo
     if (dest_size >= 4) switch (mnemonic) {
         .movzx => state.regs[id].zero_from = operandBytes(inst.ops[1]),
         // zig fmt: off
-        .mov, .lea, .add, .sub, .@"and", .@"or", .xor, .movd, .vmovd, .movsx, .movsxd, .neg, .not, .imul,
+        .mov, .movbe, .lea, .add, .sub, .@"and", .@"or", .xor, .movd, .vmovd, .movsx, .movsxd, .neg, .not, .imul,
         .shl, .sal, .shr, .sar, .rol, .ror, .shlx, .shrx, .sarx, .rorx,
         // zig fmt: on
         => state.regs[id].zero_from = dest_size,
@@ -1893,6 +1893,8 @@ const Test = struct {
         /// Stores this number.
         fill: struct { bits.Memory, u32 },
         load_extended: struct { Mir.Inst.Tag, Register, bits.Memory },
+        /// A load with other fixes.
+        load_fixed: struct { Mir.Inst.Tag, Mir.Inst.Fixes, Register, bits.Memory },
         extend: struct { Mir.Inst.Tag, Register, Register },
         lea: struct { Register, bits.Memory },
         /// Adds a register to memory.
@@ -1943,6 +1945,7 @@ const Test = struct {
                 break :fill .{ .tag = .mov, .ops = .mi_u, .data = .{ .x = .{ .payload = payload } } };
             },
             .load_extended => |x| .{ .tag = x[0], .ops = .rm, .data = .{ .rx = .{ .fixes = extensionFixes(x[0], byteSize(x[2])), .r1 = x[1], .payload = try code.add(x[2]) } } },
+            .load_fixed => |x| .{ .tag = x[0], .ops = .rm, .data = .{ .rx = .{ .fixes = x[1], .r1 = x[2], .payload = try code.add(x[3]) } } },
             .extend => |x| .{ .tag = x[0], .ops = .rr, .data = .{ .rr = .{ .fixes = extensionFixes(x[0], Slots.byteSize(x[2].size())), .r1 = x[1], .r2 = x[2] } } },
             .lea => |x| .{ .tag = .lea, .ops = .rm, .data = .{ .rx = .{ .r1 = x[0], .payload = try code.add(x[1]) } } },
             .add_store => |x| .{ .tag = .add, .ops = .mr, .data = .{ .rx = .{ .fixes = x[0], .r1 = x[2], .payload = try code.add(x[1]) } } },
@@ -2242,6 +2245,23 @@ test "the passes remove a load from a constant if nothing reads it" {
         } else unreachable;
         try Slots.runVerified(Test.gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = &.{}, .ret = DeadMoves.bitOf(.rax), .cc = .auto, .symbols = .absolute }, &encoder.test_target);
         try std.testing.expectEqual(is_removed, insts.items(.ops)[index] == .pseudo_dead_none);
+    }
+}
+
+test "a load with the bytes in reverse clears the upper half" {
+    const slot: bits.Memory.Base = .{ .frame = Test.slot };
+    // The load of 2 bytes leaves those above it, unlike the extension.
+    for ([_]struct { bool, bits.Memory, Register, Register, Test.Line }{
+        .{ true, Test.at(slot, 0, .dword), .eax, .edx, .{ .move = .{ .edx, .eax } } },
+        .{ false, Test.at(slot, 0, .word), .ax, .dx, .{ .extend = .{ .movzx, .edx, .ax } } },
+    }) |case| {
+        const is_right, const mem, const first, const second, const copy = case;
+        const end: Test.Line = .{ .move = .{ .rax, .rdx } };
+        const result = Test.check(
+            &.{ .{ .load_fixed = .{ .mov, ._be, first, mem } }, copy, end, .ret },
+            &.{ .{ .load_fixed = .{ .mov, ._be, second, mem } }, .dead, end, .ret },
+        );
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
     }
 }
 

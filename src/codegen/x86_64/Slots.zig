@@ -12,10 +12,12 @@
 //!
 //! `DeadMoves.zig` removes the instructions that nothing needs any more.
 //!
+//! `SlotRegisters.zig` then gives slots registers that nothing else uses at the same time.
+//!
 //! `dropStores` removes the stores of bytes that nothing loads, in any part of the function. Slots that
 //! debug info refers to are left alone by both, so a debugger can read and write variables.
 //!
-//! `SlotCheck.zig` proves the result with an implementation of its own.
+//! `SlotCheck.zig` and `RegistersCheck.zig` prove the result with implementations of their own.
 
 /// `--debug-slots`
 pub const Mode = enum { off, on, verify };
@@ -36,6 +38,8 @@ labels: []u32,
 /// See `findTables`.
 table_ends: []u32,
 states: std.ArrayList(State),
+/// The instructions that access a slot directly, in order. All but the index is only known after `findAccesses`.
+accesses: std.ArrayList(Direct) = .empty,
 
 pub const no_label = std.math.maxInt(u32);
 pub const opaque_label = no_label - 1;
@@ -80,29 +84,43 @@ fn dropStores(slots: *Slots, frame_sizes: []const u31) Allocator.Error!bool {
     for (loaded, frame_sizes) |*frame, size| frame.* = .init(size);
 
     var any = false;
-    for (slots.tags, slots.ops, slots.datas) |tag, op, data| {
-        const access = slots.accessOf(tag, op, data) orelse continue;
-        if (slots.isDroppable(tag, op, access)) any = true else {
-            const frame = &loaded[access.frame];
-            frame.parts |= frame.mask(access);
+    for (slots.accesses.items) |direct| {
+        // `DeadMoves` can have removed it since `findAccesses`.
+        if (slots.ops[direct.index] == .pseudo_dead_none) continue;
+        if (slots.isDroppable(direct)) any = true else {
+            const frame = &loaded[direct.access.frame];
+            frame.parts |= frame.mask(direct.access);
         }
     }
     if (!any) return false;
     any = false;
-    for (slots.tags, slots.ops, slots.datas, 0..) |tag, op, data, index| {
-        const access = slots.accessOf(tag, op, data) orelse continue;
-        if (!slots.isDroppable(tag, op, access)) continue;
-        const frame = &loaded[access.frame];
-        if (frame.parts & frame.mask(access) != 0) continue;
-        slots.kill(@intCast(index));
+    for (slots.accesses.items) |direct| {
+        if (!slots.isDroppable(direct)) continue;
+        const frame = &loaded[direct.access.frame];
+        if (frame.parts & frame.mask(direct.access) != 0) continue;
+        slots.kill(direct.index);
         any = true;
     }
     return any;
 }
 
+/// Finds out what the instructions in `accesses` do now. Some do not access a slot any more.
+fn findAccesses(slots: *Slots) void {
+    var len: usize = 0;
+    for (slots.accesses.items) |direct| {
+        const index = direct.index;
+        const access = slots.accessOf(slots.tags[index], slots.ops[index], slots.datas[index]) orelse continue;
+        slots.accesses.items[len] = .{ .index = index, .access = access };
+        len += 1;
+    }
+    slots.accesses.shrinkRetainingCapacity(len);
+}
+
 /// Whether the instruction does nothing but to write bytes that only direct accesses can load.
-fn isDroppable(slots: *const Slots, tag: Mir.Inst.Tag, op: Mir.Inst.Ops, access: Access) bool {
-    switch (tag) {
+fn isDroppable(slots: *const Slots, direct: Direct) bool {
+    const op = slots.ops[direct.index];
+    const access = direct.access;
+    switch (slots.tags[direct.index]) {
         .mov, .mova, .movu => switch (op) {
             .mr, .mi_s, .mi_u => {},
             else => return false,
@@ -114,7 +132,7 @@ fn isDroppable(slots: *const Slots, tag: Mir.Inst.Tag, op: Mir.Inst.Ops, access:
     return access.size > 0 and !slots.excluded.isSet(access.frame) and access.frame >= bits.FrameIndex.named_count;
 }
 
-/// Runs the pass, and `SlotCheck` after it.
+/// Runs the pass, and `SlotCheck` and `RegistersCheck` for what it did.
 pub fn runVerified(
     gpa: Allocator,
     ip: *const InternPool,
@@ -123,29 +141,67 @@ pub fn runVerified(
     table: []const Mir.Inst.Index,
     frame_sizes: []const u31,
     interface: DeadMoves.Interface,
+    registers: ?SlotRegisters.Target,
     target: *const std.Target,
 ) SlotCheck.Error!void {
-    var before_list = insts.toMultiArrayList();
-    before_list = try before_list.clone(gpa);
-    defer before_list.deinit(gpa);
-    const before_extra = try gpa.dupe(u32, extra);
-    defer gpa.free(before_extra);
-    try run(gpa, ip, insts, extra, table, frame_sizes, interface);
-    const before: Mir = .{
-        .instructions = before_list.slice(),
-        .extra = before_extra,
-        .string_bytes = &.{},
-        .locals = &.{},
-        .table = table,
-        .frame_locs = .empty,
-    };
-    var after = before;
-    after.instructions = insts;
-    after.extra = extra;
-    try SlotCheck.run(gpa, ip, target, interface, before, after);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var stages: Stages = .{ .arena = arena_state.allocator(), .insts = insts, .extra = extra, .table = table };
+    const before = try stages.copy();
+    try runStages(gpa, ip, insts, extra, table, frame_sizes, interface, registers, &stages);
+    if (stages.moved) |moved| {
+        try SlotCheck.run(gpa, ip, target, interface, before, moved[0]);
+        try RegistersCheck.run(gpa, ip, target, interface, moved[0], moved[1]);
+        try SlotCheck.run(gpa, ip, target, interface, moved[1], stages.now());
+    } else try SlotCheck.run(gpa, ip, target, interface, before, stages.now());
 }
 
-pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []u32, table: []const Mir.Inst.Index, frame_sizes: []const u31, interface: DeadMoves.Interface) Allocator.Error!void {
+/// The code between two passes.
+const Stages = struct {
+    arena: Allocator,
+    insts: Slice,
+    extra: []const u32,
+    table: []const Mir.Inst.Index,
+    /// Before and after `SlotRegisters`, if it did anything.
+    moved: ?[2]Mir = null,
+
+    fn now(stages: *const Stages) Mir {
+        return .{
+            .instructions = stages.insts,
+            .extra = stages.extra,
+            .string_bytes = &.{},
+            .locals = &.{},
+            .table = stages.table,
+            .frame_locs = .empty,
+        };
+    }
+
+    fn copy(stages: *const Stages) Allocator.Error!Mir {
+        var mir = stages.now();
+        var list = stages.insts.toMultiArrayList();
+        list = try list.clone(stages.arena);
+        mir.instructions = list.slice();
+        mir.extra = try stages.arena.dupe(u32, stages.extra);
+        return mir;
+    }
+};
+
+/// `registers` is `null` if no slot should move to a register.
+pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []u32, table: []const Mir.Inst.Index, frame_sizes: []const u31, interface: DeadMoves.Interface, registers: ?SlotRegisters.Target) Allocator.Error!void {
+    return runStages(gpa, ip, insts, extra, table, frame_sizes, interface, registers, null);
+}
+
+fn runStages(
+    gpa: Allocator,
+    ip: *const InternPool,
+    insts: Slice,
+    extra: []u32,
+    table: []const Mir.Inst.Index,
+    frame_sizes: []const u31,
+    interface: DeadMoves.Interface,
+    registers: ?SlotRegisters.Target,
+    stages: ?*Stages,
+) Allocator.Error!void {
     var slots: Slots = .{
         .gpa = gpa,
         .ip = ip,
@@ -163,8 +219,9 @@ pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []u32, ta
         gpa.free(slots.labels);
         gpa.free(slots.table_ends);
         slots.states.deinit(gpa);
+        slots.accesses.deinit(gpa);
     }
-    if (!slots.excludeAddressed()) return;
+    if (!try slots.excludeAddressed()) return;
     slots.labels = try gpa.alloc(u32, insts.len + 1);
     slots.findLabels(table);
     slots.table_ends = try gpa.alloc(u32, table.len);
@@ -173,16 +230,48 @@ pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []u32, ta
     defer gpa.free(infos);
     var dead: DeadMoves = .init(&slots, table, interface, infos);
     try slots.reuse(&dead);
-    dead.run(interface.calls);
+    slots.findAccesses();
+    if (registers) |target| {
+        var pass: SlotRegisters = .{ .slots = &slots, .dead = &dead, .infos = infos, .returned_vectors = interface.ret_vectors };
+        defer pass.deinit();
+        const has_cells = try pass.init(frame_sizes.len, target);
+        dead.findNeeded(interface.calls, if (has_cells) &pass else null);
+        if (has_cells) {
+            const before = if (stages) |s| try s.copy() else null;
+            if (pass.apply(&dead, slots.savedRegisters(interface.cc), target)) if (stages) |s| {
+                s.moved = .{ before.?, try s.copy() };
+            };
+        }
+        dead.remove();
+    } else dead.run(interface.calls);
     if (try slots.dropStores(frame_sizes)) dead.remove();
 }
 
-/// Returns whether there is any access of a slot, copy, extension or `lea`.
-fn excludeAddressed(slots: *Slots) bool {
+pub const Direct = struct {
+    index: Mir.Inst.Index,
+    access: Access = undefined,
+    /// For `SlotRegisters`.
+    cell: u32 = undefined,
+    use: SlotRegisters.Use = undefined,
+};
+
+/// The registers that the function saves at its start.
+fn savedRegisters(slots: *const Slots, cc: std.lang.CallingConvention.Tag) u16 {
+    const start = @min(slots.ops.len, 32);
+    const index = std.mem.findScalar(Mir.Inst.Ops, slots.ops[0..start], .pseudo_push_reg_list) orelse return 0;
+    const regs = abi.getCalleePreservedRegs(cc);
+    var saved: u16 = 0;
+    var it = slots.datas[index].reg_list.iterator(.{});
+    while (it.next()) |i| saved |= DeadMoves.bitOf(regs[i]);
+    return saved;
+}
+
+/// Collects the accesses of slots. Returns whether there is any, or a copy, extension or `lea`.
+fn excludeAddressed(slots: *Slots) Allocator.Error!bool {
     for ([_]bits.FrameIndex{ .ret_addr, .base_ptr, .stack_frame, .call_frame }) |frame|
         slots.excluded.set(@backingInt(frame));
     var any = false;
-    for (slots.tags, slots.ops, slots.datas) |tag, op, data| {
+    for (slots.tags, slots.ops, slots.datas, 0..) |tag, op, data, index| {
         switch (op) {
             .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => slots.excluded.set(@backingInt(data.fa.index)),
             .rr => switch (tag) {
@@ -193,6 +282,7 @@ fn excludeAddressed(slots: *Slots) bool {
                 if (tag == .lea) any = true;
                 const mem = memory(slots.extra, payload);
                 if (mem.info.base != .frame) continue;
+                try slots.accesses.append(slots.gpa, .{ .index = @intCast(index) });
                 if (tag == .lea or tag == .pseudo) slots.excluded.set(mem.base) else any = true;
             },
         }
@@ -658,7 +748,7 @@ fn isThreadLocal(slots: *const Slots, op: Mir.Inst.Ops, data: Mir.Inst.Data) boo
 }
 
 /// Returns `null` for an instruction without direct access to a slot.
-fn accessOf(slots: *const Slots, tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) ?Access {
+pub fn accessOf(slots: *const Slots, tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) ?Access {
     const mem = memory(slots.extra, memoryPayload(op, data) orelse return null);
     if (mem.info.base != .frame) return null;
     // A bit offset in a register can reach beyond the operand.
@@ -680,7 +770,7 @@ fn trackable(slots: *const Slots, access: Access) ?Bytes {
     return .{ .frame = @intCast(access.frame), .off = access.off, .size = @intCast(access.size) };
 }
 
-fn kill(slots: *Slots, index: Mir.Inst.Index) void {
+pub fn kill(slots: *Slots, index: Mir.Inst.Index) void {
     slots.tags[index] = .pseudo;
     slots.ops[index] = .pseudo_dead_none;
     slots.datas[index] = .{ .none = .{} };
@@ -787,7 +877,9 @@ const InternPool = @import("../../InternPool.zig");
 const isJump = @import("Jumps.zig").isJump;
 const Mir = @import("Mir.zig");
 const Register = bits.Register;
+const RegistersCheck = @import("RegistersCheck.zig");
 const SlotCheck = @import("SlotCheck.zig");
 const SlotCopies = @import("SlotCopies.zig");
+const SlotRegisters = @import("SlotRegisters.zig");
 const std = @import("std");
 const Zcu = @import("../../Zcu.zig");

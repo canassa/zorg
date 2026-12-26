@@ -23,6 +23,7 @@ const Mir = @import("Mir.zig");
 const CopyLayout = @import("CopyLayout.zig");
 const InlineDebug = @import("InlineDebug.zig");
 const Promotion = @import("Promotion.zig");
+const SlotRegisters = @import("SlotRegisters.zig");
 const Slots = @import("Slots.zig");
 const Zcu = @import("../../Zcu.zig");
 const Module = @import("../../Module.zig");
@@ -1187,10 +1188,19 @@ fn generateInner(
             interface.symbols = if (mod.pic) .pcrel else .absolute;
         for (function.ret_mcv.short.getRegs()) |reg| interface.ret |= DeadMoves.bitOf(reg);
         interface.ret |= DeadMoves.bitOf(function.err_ret_trace_reg);
-        if (zcu.comp.debug_slots == .verify) Slots.runVerified(gpa, ip, insts, extra, table, frame_sizes, interface, function.target) catch |err| switch (err) {
+        for (function.ret_mcv.short.getRegs()) |reg| if (reg.isClass(.sse)) {
+            interface.ret_vectors |= @as(u16, 1) << @intCast(reg.enc());
+        };
+        // In Debug, compile time is more important.
+        const registers: ?SlotRegisters.Target = if (zcu.comp.debug_slot_registers and mod.optimize_mode != .debug and
+            fn_info.cc == .auto and function.target.cpu.arch == .x86_64)
+            .init(function.target)
+        else
+            null;
+        if (zcu.comp.debug_slots == .verify) Slots.runVerified(gpa, ip, insts, extra, table, frame_sizes, interface, registers, function.target) catch |err| switch (err) {
             error.SlotCheckFailed => return function.fail("wrong use of a stack slot in '{f}' (Zig compiler bug)", .{fmtNav(func.owner_nav, ip)}),
             else => |e| return e,
-        } else try Slots.run(gpa, ip, insts, extra, table, frame_sizes, interface);
+        } else try Slots.run(gpa, ip, insts, extra, table, frame_sizes, interface, registers);
     }
 
     const loop_heads: []const Mir.Inst.Index = if (alignsLoops(bin_file, mod) and

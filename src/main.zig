@@ -820,6 +820,8 @@ const compile_usage =
     \\                               'off', in every optimization mode
     \\  --debug-slots=[mode]         Use registers instead of stack slots with the same value in the
     \\                               x86_64 backend: on, off, or verify to check each function
+    \\  --debug-slot-registers=[on]  Move stack slots to registers that nothing else uses in the
+    \\                               x86_64 backend: on or off
     \\  --debug-registers=[g,v,s,r]  Leave the register allocator of the x86_64 backend [g] general
     \\                               purpose and [v] vector registers (0 for all), chosen with the
     \\                               seed [s], in functions with a hash in the range [r] (0-ffff)
@@ -955,6 +957,7 @@ fn buildOutputType(
     var auto_inline: ?Air.Inline.Override = null;
     var debug_inline_stats = false;
     var debug_slots: @FieldType(Compilation.CreateOptions, "debug_slots") = .on;
+    var debug_slot_registers = true;
     var debug_registers: ?RegisterStress = null;
     var verbose_link = (native_os != .wasi or builtin.link_libc) and
         EnvVar.ZIG_VERBOSE_LINK.isSet(environ_map);
@@ -1523,6 +1526,14 @@ fn buildOutputType(
                         } else {
                             warn("Zig was compiled without debug extensions. --debug-slots has no effect.", .{});
                         }
+                    } else if (mem.cutPrefix(u8, arg, "--debug-slot-registers=")) |rest| {
+                        if (!build_options.enable_debug_extensions) {
+                            warn("Zig was compiled without debug extensions. --debug-slot-registers has no effect.", .{});
+                        } else if (mem.eql(u8, rest, "on")) {
+                            debug_slot_registers = true;
+                        } else if (mem.eql(u8, rest, "off")) {
+                            debug_slot_registers = false;
+                        } else fatal("expected 'on' or 'off' after --debug-slot-registers=, found '{s}'", .{rest});
                     } else if (mem.cutPrefix(u8, arg, "--debug-registers=")) |rest| {
                         if (build_options.enable_debug_extensions) {
                             debug_registers = RegisterStress.parse(rest) orelse
@@ -3805,6 +3816,7 @@ fn buildOutputType(
         .auto_inline = auto_inline,
         .debug_inline_stats = debug_inline_stats,
         .debug_slots = debug_slots,
+        .debug_slot_registers = debug_slot_registers,
         .debug_registers = debug_registers,
         .enable_link_snapshots = enable_link_snapshots,
         .install_name = install_name,

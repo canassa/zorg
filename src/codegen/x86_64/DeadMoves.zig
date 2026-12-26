@@ -40,6 +40,8 @@ pub const Interface = struct {
     calls: []const Call,
     /// Hold the result when the function returns.
     ret: u16,
+    /// The vector registers among them, by their number.
+    ret_vectors: u16 = 0,
     cc: std.lang.CallingConvention,
     symbols: Addresses.Symbols = .none,
 };
@@ -129,6 +131,8 @@ pub const Info = struct {
     changed: u16 = 0,
     /// This is a call that does not return.
     ends: bool = false,
+    /// For `SlotRegisters`.
+    use: SlotRegisters.Use = .none,
 
     /// All general purpose registers that are not the same afterwards, even if only some of their bytes change.
     /// `null` if the instruction can do more than that, or the next one does not always run.
@@ -164,7 +168,14 @@ pub fn init(slots: *const Slots, table: []const Mir.Inst.Index, interface: Inter
     return dead;
 }
 
+/// `add` ran for all instructions.
 pub fn run(dead: *DeadMoves, calls: []const Call) void {
+    dead.findNeeded(calls, null);
+    dead.remove();
+}
+
+/// Finds out what is needed at each label, and with it where the slots in `registers` are.
+pub fn findNeeded(dead: *DeadMoves, calls: []const Call, registers: ?*SlotRegisters) void {
     for (calls) |call| {
         const data = dead.datas[call.inst];
         const callee: u16 = if (dead.ops[call.inst] == .r) bitOf(data.r.r1) else addressOf(dead.extra, dead.ops[call.inst], data);
@@ -175,17 +186,24 @@ pub fn run(dead: *DeadMoves, calls: []const Call) void {
             .ends = !call.returns,
         };
     }
-    if (std.mem.findScalar(u32, dead.labels, Slots.opaque_label) != null) while (dead.walk(false)) {};
-    dead.remove();
+    const has_loop = std.mem.findScalar(u32, dead.labels, Slots.opaque_label) != null;
+    if (registers) |pass| {
+        while (dead.walk(.slots, pass) and has_loop) {}
+    } else if (has_loop) while (dead.walk(.registers, {})) {};
 }
 
 /// Removes what is not read any more after other instructions went away.
 pub fn remove(dead: *DeadMoves) void {
-    _ = dead.walk(true);
+    _ = dead.walk(.last, {});
 }
 
 /// Returns whether a label that comes before a jump to it needs more registers than was known at the jump.
-fn walk(dead: *DeadMoves, comptime is_last: bool) bool {
+fn walk(dead: *DeadMoves, comptime kind: enum { registers, slots, last }, pass: if (kind == .slots) *SlotRegisters else void) bool {
+    const is_last = kind == .last;
+    if (kind == .slots) pass.restart();
+    defer if (kind == .slots) {
+        pass.is_first_walk = false;
+    };
     var changed = false;
     var live: Set = .all;
     // The registers whose values a label or a jump behind this needs. `Retarget` can not do anything about them.
@@ -198,28 +216,38 @@ fn walk(dead: *DeadMoves, comptime is_last: bool) bool {
         const tag = dead.tags[index];
         if (op != .pseudo_dead_none) {
             switch (tag) {
-                .ret, .ud => live = .none,
+                .ret, .ud => {
+                    live = .none;
+                    if (kind == .slots) pass.end(false);
+                },
                 .call => if (info.ends) {
                     live = .none;
+                    if (kind == .slots) pass.end(true);
                 },
                 .j => if (op != .inst) {
                     live = .none;
-                    for (dead.targetsOf(@intCast(index))) |target| live = live.merge(dead.infos[target].live);
+                    const targets = dead.targetsOf(@intCast(index));
+                    for (targets) |target| live = live.merge(dead.infos[target].live);
+                    if (kind == .slots) pass.jumpTable(@intCast(index), targets);
                 } else if (dead.datas[index].inst.fixes == ._mp) {
                     live = .none;
+                    if (kind == .slots) pass.end(false);
                 },
                 else => {},
             }
             // Nothing gets behind this, except for the targets of a table.
             if (is_last and (info.effect == .end or info.ends)) leaving = live.regs();
             if (isJump(tag, op)) {
-                const target = dead.infos[dead.datas[index].inst.inst].live;
+                const label = dead.datas[index].inst.inst;
+                if (kind == .slots) pass.jump(@intCast(index), label);
+                const target = dead.infos[label].live;
                 live = live.merge(target);
                 if (is_last) leaving |= target.regs();
             }
             if (is_last and tag == .lea) if (Addresses.fold(dead, @intCast(index), live)) |regs| {
                 live = live.without(info.writes).merge(.whole(regs));
             };
+            if (kind == .slots) pass.step(@intCast(index), info, live);
             const is_needed = info.result.overlaps(live.merge(dead.kept));
             if (is_needed and !(is_last and (Extensions.merge(dead, @intCast(index), live) or
                 tag == .mov and op == .rr and Retarget.merge(dead, @intCast(index), live, leaving))))
@@ -234,6 +262,9 @@ fn walk(dead: *DeadMoves, comptime is_last: bool) bool {
         }
         if (dead.labels[index] == Slots.no_label) continue;
         if (dead.labels[index] == Slots.opaque_label and live.without(info.live) != Set.none) changed = true;
+        if (kind == .slots) {
+            if (pass.label(@intCast(index)) and dead.labels[index] == Slots.opaque_label) changed = true;
+        }
         info.live = info.live.merge(live);
         if (is_last) leaving = info.live.regs();
     }
@@ -241,7 +272,7 @@ fn walk(dead: *DeadMoves, comptime is_last: bool) bool {
 }
 
 /// The labels that a jump through a table can lead to. Without knowing its table, these are those of all tables.
-fn targetsOf(dead: *const DeadMoves, index: Mir.Inst.Index) []const Mir.Inst.Index {
+pub fn targetsOf(dead: *const DeadMoves, index: Mir.Inst.Index) []const Mir.Inst.Index {
     const start = Slots.tableStart(dead.tags[index], dead.ops[index], dead.datas[index], dead.extra, dead.table.len) orelse
         return dead.table;
     const end = dead.table_ends[start];
@@ -522,6 +553,7 @@ const isJump = @import("Jumps.zig").isJump;
 const Mir = @import("Mir.zig");
 const Register = bits.Register;
 const Retarget = @import("Retarget.zig");
+const SlotRegisters = @import("SlotRegisters.zig");
 const Slots = @import("Slots.zig");
 const std = @import("std");
 

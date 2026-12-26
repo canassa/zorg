@@ -186,6 +186,8 @@ auto_inline: ?Air.Inline.Override,
 debug_inline_stats: bool,
 /// `--debug-slots`
 debug_slots: SlotsMode,
+/// `--debug-slot-registers`
+debug_slot_registers: bool,
 /// `--debug-registers`. Always `null` without debug extensions.
 debug_registers: ?RegisterStress,
 alloc_failure_occurred: bool = false,
@@ -1578,6 +1580,7 @@ pub const CreateOptions = struct {
     auto_inline: ?Air.Inline.Override = null,
     debug_inline_stats: bool = false,
     debug_slots: SlotsMode = .on,
+    debug_slot_registers: bool = true,
     debug_registers: ?RegisterStress = null,
     /// Normally when you create a `Compilation`, Zig will automatically build
     /// and link in required dependencies, such as compiler-rt and libc. When
@@ -2155,6 +2158,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .check_incremental = options.check_incremental,
             .auto_inline = options.auto_inline,
             .debug_slots = options.debug_slots,
+            .debug_slot_registers = options.debug_slot_registers,
             .debug_registers = options.debug_registers,
             .debug_inline_stats = options.debug_inline_stats,
             .root_name = root_name,
@@ -2316,6 +2320,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 hash.add(error_limit);
                 hash.add(Air.Inline.Override.cacheKey(options.auto_inline));
                 hash.add(options.debug_slots);
+                hash.add(options.debug_slot_registers);
                 hash.add(RegisterStress.cacheKey(options.debug_registers));
 
                 // Here we put the root source file path name, but *not* with addFile.
@@ -3405,6 +3410,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
         man.hash.add(zcu.error_limit);
         man.hash.add(Air.Inline.Override.cacheKey(comp.auto_inline));
         man.hash.add(comp.debug_slots);
+        man.hash.add(comp.debug_slot_registers);
         man.hash.add(RegisterStress.cacheKey(comp.debug_registers));
     } else {
         cache_helpers.addModule(&man.hash, comp.root_mod);
@@ -7510,6 +7516,7 @@ fn buildOutputFromZig(
         // Only for `--debug-rt`: a flag of the root module does not change optimized libraries.
         .auto_inline = if (optimize_mode == .debug) comp.auto_inline else null,
         .debug_slots = comp.debug_slots,
+        .debug_slot_registers = comp.debug_slot_registers,
         .debug_registers = comp.debug_registers,
     }) catch |err| switch (err) {
         error.CreateFail => {

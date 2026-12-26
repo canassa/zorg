@@ -605,12 +605,12 @@ const State = struct {
 };
 
 /// All of the slot if `size` is 0.
-const Mem = struct {
+pub const Mem = struct {
     frame: u32,
     off: i32,
     size: u32,
 
-    fn overlaps(a: Mem, b: Mem) bool {
+    pub fn overlaps(a: Mem, b: Mem) bool {
         if (a.frame != b.frame) return false;
         if (a.size == 0 or b.size == 0) return true;
         return a.off < b.off + @as(i32, @intCast(b.size)) and b.off < a.off + @as(i32, @intCast(a.size));
@@ -644,19 +644,8 @@ pub fn run(
     defer arena_state.deinit();
     var lower_before: Lower = .{ .target = target, .allocator = gpa, .mir = before, .cc = interface.cc, .src_loc = .unneeded };
     var lower_after: Lower = .{ .target = target, .allocator = gpa, .mir = after, .cc = interface.cc, .src_loc = .unneeded };
-    var check: SlotCheck = .{
-        .arena = arena_state.allocator(),
-        .scratch = .{ .init(gpa), .init(gpa) },
-        .ip = ip,
-        .before = before,
-        .after = after,
-        .lower_before = &lower_before,
-        .lower_after = &lower_after,
-        .returned = interface.ret | DeadMoves.bitOf(.rsp) | DeadMoves.bitOf(.rbp),
-    };
-    defer for (&check.scratch) |*scratch| scratch.deinit();
-    for (interface.calls) |call| try check.calls.put(check.arena, call.inst, call);
-    for (abi.getCalleePreservedRegs(interface.cc)) |reg| check.returned |= DeadMoves.bitOf(reg);
+    var check: SlotCheck = try .init(gpa, arena_state.allocator(), ip, interface, &lower_before, &lower_after);
+    defer check.deinit();
     try check.findAddressed();
     try check.findPreds();
     try check.findUses();
@@ -666,6 +655,34 @@ pub fn run(
         if (check.rounds == 200) return check.fail(0, "the values do not settle");
     }
     _ = try check.walk(true);
+}
+
+/// Without what only this check needs to know.
+pub fn init(
+    gpa: Allocator,
+    arena: Allocator,
+    ip: *const InternPool,
+    interface: DeadMoves.Interface,
+    lower_before: *Lower,
+    lower_after: *Lower,
+) Allocator.Error!SlotCheck {
+    var check: SlotCheck = .{
+        .arena = arena,
+        .scratch = .{ .init(gpa), .init(gpa) },
+        .ip = ip,
+        .before = lower_before.mir,
+        .after = lower_after.mir,
+        .lower_before = lower_before,
+        .lower_after = lower_after,
+        .returned = interface.ret | DeadMoves.bitOf(.rsp) | DeadMoves.bitOf(.rbp),
+    };
+    for (interface.calls) |call| try check.calls.put(arena, call.inst, call);
+    for (abi.getCalleePreservedRegs(interface.cc)) |reg| check.returned |= DeadMoves.bitOf(reg);
+    return check;
+}
+
+pub fn deinit(check: *SlotCheck) void {
+    for (&check.scratch) |*scratch| scratch.deinit();
 }
 
 fn temp(check: *SlotCheck) Allocator {
@@ -678,7 +695,7 @@ fn swap(check: *SlotCheck) void {
     _ = check.scratch[check.current].reset(.retain_capacity);
 }
 
-fn fail(check: *const SlotCheck, index: Index, reason: []const u8) Error {
+pub fn fail(check: *const SlotCheck, index: Index, reason: []const u8) Error {
     print("stack slot check: {s} at MIR instruction {d}\n", .{ reason, index });
     for (index -| 12..@min(index + 4, check.before.instructions.len)) |i| {
         for ([_]*Lower{ check.lower_before, check.lower_after }, [_][]const u8{ "before", " after" }) |lower, name| {
@@ -689,15 +706,14 @@ fn fail(check: *const SlotCheck, index: Index, reason: []const u8) Error {
     return error.SlotCheckFailed;
 }
 
-fn isChanged(before: Mir, after: Mir, index: Index) bool {
+pub fn isChanged(before: Mir, after: Mir, index: Index) bool {
     return before.instructions.items(.tag)[index] != after.instructions.items(.tag)[index] or
         before.instructions.items(.ops)[index] != after.instructions.items(.ops)[index] or
         !std.mem.eql(u8, std.mem.asBytes(&before.instructions.items(.data)[index]), std.mem.asBytes(&after.instructions.items(.data)[index]));
 }
 
 /// The slot that an operand accesses. `null` for other memory.
-fn slotOf(check: *const SlotCheck, op: Operand) ?Mem {
-    _ = check;
+pub fn slotOf(op: Operand) ?Mem {
     const mem = switch (op) {
         .mem => |mem| mem,
         else => return null,
@@ -725,7 +741,7 @@ fn slotOf(check: *const SlotCheck, op: Operand) ?Mem {
     }
 }
 
-fn isThreadLocal(check: *const SlotCheck, op: Operand) bool {
+pub fn isThreadLocal(check: *const SlotCheck, op: Operand) bool {
     return switch (op) {
         .mem => |mem| switch (mem.base()) {
             .nav => |nav| check.ip.getNav(nav).resolved.?.@"threadlocal",
@@ -746,7 +762,7 @@ const Lowered = struct {
     }
 };
 
-fn lowered(check: *SlotCheck, lower: *Lower, index: Index) Error!Lowered {
+pub fn lowered(check: *SlotCheck, lower: *Lower, index: Index) Error!Lowered {
     return if (lower.lowerMir(index)) |result| .{ .insts = result.insts, .relocs = result.relocs } else |_| check.fail(index, "can not lower");
 }
 
@@ -754,14 +770,14 @@ fn findAddressed(check: *SlotCheck) Error!void {
     for (0..check.before.instructions.len) |index| {
         for ((try check.lowered(check.lower_before, @intCast(index))).insts) |inst| {
             const is_address = inst.encoding.mnemonic == .lea;
-            for (inst.ops) |op| if (check.slotOf(op)) |mem| {
+            for (inst.ops) |op| if (slotOf(op)) |mem| {
                 if (is_address or mem.frame != 0 and mem.frame < bits.FrameIndex.named_count) try check.addressed.put(check.arena, mem.frame, {});
             };
         }
     }
 }
 
-fn findPreds(check: *SlotCheck) Error!void {
+pub fn findPreds(check: *SlotCheck) Error!void {
     const insts = check.before.instructions;
     for (insts.items(.ops), insts.items(.data)) |op, data| {
         const start = tableOffset(check.before, op, data) orelse continue;
@@ -785,7 +801,7 @@ fn isTableStart(check: *const SlotCheck, offset: u32) bool {
 
 /// All labels that the old instruction can lead to through a table: from the offset that it has, up to where
 /// another instruction says that a table starts. All of the function if it has a strange offset.
-fn tableLabels(check: *const SlotCheck, index: Index) []const Index {
+pub fn tableLabels(check: *const SlotCheck, index: Index) []const Index {
     const insts = check.before.instructions;
     const table = check.before.table;
     const start = tableOffset(check.before, insts.items(.ops)[index], insts.items(.data)[index]) orelse return &.{};
@@ -804,7 +820,7 @@ fn addPred(check: *SlotCheck, label: Index, from: Index) Error!void {
     if (std.mem.findScalar(Index, gop.value_ptr.items, from) == null) try gop.value_ptr.append(check.arena, from);
 }
 
-fn jumpTarget(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) ?Index {
+pub fn jumpTarget(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) ?Index {
     return switch (op) {
         .inst => if (tag == .j) data.inst.inst else null,
         .pseudo_j_z_and_np_inst, .pseudo_j_nz_or_p_inst => data.inst.inst,
@@ -1029,7 +1045,7 @@ fn dropNew(check: *SlotCheck, label: Index, state: *State) Error!void {
 const Kind = enum { nothing, reads, writes_first, writes_ax_dx, call, anything };
 
 /// What an instruction writes, from the description of each one in the Intel manual.
-fn kindOf(inst: Instruction) Kind {
+pub fn kindOf(inst: Instruction) Kind {
     if (inst.prefix == .directive) return .nothing;
     if (inst.prefix != .none and inst.prefix != .lock) return .anything;
     const name = @tagName(inst.encoding.mnemonic);
@@ -1091,7 +1107,7 @@ fn regId(op: Operand) ?u4 {
 }
 
 /// The width of a general purpose register.
-fn regBytes(reg: Register) u8 {
+pub fn regBytes(reg: Register) u8 {
     return switch (reg.size()) {
         .byte, .low_byte, .high_byte => 1,
         .word => 2,
@@ -1112,7 +1128,7 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction, symbo
         },
         .anything => {
             for (0..16) |id| state.define(@intCast(id), index);
-            for (inst.ops) |op| if (check.slotOf(op)) |mem| state.overwrite(.{ .frame = mem.frame, .off = 0, .size = 0 });
+            for (inst.ops) |op| if (slotOf(op)) |mem| state.overwrite(.{ .frame = mem.frame, .off = 0, .size = 0 });
             return;
         },
         .writes_first, .writes_ax_dx => {},
@@ -1123,7 +1139,7 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction, symbo
         return;
     }
     const mnemonic = inst.encoding.mnemonic;
-    if (check.slotOf(inst.ops[0])) |mem_first| {
+    if (slotOf(inst.ops[0])) |mem_first| {
         var mem = mem_first;
         switch (mnemonic) {
             // The bit offset can be larger than the operand.
@@ -1174,7 +1190,7 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction, symbo
             }
             return state.copy(id, source, regBytes(inst.ops[1].reg), dest_size, index);
         };
-        if (check.slotOf(inst.ops[1])) |mem| if (mem.size > 0 and mem.size <= 8 and !check.addressed.contains(mem.frame)) {
+        if (slotOf(inst.ops[1])) |mem| if (mem.size > 0 and mem.size <= 8 and !check.addressed.contains(mem.frame)) {
             const size: u8 = @intCast(mem.size);
             state.unify(mem.frame, mem.off);
             if (state.find(mem.frame, mem.off, size)) |slot| {
@@ -1214,7 +1230,7 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction, symbo
         state.addressOf(&state.regs, inst.ops[1].mem, symbol_off)
     else
         null;
-    if (mnemonic == .movsx or mnemonic == .movsxd) if (check.slotOf(inst.ops[1])) |mem| if (mem.size > 0 and mem.size <= 4 and !check.addressed.contains(mem.frame)) {
+    if (mnemonic == .movsx or mnemonic == .movsxd) if (slotOf(inst.ops[1])) |mem| if (mem.size > 0 and mem.size <= 4 and !check.addressed.contains(mem.frame)) {
         const size: u8 = @intCast(mem.size);
         state.unify(mem.frame, mem.off);
         if (state.find(mem.frame, mem.off, size)) |slot| if (State.signExtended(slot.toReg(), size, dest_size)) |reg| {
@@ -1251,7 +1267,7 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction, symbo
 }
 
 /// Without r12 to r15, which every callee preserves, and the registers of the frame.
-fn writtenByCall(check: *const SlotCheck, index: Index) u16 {
+pub fn writtenByCall(check: *const SlotCheck, index: Index) u16 {
     const call = check.calls.get(index) orelse return 0xfff & ~(DeadMoves.bitOf(.rsp) | DeadMoves.bitOf(.rbp));
     return call.writes;
 }
@@ -1269,7 +1285,7 @@ fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!
         const old = before[0];
         if (verify) try check.verifyMissing(index, state, old, code_before.offsetOf(0, 1));
         check.is_kept = false;
-        for (old.ops) |op| if (check.slotOf(op)) |mem| try state.spread(check.temp(), mem);
+        for (old.ops) |op| if (slotOf(op)) |mem| try state.spread(check.temp(), mem);
         state.nameAddress(index, old);
         try check.step(index, state, old, code_before.offsetOf(0, 1));
         if (!check.is_kept) if (regId(old.ops[0])) |id| {
@@ -1277,13 +1293,13 @@ fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!
         };
         if (flagsOf(old).writes != .none) state.same_flags = false;
     } else if (before.len == 1 and after.len == 1 and isExtendingLoad(before[0], after[0]) and !check.isThreadLocal(before[0].ops[1])) {
-        for (before[0].ops) |op| if (check.slotOf(op)) |mem| try state.spread(check.temp(), mem);
+        for (before[0].ops) |op| if (slotOf(op)) |mem| try state.spread(check.temp(), mem);
         if (verify) try check.verifyLoad(index, state, before[0].ops[1], after[0].ops[1], code_before.offsetOf(0, 1), code_after.offsetOf(0, 1));
         try check.stepExtendingLoad(index, state, before[0], after[0], code_before.offsetOf(0, 1));
     } else {
         if (before.len != after.len) return check.fail(index, "another number of instructions");
         for (before, after, 0..) |old, new, i| {
-            for (old.ops) |op| if (check.slotOf(op)) |mem| try state.spread(check.temp(), mem);
+            for (old.ops) |op| if (slotOf(op)) |mem| try state.spread(check.temp(), mem);
             state.nameAddress(index, old);
             state.nameAddress(index, new);
             if (verify) {
@@ -1319,8 +1335,8 @@ fn stepBoth(check: *SlotCheck, index: Index, state: *State, verify: bool) Error!
 /// How many bytes both store from registers to the same slot, if those bytes are the same. Otherwise 0.
 fn storedBytes(check: *const SlotCheck, state: *const State, old: Instruction, new: Instruction) u8 {
     if (old.encoding.mnemonic != .mov or new.encoding.mnemonic != .mov) return 0;
-    const mem = check.slotOf(old.ops[0]) orelse return 0;
-    if (!std.meta.eql(@as(?Mem, mem), check.slotOf(new.ops[0]))) return 0;
+    const mem = slotOf(old.ops[0]) orelse return 0;
+    if (!std.meta.eql(@as(?Mem, mem), slotOf(new.ops[0]))) return 0;
     if (mem.size == 0 or mem.size > 8 or check.addressed.contains(mem.frame)) return 0;
     for ([_]Operand{ old.ops[1], new.ops[1] }) |op| if (op != .reg or op.reg.class() != .general_purpose) return 0;
     if (state.sameBytes(regId(old.ops[1]).?, regId(new.ops[1]).?) < mem.size) return 0;
@@ -1445,7 +1461,7 @@ fn stepNew(state: *State, inst: Instruction, written_by_call: u16) void {
 }
 
 /// 0 if it is not known.
-fn operandBytes(op: Operand) u8 {
+pub fn operandBytes(op: Operand) u8 {
     return switch (op) {
         .reg => |reg| regBytes(reg),
         .mem => |mem| switch (mem) {
@@ -1468,7 +1484,7 @@ const Flags = struct {
     writes: enum { none, some, all },
 };
 
-fn flagsOf(inst: Instruction) Flags {
+pub fn flagsOf(inst: Instruction) Flags {
     if (inst.prefix == .directive) return .{ .reads = false, .writes = .none };
     // String instructions read only the direction, which nothing changes.
     if (inst.prefix != .none and inst.prefix != .lock) return .{ .reads = false, .writes = .some };
@@ -1489,7 +1505,7 @@ fn flagsOf(inst: Instruction) Flags {
 }
 
 /// Whether the result and the flags are those of zero, whatever is in the register.
-fn isZeroing(inst: Instruction) bool {
+pub fn isZeroing(inst: Instruction) bool {
     return switch (inst.encoding.mnemonic) {
         .xor, .sub => inst.ops[1] == .reg and inst.ops[0] == .reg and inst.ops[0].reg == inst.ops[1].reg and
             inst.ops[0].reg.class() == .general_purpose and regBytes(inst.ops[0].reg) >= 4,
@@ -1507,7 +1523,7 @@ fn hasEqualOperands(state: *const State, inst: Instruction) bool {
 }
 
 /// Whether the old value of the first operand does not matter. Its upper bytes stay if it has less than 4.
-fn overwritesFirst(inst: Instruction) bool {
+pub fn overwritesFirst(inst: Instruction) bool {
     const name = @tagName(inst.encoding.mnemonic);
     return switch (inst.encoding.mnemonic) {
         // zig fmt: off
@@ -1545,7 +1561,7 @@ fn verifyMir(check: *SlotCheck, index: Index, lowered_len: usize) Error!void {
 /// Checks that an instruction which is gone did nothing but to write a register or a slot.
 fn verifyMissing(check: *SlotCheck, index: Index, state: *const State, old: Instruction, symbol_off: i32) Error!void {
     if (old.prefix != .none or kindOf(old) != .writes_first or old.encoding.mnemonic == .pop) return check.fail(index, "a missing instruction");
-    if (check.slotOf(old.ops[0])) |mem| {
+    if (slotOf(old.ops[0])) |mem| {
         if (check.addressed.contains(mem.frame)) return check.fail(index, "a missing store to memory with an address");
         if (mem.frame < bits.FrameIndex.named_count) return check.fail(index, "a missing store to a named frame");
         const name = @tagName(old.encoding.mnemonic);
@@ -1557,7 +1573,7 @@ fn verifyMissing(check: *SlotCheck, index: Index, state: *const State, old: Inst
     // Lowered code finds slots through them.
     if (id == Register.rsp.id() or id == Register.rbp.id()) return check.fail(index, "a missing write to a register of the frame");
     if (old.encoding.mnemonic != .lea) for (old.ops) |op| {
-        if (op == .mem and check.slotOf(op) == null and !isInConstant(state, op.mem, symbol_off))
+        if (op == .mem and slotOf(op) == null and !isInConstant(state, op.mem, symbol_off))
             return check.fail(index, "a missing load of memory with an address");
     };
 }
@@ -1642,15 +1658,15 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
             .mem => switch (new_op) {
                 // `verifyMem` compares them if they are not slots.
                 .mem => {
-                    const old_slot = check.slotOf(old_op);
-                    const new_slot = check.slotOf(new_op);
+                    const old_slot = slotOf(old_op);
+                    const new_slot = slotOf(new_op);
                     if (old_slot != null and new_slot != null and !std.meta.eql(old_slot, new_slot)) {
                         if (is_written or kind == .anything or kind == .call) return check.fail(index, "a write to another slot");
                         try check.verifySlots(index, state, old_slot.?, new_slot.?);
                     }
                 },
                 .reg => |new_reg| {
-                    const mem = check.slotOf(old_op) orelse return check.fail(index, "a register instead of memory that is not a slot");
+                    const mem = slotOf(old_op) orelse return check.fail(index, "a register instead of memory that is not a slot");
                     if (new_reg.class() != .general_purpose or regBytes(new_reg) != mem.size) return check.fail(index, "a register of another size");
                     if (is_written) return check.fail(index, "a write to a register instead of memory");
                     try check.verifySame(index, state, regId(new_op).?, mem);
@@ -1663,7 +1679,7 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
 
 /// Checks that an operand in memory which is only read has the same bytes as before.
 fn verifyLoad(check: *SlotCheck, index: Index, state: *const State, old: Operand, new: Operand, old_off: i32, new_off: i32) Error!void {
-    if (check.slotOf(old)) |old_slot| if (check.slotOf(new)) |new_slot| {
+    if (slotOf(old)) |old_slot| if (slotOf(new)) |new_slot| {
         if (!std.meta.eql(old_slot, new_slot)) return check.verifySlots(index, state, old_slot, new_slot);
     };
     try check.verifyMem(index, state, old, new, old_off, new_off);
@@ -1688,7 +1704,7 @@ fn verifySlots(check: *SlotCheck, index: Index, state: *const State, old: Mem, n
 
 /// Checks that both operands are the same memory. `verifySlots` did so for two different slots.
 fn verifyMem(check: *SlotCheck, index: Index, state: *const State, old_op: Operand, new_op: Operand, old_off: i32, new_off: i32) Error!void {
-    if (check.slotOf(old_op)) |old_slot| if (check.slotOf(new_op)) |new_slot| {
+    if (slotOf(old_op)) |old_slot| if (slotOf(new_op)) |new_slot| {
         if (!std.meta.eql(old_slot, new_slot)) return;
     };
     const old = old_op.mem;
@@ -1820,7 +1836,7 @@ fn findUses(check: *SlotCheck) Error!void {
             else => {},
         }
         for ((try check.lowered(check.lower_after, @intCast(index))).insts) |inst| for (inst.ops, 0..) |inst_op, i| {
-            const mem = check.slotOf(inst_op) orelse continue;
+            const mem = slotOf(inst_op) orelse continue;
             const name = @tagName(inst.encoding.mnemonic);
             const writes = i == 0 and inst.prefix == .none and kindOf(inst) == .writes_first and mem.size > 0;
             const is_store = writes and
@@ -1832,7 +1848,7 @@ fn findUses(check: *SlotCheck) Error!void {
     check.first_uses[insts.len] = @intCast(check.uses.items.len);
 }
 
-fn findVariables(check: *SlotCheck) void {
+pub fn findVariables(check: *SlotCheck) void {
     const insts = check.before.instructions;
     for (insts.items(.ops), insts.items(.data)) |op, data| switch (op) {
         .pseudo_dbg_arg_ro, .pseudo_dbg_var_ro => check.addVariable(data.ro.reg),
@@ -1879,15 +1895,15 @@ const print = if (@import("builtin").is_test) ignore else std.debug.print;
 
 fn ignore(comptime _: []const u8, _: anytype) void {}
 
-const Test = struct {
+pub const Test = struct {
     insts: std.MultiArrayList(Mir.Inst) = .empty,
     extra: std.ArrayList(u32) = .empty,
 
     const gpa = std.testing.allocator;
-    const slot: bits.FrameIndex = @fromBackingInt(bits.FrameIndex.named_count);
-    const other_slot: bits.FrameIndex = @fromBackingInt(bits.FrameIndex.named_count + 1);
+    pub const slot: bits.FrameIndex = @fromBackingInt(bits.FrameIndex.named_count);
+    pub const other_slot: bits.FrameIndex = @fromBackingInt(bits.FrameIndex.named_count + 1);
 
-    const Line = union(enum) {
+    pub const Line = union(enum) {
         load: struct { Register, bits.Memory },
         store: struct { bits.Memory, Register },
         /// Stores this number.
@@ -1901,6 +1917,10 @@ const Test = struct {
         add_store: struct { Mir.Inst.Fixes, bits.Memory, Register },
         /// Multiplies rax with it.
         multiply: bits.Memory,
+        vector_store: struct { Mir.Inst.Tag, Mir.Inst.Fixes, bits.Memory, Register },
+        vector_two: struct { Mir.Inst.Tag, Mir.Inst.Fixes, Register, Register },
+        /// Copies one number of the second register, and clears those in the mask.
+        insert: struct { Register, Register, u8 },
         move: struct { Register, Register },
         number: struct { Mir.Inst.Tag, Register, u32 },
         /// Sets or changes one bit.
@@ -1932,7 +1952,7 @@ const Test = struct {
 
     const saved = abi.getCalleePreservedRegs(.auto)[0];
 
-    fn init(lines: []const Line) !Test {
+    pub fn init(lines: []const Line) !Test {
         var code: Test = .{};
         errdefer code.deinit();
         for (lines) |line| try code.insts.append(gpa, switch (line) {
@@ -1950,6 +1970,9 @@ const Test = struct {
             .lea => |x| .{ .tag = .lea, .ops = .rm, .data = .{ .rx = .{ .r1 = x[0], .payload = try code.add(x[1]) } } },
             .add_store => |x| .{ .tag = .add, .ops = .mr, .data = .{ .rx = .{ .fixes = x[0], .r1 = x[2], .payload = try code.add(x[1]) } } },
             .multiply => |mem| .{ .tag = .mul, .ops = .m, .data = .{ .x = .{ .payload = try code.add(mem) } } },
+            .vector_store => |x| .{ .tag = x[0], .ops = .mr, .data = .{ .rx = .{ .fixes = x[1], .r1 = x[3], .payload = try code.add(x[2]) } } },
+            .vector_two => |x| .{ .tag = x[0], .ops = .rr, .data = .{ .rr = .{ .fixes = x[1], .r1 = x[2], .r2 = x[3] } } },
+            .insert => |x| .{ .tag = .insert, .ops = .rri_u, .data = .{ .rri = .{ .fixes = ._ps, .r1 = x[0], .r2 = x[1], .i = x[2] } } },
             .move => |x| .{ .tag = .mov, .ops = .rr, .data = .{ .rr = .{ .r1 = x[0], .r2 = x[1] } } },
             .number => |x| .{ .tag = x[0], .ops = .ri_u, .data = .{ .ri = .{ .r1 = x[1], .i = x[2] } } },
             .bit => |x| .{ .tag = .bt, .ops = .ri_u, .data = .{ .ri = .{ .fixes = x[0], .r1 = x[1], .i = x[2] } } },
@@ -1974,6 +1997,24 @@ const Test = struct {
         return code;
     }
 
+    /// A single instruction with this operand. A number comes from the start of `extra`.
+    pub fn one(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data, mem: bits.Memory) !Test {
+        var code: Test = .{};
+        errdefer code.deinit();
+        try code.extra.append(gpa, 1);
+        _ = try code.add(mem);
+        try code.insts.append(gpa, .{ .tag = tag, .ops = op, .data = data });
+        return code;
+    }
+
+    /// Whether the CPU has the first instruction.
+    pub fn isEncodable(code: *const Test, target: *const std.Target) bool {
+        var lower: Lower = .{ .target = target, .allocator = gpa, .mir = code.mir(&.{}), .cc = .auto, .src_loc = .{ .baseline = undefined, .offset = .{ .byte_abs = 0 } } };
+        defer if (lower.err_msg) |msg| msg.destroy(gpa);
+        _ = lower.lowerMir(0) catch return false;
+        return true;
+    }
+
     fn byteSize(mem: bits.Memory) u8 {
         return Slots.byteSize(mem.mod.rm.size);
     }
@@ -1990,12 +2031,12 @@ const Test = struct {
         return payload;
     }
 
-    fn deinit(code: *Test) void {
+    pub fn deinit(code: *Test) void {
         code.insts.deinit(gpa);
         code.extra.deinit(gpa);
     }
 
-    fn mir(code: *const Test, table: []const Index) Mir {
+    pub fn mir(code: *const Test, table: []const Index) Mir {
         return .{
             .instructions = code.insts.slice(),
             .extra = code.extra.items,
@@ -2006,11 +2047,11 @@ const Test = struct {
         };
     }
 
-    fn at(base: bits.Memory.Base, disp: i32, size: bits.Memory.Size) bits.Memory {
+    pub fn at(base: bits.Memory.Base, disp: i32, size: bits.Memory.Size) bits.Memory {
         return .{ .base = base, .mod = .{ .rm = .{ .size = size, .disp = disp } } };
     }
 
-    fn qword(base: bits.Memory.Base, disp: i32) bits.Memory {
+    pub fn qword(base: bits.Memory.Base, disp: i32) bits.Memory {
         return at(base, disp, .qword);
     }
 
@@ -2018,7 +2059,7 @@ const Test = struct {
         return .{ .base = base, .mod = .{ .rm = .{ .size = .qword, .index = index, .scale = scale, .disp = disp } } };
     }
 
-    fn callsOf(lines: []const Line) ![]DeadMoves.Call {
+    pub fn callsOf(lines: []const Line) ![]DeadMoves.Call {
         var calls: std.ArrayList(DeadMoves.Call) = .empty;
         errdefer calls.deinit(gpa);
         for (lines, 0..) |line, i| if (line == .call) try calls.append(gpa, .{
@@ -2038,7 +2079,7 @@ const Test = struct {
         defer gpa.free(calls);
         const sizes: [bits.FrameIndex.named_count + 2]u31 = @splat(64);
         const insts = code.insts.slice();
-        try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto, .symbols = symbols }, &encoder.test_target);
+        try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto, .symbols = symbols }, null, &encoder.test_target);
         var left: usize = 0;
         for (insts.items(.tag), insts.items(.ops)) |tag, op| {
             if (op == .rr and (tag == .movzx or tag == .movsx)) left += 1;
@@ -2057,7 +2098,7 @@ const Test = struct {
         const count = std.mem.countScalar(Mir.Inst.Tag, insts.items(.tag), .lea);
         const extra = try gpa.dupe(u32, code.extra.items);
         defer gpa.free(extra);
-        try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto, .symbols = symbols }, &encoder.test_target);
+        try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto, .symbols = symbols }, null, &encoder.test_target);
         const left = std.mem.countScalar(Mir.Inst.Tag, insts.items(.tag), .lea);
         if (left == count) try std.testing.expectEqualSlices(u32, extra, code.extra.items);
         return left;
@@ -2071,7 +2112,7 @@ const Test = struct {
         defer gpa.free(calls);
         const sizes: [bits.FrameIndex.named_count + 2]u31 = @splat(64);
         const insts = code.insts.slice();
-        try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto }, &encoder.test_target);
+        try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto }, null, &encoder.test_target);
         return insts.len - std.mem.countScalar(Mir.Inst.Ops, insts.items(.ops), .pseudo_dead_none) - 1;
     }
 
@@ -2098,7 +2139,7 @@ const Test = struct {
         defer expected.deinit();
         const sizes: [bits.FrameIndex.named_count + 2]u31 = @splat(64);
         const insts = code.insts.slice();
-        try Slots.runVerified(gpa, undefined, insts, code.extra.items, table, &sizes, .{ .calls = &.{}, .ret = DeadMoves.bitOf(.rax), .cc = .auto }, &encoder.test_target);
+        try Slots.runVerified(gpa, undefined, insts, code.extra.items, table, &sizes, .{ .calls = &.{}, .ret = DeadMoves.bitOf(.rax), .cc = .auto }, null, &encoder.test_target);
         for (0..insts.len) |index| {
             errdefer std.debug.print("instruction {d}\n", .{index});
             try std.testing.expectEqual(expected.insts.items(.ops)[index], insts.items(.ops)[index]);
@@ -2243,7 +2284,7 @@ test "the passes remove a load from a constant if nothing reads it" {
         const index = for (before, 0..) |line, i| {
             if (line == .load and line.load[0].id() == Register.rdx.id()) break i;
         } else unreachable;
-        try Slots.runVerified(Test.gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = &.{}, .ret = DeadMoves.bitOf(.rax), .cc = .auto, .symbols = .absolute }, &encoder.test_target);
+        try Slots.runVerified(Test.gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = &.{}, .ret = DeadMoves.bitOf(.rax), .cc = .auto, .symbols = .absolute }, null, &encoder.test_target);
         try std.testing.expectEqual(is_removed, insts.items(.ops)[index] == .pseudo_dead_none);
     }
 }
@@ -2263,6 +2304,21 @@ test "a load with the bytes in reverse clears the upper half" {
         );
         if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
     }
+}
+
+test "a store whose only load goes away because nothing reads the register" {
+    const slot = Test.qword(.{ .frame = Test.slot }, 0);
+    // The call keeps the load from becoming a copy of rdi.
+    const lines = [_]Test.Line{
+        .{ .store = .{ slot, .rdi } },
+        .call,
+        .{ .load = .{ .rcx, slot } },
+        .{ .number = .{ .mov, .ecx, 5 } },
+        .{ .two = .{ .add, .rax, .rcx } },
+        .ret,
+    };
+    // The number that is left is without the `ret`.
+    try std.testing.expectEqual(lines.len - 3, try Test.countAfterPass(&lines));
 }
 
 test "a load that `Retarget` changes does not become one from a constant" {

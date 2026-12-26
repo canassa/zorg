@@ -178007,6 +178007,9 @@ fn genSimplePanic(cg: *CodeGen, panic_id: Zcu.SimplePanicId) !void {
         else => unreachable,
         inline .func, .@"extern" => |func| func.owner_nav,
     } } });
+    // Without this, all registers would be needed for the panic and for the cold path behind it. In Debug, more
+    // values are still in registers when a debugger stops in the panic.
+    if (cg.mod.optimize_mode != .debug) try cg.recordCall(panic_fn_info, &call_info, &.{});
 }
 
 fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {

@@ -554,6 +554,34 @@ const State = struct {
         };
     }
 
+    /// Gives the parts of a slot that was just written the names that they have in slots with the same bytes.
+    fn nameParts(state: *State, gpa: Allocator, mem: Mem) Allocator.Error!void {
+        const count = state.slots.items.len;
+        for (0..count) |i| {
+            const new = state.slots.items[i];
+            if (new.frame != mem.frame or new.off != mem.off) continue;
+            for (0..count) |j| {
+                const source = state.slots.items[j];
+                if (!std.meta.eql(new.value, source.value) or source.frame == new.frame and source.off == new.off) continue;
+                const same: Mem = .{ .frame = source.frame, .off = source.off, .size = @min(new.size, source.size) };
+                for (0..count) |k| {
+                    var part = state.slots.items[k];
+                    if (!same.contains(.{ .frame = part.frame, .off = part.off, .size = part.end })) continue;
+                    part.frame = new.frame;
+                    part.off = new.off + (part.off - source.off);
+                    try state.addSlot(gpa, part);
+                }
+            }
+        }
+    }
+
+    fn addSlot(state: *State, gpa: Allocator, slot: Slot) Allocator.Error!void {
+        for (state.slots.items) |old| {
+            if (std.meta.eql(old, slot)) return;
+        }
+        try state.slots.append(gpa, slot);
+    }
+
     fn overwrite(state: *State, mem: Mem) void {
         var i: usize = 0;
         while (i < state.slots.items.len) {
@@ -1107,6 +1135,7 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction, symbo
             .value = whole,
         });
         state.unify(mem.frame, mem.off);
+        try state.nameParts(check.temp(), mem);
         return;
     }
     const id = regId(inst.ops[0]) orelse return;
@@ -1144,7 +1173,10 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction, symbo
                     source.zero_from = other.size;
                     source.zero_to = other.end;
                 }
-                return state.copy(id, source, size, dest_size, index);
+                state.copy(id, source, size, dest_size, index);
+                // Now these are the low bytes of the register too, under the name that it has where it is stored.
+                if (dest_size >= 4) try state.addSlot(check.temp(), .{ .frame = mem.frame, .off = mem.off, .size = size, .end = size, .value = state.regs[id].whole, .is_whole = true });
+                return;
             }
             state.define(id, index);
             const count = state.slots.items.len;
@@ -1570,7 +1602,7 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
                 if (!is_read) continue;
                 try check.verifyReg(index, state, old_id orelse continue, new_id.?, switch (mnemonic) {
                     // These can leave their first operand as it was.
-                    .bsf, .bsr => if (i == 0) 8 else regBytes(old_reg),
+                    .bsf, .bsr => if (i == 0 and regBytes(old_reg) >= 4) 8 else regBytes(old_reg),
                     else => if (old_reg.class() == .gphi) 2 else regBytes(old_reg),
                 });
             },
@@ -1824,6 +1856,8 @@ const Test = struct {
         bit: struct { Mir.Inst.Fixes, Register, u32 },
         two: struct { Mir.Inst.Tag, Register, Register },
         shift: struct { Mir.Inst.Fixes, Register, Register },
+        /// Finds the highest bit that is set.
+        scan: struct { Register, Register },
         add_load: struct { Register, bits.Memory },
         set: Register,
         /// Makes an integer from the `f32` in memory.
@@ -1869,6 +1903,7 @@ const Test = struct {
             .bit => |x| .{ .tag = .bt, .ops = .ri_u, .data = .{ .ri = .{ .fixes = x[0], .r1 = x[1], .i = x[2] } } },
             .two => |x| .{ .tag = x[0], .ops = .rr, .data = .{ .rr = .{ .r1 = x[1], .r2 = x[2] } } },
             .shift => |x| .{ .tag = .sh, .ops = .rr, .data = .{ .rr = .{ .fixes = x[0], .r1 = x[1], .r2 = x[2] } } },
+            .scan => |x| .{ .tag = .bs, .ops = .rr, .data = .{ .rr = .{ .fixes = ._r, .r1 = x[0], .r2 = x[1] } } },
             .add_load => |x| .{ .tag = .add, .ops = .rm, .data = .{ .rx = .{ .r1 = x[0], .payload = try code.add(x[1]) } } },
             .set => |reg| .{ .tag = .set, .ops = .r, .data = .{ .r = .{ .fixes = ._z, .r1 = reg } } },
             .convert => |x| .{ .tag = .cvttss2si, .ops = .rm, .data = .{ .rx = .{ .r1 = x[0], .payload = try code.add(x[1]) } } },
@@ -2239,6 +2274,112 @@ test "a copy of a byte with zeros above it to another register" {
         const end = [_]Line{ .{ .number = .{ .mov, .r12d, 0 } }, .ret };
         const out = at(.{ .reg = .rsi }, 0, .qword);
         const result = Test.check(&(source ++ old ++ [_]Line{.{ .store = .{ out, .rdx } }} ++ end), &(source ++ new ++ [_]Line{.{ .store = .{ out, .r8 } }} ++ end));
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "a register that was loaded from a slot on one path and stored to it on the other" {
+    const at = Test.at;
+    const rbx: bits.Memory.Base = .{ .reg = .rbx };
+    const slot: bits.Memory.Base = .{ .frame = Test.slot };
+    const number = at(slot, 8, .dword);
+    const Case = struct { []const u8, bool, [2]Test.Line };
+    for ([_]Case{
+        .{ "the same bytes", true, .{ .{ .load = .{ .eax, number } }, .dead } },
+        .{ "other bytes of the slot", false, .{ .{ .load = .{ .eax, at(slot, 12, .dword) } }, .dead } },
+        .{ "too few bytes", false, .{ .{ .load = .{ .ax, at(slot, 8, .word) } }, .dead } },
+        .{ "a slot that changes after the load", false, .{ .{ .load = .{ .eax, number } }, .{ .store = .{ number, .edx } } } },
+        .{ "a byte of a slot that changes after the load", false, .{ .{ .load = .{ .eax, number } }, .{ .store = .{ at(slot, 9, .byte), .dl } } } },
+        .{ "a register that changes after the load", false, .{ .{ .load = .{ .eax, number } }, .{ .number = .{ .mov, .al, 1 } } } },
+    }) |case| {
+        const name, const is_right, const path = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const head = [_]Test.Line{
+            .{ .load = .{ .rax, at(rbx, 0, .qword) } },
+            .{ .store = .{ at(slot, 8, .qword), .rax } },
+            .{ .number = .{ .mov, .eax, 5 } },
+            .{ .jump = .{ ._z, 7 } },
+            path[0],
+            path[1],
+            .{ .jump = .{ ._mp, 13 } },
+            // 7: Two values of different widths, which get a new name at line 12.
+            .{ .jump = .{ ._z, 10 } },
+            .{ .load = .{ .eax, at(rbx, 8, .dword) } },
+            .{ .jump = .{ ._mp, 12 } },
+            // 10
+            .{ .load = .{ .al, at(rbx, 16, .byte) } },
+            .{ .extend = .{ .movzx, .eax, .al } },
+            // 12
+            .{ .store = .{ number, .eax } },
+        };
+        const end = [_]Test.Line{ .{ .store = .{ at(.{ .reg = .rsi }, 0, .dword), .ecx } }, .{ .number = .{ .mov, .eax, 0 } }, .ret };
+        const result = Test.check(
+            &(head ++ [_]Test.Line{ .{ .load = .{ .ecx, number } }, .{ .extend = .{ .movsx, .rcx, .ecx } } } ++ end),
+            &(head ++ [_]Test.Line{ .dead, .{ .extend = .{ .movsx, .rcx, .eax } } } ++ end),
+        );
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "a slot that is a copy as a whole on one path and in parts on the other" {
+    const at = Test.at;
+    const slot: bits.Memory.Base = .{ .frame = Test.slot };
+    const copy: bits.Memory.Base = .{ .frame = Test.other_slot };
+    const right = [_]Test.Line{ .{ .load = .{ .cl, at(slot, 10, .byte) } }, .{ .store = .{ at(copy, 2, .byte), .cl } } };
+    const Case = struct { []const u8, bool, Test.Line, [2]Test.Line, i32 };
+    for ([_]Case{
+        .{ "the same bytes", true, .dead, right, 2 },
+        .{ "another part", false, .dead, .{ .{ .load = .{ .cl, at(slot, 9, .byte) } }, right[1] }, 2 },
+        .{ "a part in another place", false, .dead, .{ right[0], .{ .store = .{ at(copy, 3, .byte), .cl } } }, 2 },
+        .{ "a byte that only one path copies", false, .dead, right, 3 },
+        .{ "a copy that changes", false, .{ .store = .{ at(copy, 2, .byte), .r8b } }, right, 2 },
+        .{ "a source that changes", false, .{ .store = .{ at(slot, 10, .byte), .r8b } }, right, 2 },
+        .{ "another byte that changes", true, .{ .store = .{ at(copy, 1, .byte), .r8b } }, right, 2 },
+    }) |case| {
+        const name, const is_right, const change, const part, const offset = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const head = [_]Test.Line{
+            .{ .load = .{ .eax, at(.{ .reg = .rbx }, 0, .dword) } },
+            .{ .store = .{ at(slot, 8, .dword), .eax } },
+            // Gives a name to this part.
+            .{ .load = .{ .dl, at(slot, 10, .byte) } },
+            .{ .jump = .{ ._z, 7 } },
+            .{ .store = .{ at(copy, 0, .dword), .eax } },
+            change,
+            .{ .jump = .{ ._mp, 11 } },
+            // 7
+            .{ .load = .{ .cx, at(slot, 8, .word) } },
+            .{ .store = .{ at(copy, 0, .word), .cx } },
+            part[0],
+            part[1],
+        };
+        const end = [_]Test.Line{ .{ .store = .{ at(.{ .reg = .rsi }, 0, .byte), .cl } }, .{ .number = .{ .mov, .eax, 0 } }, .ret };
+        const result = Test.check(
+            &(head ++ [_]Test.Line{.{ .load = .{ .cl, at(copy, offset, .byte) } }} ++ end),
+            &(head ++ [_]Test.Line{.{ .load = .{ .cl, at(slot, 8 + offset, .byte) } }} ++ end),
+        );
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "a search for a bit reads as many bytes of its target as it can leave" {
+    const Line = Test.Line;
+    const at = Test.at;
+    const out: bits.Memory.Base = .{ .reg = .rsi };
+    const low: Line = .{ .number = .{ .mov, .cx, 31 } };
+    const scan: Line = .{ .scan = .{ .cx, .dx } };
+    const Case = struct { []const u8, bool, [4]Line, [4]Line };
+    for ([_]Case{
+        .{ "the bytes above are not read", true, .{ .{ .number = .{ .mov, .ecx, 7 } }, low, scan, .{ .store = .{ at(out, 0, .word), .cx } } }, .{ .dead, low, scan, .{ .store = .{ at(out, 0, .word), .cx } } } },
+        .{ "the bytes above are read", false, .{ .{ .number = .{ .mov, .ecx, 7 } }, low, scan, .{ .store = .{ at(out, 0, .dword), .ecx } } }, .{ .dead, low, scan, .{ .store = .{ at(out, 0, .dword), .ecx } } } },
+        .{ "the target has another value", false, .{ .{ .number = .{ .mov, .ecx, 7 } }, low, scan, .{ .store = .{ at(out, 0, .word), .cx } } }, .{ .{ .number = .{ .mov, .ecx, 7 } }, .dead, scan, .{ .store = .{ at(out, 0, .word), .cx } } } },
+        // What it does with the upper half then is not documented.
+        .{ "the upper half of a target of 4 bytes", false, .{ .{ .load = .{ .rdi, at(.{ .reg = .rbx }, 8, .qword) } }, .{ .move = .{ .edi, .edi } }, .{ .scan = .{ .edi, .edx } }, .{ .store = .{ at(out, 0, .dword), .edi } } }, .{ .{ .load = .{ .rdi, at(.{ .reg = .rbx }, 8, .qword) } }, .dead, .{ .scan = .{ .edi, .edx } }, .{ .store = .{ at(out, 0, .dword), .edi } } } },
+    }) |case| {
+        const name, const is_right, const before, const after = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const end = [_]Line{ .{ .number = .{ .mov, .eax, 0 } }, .ret };
+        const result = Test.check(&(before ++ end), &(after ++ end));
         if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
     }
 }

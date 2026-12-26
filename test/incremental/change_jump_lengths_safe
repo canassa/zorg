@@ -1,0 +1,150 @@
+#exe {
+-Osafe
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const n = @import("n.zig").n;
+
+const input = "\x00\x01\x02\x03\x04\x05\x06\x03\x07\x01\x05\x02";
+
+pub fn main() !void {
+    @setEvalBranchQuota(100000);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout_writer.interface;
+    try w.print("{d} {s} {s}\n", .{
+        n,
+        if (jumps(input, 7) == comptime jumps(input, 7)) "same" else "different",
+        if (neighbor(input) == comptime neighbor(input)) "same" else "different",
+    });
+    try w.print("{t} {d}\n", .{ if (fails(&stdout_writer.interface, 3)) |_| error.None else |err| err, n });
+}
+
+/// The code for `n` changes how far each of the jumps goes: over it, back, and out of a jump table.
+noinline fn jumps(bytes: []const u8, start: u32) u32 {
+    var x = start;
+    for (bytes) |byte| {
+        for (0..byte % 4) |k| {
+            if (k == 2) {
+                inline for (0..n) |i| x = (x ^ @as(u32, i)) +% byte;
+                continue;
+            }
+            x +%= 5;
+        }
+        switch (byte) {
+            0 => x +%= 1,
+            1 => inline for (0..n) |_| {
+                x *%= 3;
+            },
+            2 => x ^= 7,
+            3 => {
+                x >>= 1;
+                continue;
+            },
+            4 => x -%= 9,
+            5 => x = neighbor(bytes[0..byte]) ^ x,
+            6 => x = ~x,
+            7 => if (x == start) break,
+            else => {},
+        }
+        x +%= byte;
+    }
+    return x;
+}
+
+/// This one stays the same, next to one that gets bigger and smaller.
+noinline fn neighbor(bytes: []const u8) u32 {
+    var x: u32 = 1;
+    for (bytes) |byte| x = if (byte % 2 == 0) x *% 31 +% byte else x ^ byte;
+    return x;
+}
+
+/// Its jumps go over calls, whose addresses the linker fills in.
+noinline fn fails(w: *std.Io.Writer, count: u32) !void {
+    for (0..count) |i| {
+        if (i == n) return error.Reached;
+        inline for (0..n / 4) |k| if (i > k + 100) try w.print("never {d}\n", .{neighbor(input)});
+        if (i == 2) try w.print("{d}\n", .{neighbor("ab")});
+    }
+}
+#}
+#write n.zig {
+pub const n = 30;
+#}
+#update
+#check stdout {
+30 same same
+3074
+None 30
+#}
+
+#write n.zig {
+pub const n = 4;
+#}
+#update
+#check stdout {
+4 same same
+3074
+None 4
+#}
+
+#write n.zig {
+pub const n = 45;
+#}
+#update
+#check stdout {
+45 same same
+3074
+None 45
+#}
+
+#write n.zig {
+pub const n = 18;
+#}
+#update
+#check stdout {
+18 same same
+3074
+None 18
+#}
+
+#write n.zig {
+pub const n = 19;
+#}
+#update
+#check stdout {
+19 same same
+3074
+None 19
+#}
+
+#write n.zig {
+pub const n = 17;
+#}
+#update
+#check stdout {
+17 same same
+3074
+None 17
+#}
+
+#write n.zig {
+pub const n = 1;
+#}
+#update
+#check stdout {
+1 same same
+Reached 1
+#}
+
+#write n.zig {
+pub const n = 30;
+#}
+#update
+#check stdout {
+30 same same
+3074
+None 30
+#}

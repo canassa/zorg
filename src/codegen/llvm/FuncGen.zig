@@ -7461,7 +7461,11 @@ const ParamTypeIterator = struct {
                 used_regs.fpr += 1;
             },
             .float_combine => {
-                it.types_buffer[used_regs.total()] = try it.object.builder.vectorType(.normal, 2, .float);
+                // LLVM gives a vector on the stack 16 bytes, but it is one eightbyte there.
+                it.types_buffer[used_regs.total()] = if (it.free_regs.fpr > used_regs.fpr)
+                    try it.object.builder.vectorType(.normal, 2, .float)
+                else
+                    .double;
                 it.offsets_buffer[used_regs.total()] = 8 * index;
                 used_regs.fpr += 1;
             },

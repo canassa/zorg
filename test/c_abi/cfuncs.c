@@ -15840,6 +15840,9 @@ uint64_t zig_sse_then_gpr(double, double, double, double, double, double,
                           struct Struct_u64_u64);
 double zig_sse_budget_straddle(double, double, double, double, double, double,
                                double, double, struct Struct_f64_f64);
+void zig_sse_exhausted_f32_f32(double, double, double, double, double, double, double,
+                               struct Struct_f32_f32, struct Struct_f32_f32,
+                               struct Struct_f32_f32, double);
 
 union BigUnion {
     struct BigStruct a;
@@ -16340,6 +16343,32 @@ void c_test_sse_budget_straddle(void) {
     struct Struct_f64_f64 s = {100.0, 23.0};
     assert_or_panic(zig_sse_budget_straddle(10.0, 20.0, 30.0, 40.0, 50.0, 60.0,
                                             70.0, 80.0, s) == 123.0);
+}
+
+void c_sse_exhausted_f32_f32(double a, double b, double c, double d, double e, double f,
+                             double g, struct Struct_f32_f32 p, struct Struct_f32_f32 q,
+                             struct Struct_f32_f32 r, double h) {
+    assert_or_panic(a == 1.0);
+    assert_or_panic(b == 2.0);
+    assert_or_panic(c == 3.0);
+    assert_or_panic(d == 4.0);
+    assert_or_panic(e == 5.0);
+    assert_or_panic(f == 6.0);
+    assert_or_panic(g == 7.0);
+    assert_or_panic(p.a == 8.0f);
+    assert_or_panic(p.b == 9.0f);
+    assert_or_panic(q.a == 10.0f);
+    assert_or_panic(q.b == 11.0f);
+    assert_or_panic(r.a == 12.0f);
+    assert_or_panic(r.b == 13.0f);
+    assert_or_panic(h == 14.0);
+}
+
+void c_test_sse_exhausted_f32_f32(void) {
+    struct Struct_f32_f32 p = {8.0f, 9.0f};
+    struct Struct_f32_f32 q = {10.0f, 11.0f};
+    struct Struct_f32_f32 r = {12.0f, 13.0f};
+    zig_sse_exhausted_f32_f32(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, p, q, r, 14.0);
 }
 
 struct BigStruct c_big_struct_both(struct BigStruct x) {

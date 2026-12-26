@@ -18127,6 +18127,37 @@ test "win64 varargs" {
     );
 }
 
+extern fn c_sse_exhausted_f32_f32(f64, f64, f64, f64, f64, f64, f64, Struct_f32_f32, Struct_f32_f32, Struct_f32_f32, f64) void;
+extern fn c_test_sse_exhausted_f32_f32() void;
+
+test "pairs of f32 after the float parameter registers" {
+    if (builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+
+    c_sse_exhausted_f32_f32(1, 2, 3, 4, 5, 6, 7, .{ .a = 8, .b = 9 }, .{ .a = 10, .b = 11 }, .{ .a = 12, .b = 13 }, 14);
+    c_test_sse_exhausted_f32_f32();
+}
+
+export fn zig_sse_exhausted_f32_f32(
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+    g: f64,
+    p: Struct_f32_f32,
+    q: Struct_f32_f32,
+    r: Struct_f32_f32,
+    h: f64,
+) void {
+    expect(a == 1 and b == 2 and c == 3 and d == 4) catch @panic("test failure: zig_sse_exhausted_f32_f32 a to d");
+    expect(e == 5 and f == 6 and g == 7) catch @panic("test failure: zig_sse_exhausted_f32_f32 e to g");
+    expect(p.a == 8 and p.b == 9) catch @panic("test failure: zig_sse_exhausted_f32_f32 p");
+    expect(q.a == 10 and q.b == 11) catch @panic("test failure: zig_sse_exhausted_f32_f32 q");
+    expect(r.a == 12 and r.b == 13) catch @panic("test failure: zig_sse_exhausted_f32_f32 r");
+    expect(h == 14) catch @panic("test failure: zig_sse_exhausted_f32_f32 h");
+}
+
 const preserve_none_cc: ?std.lang.CallingConvention = if (builtin.zig_backend != .stage2_llvm)
     null
 else switch (builtin.cpu.arch) {

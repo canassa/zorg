@@ -456,6 +456,13 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
     info.result = Set.whole(first_bit).merge(.{ .flags = changes_flags });
 }
 
+/// For an instruction that changed after `add` ran for all of them. This is not in the order of the code any more, so
+/// it does not know which registers have the address of a constant.
+pub fn addAgain(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
+    dead.constants = 0;
+    dead.add(index, effect);
+}
+
 /// Whether the memory operand is inside of a constant without a name. A load from there never fails, and nobody can
 /// tell whether it happened. `constants`: the registers with the address of one before the instruction.
 fn isConstant(dead: *const DeadMoves, op: Mir.Inst.Ops, data: Mir.Inst.Data, constants: u16) bool {

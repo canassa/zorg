@@ -103,7 +103,7 @@ pub fn merge(dead: *DeadMoves, copy: Mir.Inst.Index, live: Set, leaving: u16) bo
             rename(op, data, dead.extra, a, dest);
         const effect = info.effect;
         info.* = .{ .live = info.live };
-        dead.add(index, effect);
+        dead.addAgain(index, effect);
     }
     return true;
 }

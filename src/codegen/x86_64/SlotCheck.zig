@@ -2157,6 +2157,27 @@ test "the passes remove a load from a constant if nothing reads it" {
     }
 }
 
+test "a load that `Retarget` changes does not become one from a constant" {
+    // rsi only has the address of a constant further down, where `Retarget` puts it first. Nothing loads the slot,
+    // so `dropStores` leaves a load whose result nothing reads, but it could still fail.
+    const uav: bits.Memory.Base = .{ .uav = .{ .val = @fromBackingInt(500), .orig_ty = @fromBackingInt(501) } };
+    const lines = [_]Test.Line{
+        .{ .load = .{ .r8, Test.qword(.{ .reg = .rsi }, 0) } },
+        .{ .move = .{ .rdi, .r8 } },
+        .{ .number = .{ .mov, .r8d, 5 } },
+        .{ .store = .{ Test.qword(.{ .frame = Test.slot }, 0), .rdi } },
+        .{ .two = .{ .add, .rax, .r8 } },
+        .{ .lea = .{ .rcx, Test.qword(uav, 0) } },
+        .{ .move = .{ .rsi, .rcx } },
+        .{ .number = .{ .mov, .ecx, 5 } },
+        .{ .add_load = .{ .rax, Test.qword(.{ .reg = .rsi }, 0) } },
+        .{ .two = .{ .add, .rax, .rcx } },
+        .ret,
+    };
+    // All but the two copies and the store.
+    try std.testing.expectEqual(lines.len - 4, try Test.countAfterPass(&lines));
+}
+
 test "a load that extends its result instead of an instruction behind it" {
     for (extensions.list) |case| {
         const name, const is_right, _, const before, const after = case;

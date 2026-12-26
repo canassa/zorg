@@ -52,7 +52,7 @@ pub fn merge(dead: *DeadMoves, extension: Mir.Inst.Index, live: DeadMoves.Set) b
     dead.tags[index] = tag;
     dead.datas[index] = .{ .rx = .{ .fixes = data.fixes, .r1 = data.r1, .payload = load.payload } };
     dead.infos[index] = .{ .live = dead.infos[index].live };
-    dead.add(index, .first);
+    dead.addAgain(index, .first);
     return true;
 }
 

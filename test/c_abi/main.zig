@@ -18195,6 +18195,207 @@ test "variable arguments that are passed in memory" {
     );
 }
 
+const Eightbyte_array_f32_f32 = extern struct {
+    a: f32,
+    b: [1]extern struct { x: f32, y: f32 },
+    c: f32,
+};
+export fn zig_ret_array_f32_f32() Eightbyte_array_f32_f32 {
+    var s: Eightbyte_array_f32_f32 = undefined;
+    s.a = 1;
+    s.b[0].x = 2;
+    s.b[0].y = 3;
+    s.c = 4;
+    return s;
+}
+export fn zig_array_f32_f32(s: Eightbyte_array_f32_f32, i: c_int) void {
+    expect(s.a == 10 and s.b[0].x == 11 and s.b[0].y == 12 and s.c == 13) catch @panic("test failure: zig_array_f32_f32");
+    expect(i == 5) catch @panic("test failure: zig_array_f32_f32 i");
+}
+extern fn c_ret_array_f32_f32() Eightbyte_array_f32_f32;
+extern fn c_array_f32_f32(Eightbyte_array_f32_f32, c_int) void;
+extern fn c_test_array_f32_f32() void;
+
+test "arrays whose elements cross an eightbyte: array_f32_f32" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_array_f32_f32();
+    try expect(s.a == 20 and s.b[0].x == 21 and s.b[0].y == 22 and s.c == 23);
+    s.a = 30;
+    s.b[0].x = 31;
+    s.b[0].y = 32;
+    s.c = 33;
+    c_array_f32_f32(s, 5);
+    c_test_array_f32_f32();
+}
+
+const Eightbyte_array_i32_i32 = extern struct {
+    a: i32,
+    b: [1]extern struct { x: i32, y: i32 },
+};
+export fn zig_ret_array_i32_i32() Eightbyte_array_i32_i32 {
+    var s: Eightbyte_array_i32_i32 = undefined;
+    s.a = 1;
+    s.b[0].x = 2;
+    s.b[0].y = 3;
+    return s;
+}
+export fn zig_array_i32_i32(s: Eightbyte_array_i32_i32, i: c_int) void {
+    expect(s.a == 10 and s.b[0].x == 11 and s.b[0].y == 12) catch @panic("test failure: zig_array_i32_i32");
+    expect(i == 5) catch @panic("test failure: zig_array_i32_i32 i");
+}
+extern fn c_ret_array_i32_i32() Eightbyte_array_i32_i32;
+extern fn c_array_i32_i32(Eightbyte_array_i32_i32, c_int) void;
+extern fn c_test_array_i32_i32() void;
+
+test "arrays whose elements cross an eightbyte: array_i32_i32" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_array_i32_i32();
+    try expect(s.a == 20 and s.b[0].x == 21 and s.b[0].y == 22);
+    s.a = 30;
+    s.b[0].x = 31;
+    s.b[0].y = 32;
+    c_array_i32_i32(s, 5);
+    c_test_array_i32_i32();
+}
+
+const Eightbyte_array_f32_i32 = extern struct {
+    a: f32,
+    b: [1]extern struct { x: f32, y: i32 },
+};
+export fn zig_ret_array_f32_i32() Eightbyte_array_f32_i32 {
+    var s: Eightbyte_array_f32_i32 = undefined;
+    s.a = 1;
+    s.b[0].x = 2;
+    s.b[0].y = 3;
+    return s;
+}
+export fn zig_array_f32_i32(s: Eightbyte_array_f32_i32, i: c_int) void {
+    expect(s.a == 10 and s.b[0].x == 11 and s.b[0].y == 12) catch @panic("test failure: zig_array_f32_i32");
+    expect(i == 5) catch @panic("test failure: zig_array_f32_i32 i");
+}
+extern fn c_ret_array_f32_i32() Eightbyte_array_f32_i32;
+extern fn c_array_f32_i32(Eightbyte_array_f32_i32, c_int) void;
+extern fn c_test_array_f32_i32() void;
+
+test "arrays whose elements cross an eightbyte: array_f32_i32" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_array_f32_i32();
+    try expect(s.a == 20 and s.b[0].x == 21 and s.b[0].y == 22);
+    s.a = 30;
+    s.b[0].x = 31;
+    s.b[0].y = 32;
+    c_array_f32_i32(s, 5);
+    c_test_array_f32_i32();
+}
+
+const Eightbyte_array_array_f32 = extern struct {
+    a: f32,
+    b: [1][3]f32,
+};
+export fn zig_ret_array_array_f32() Eightbyte_array_array_f32 {
+    var s: Eightbyte_array_array_f32 = undefined;
+    s.a = 1;
+    s.b[0][0] = 2;
+    s.b[0][1] = 3;
+    s.b[0][2] = 4;
+    return s;
+}
+export fn zig_array_array_f32(s: Eightbyte_array_array_f32, i: c_int) void {
+    expect(s.a == 10 and s.b[0][0] == 11 and s.b[0][1] == 12 and s.b[0][2] == 13) catch @panic("test failure: zig_array_array_f32");
+    expect(i == 5) catch @panic("test failure: zig_array_array_f32 i");
+}
+extern fn c_ret_array_array_f32() Eightbyte_array_array_f32;
+extern fn c_array_array_f32(Eightbyte_array_array_f32, c_int) void;
+extern fn c_test_array_array_f32() void;
+
+test "arrays whose elements cross an eightbyte: array_array_f32" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_array_array_f32();
+    try expect(s.a == 20 and s.b[0][0] == 21 and s.b[0][1] == 22 and s.b[0][2] == 23);
+    s.a = 30;
+    s.b[0][0] = 31;
+    s.b[0][1] = 32;
+    s.b[0][2] = 33;
+    c_array_array_f32(s, 5);
+    c_test_array_array_f32();
+}
+
+const Eightbyte_array_array_struct = extern struct {
+    a: f32,
+    b: [3][1]extern struct { x: u16, y: u16 },
+};
+export fn zig_ret_array_array_struct() Eightbyte_array_array_struct {
+    var s: Eightbyte_array_array_struct = undefined;
+    s.a = 1;
+    s.b[0][0].x = 2;
+    s.b[0][0].y = 3;
+    s.b[1][0].x = 4;
+    s.b[1][0].y = 5;
+    s.b[2][0].x = 6;
+    s.b[2][0].y = 7;
+    return s;
+}
+export fn zig_array_array_struct(s: Eightbyte_array_array_struct, i: c_int) void {
+    expect(s.a == 10 and s.b[0][0].x == 11 and s.b[0][0].y == 12 and s.b[1][0].x == 13 and s.b[1][0].y == 14 and s.b[2][0].x == 15 and s.b[2][0].y == 16) catch @panic("test failure: zig_array_array_struct");
+    expect(i == 5) catch @panic("test failure: zig_array_array_struct i");
+}
+extern fn c_ret_array_array_struct() Eightbyte_array_array_struct;
+extern fn c_array_array_struct(Eightbyte_array_array_struct, c_int) void;
+extern fn c_test_array_array_struct() void;
+
+test "arrays whose elements cross an eightbyte: array_array_struct" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_array_array_struct();
+    try expect(s.a == 20 and s.b[0][0].x == 21 and s.b[0][0].y == 22 and s.b[1][0].x == 23 and s.b[1][0].y == 24 and s.b[2][0].x == 25 and s.b[2][0].y == 26);
+    s.a = 30;
+    s.b[0][0].x = 31;
+    s.b[0][0].y = 32;
+    s.b[1][0].x = 33;
+    s.b[1][0].y = 34;
+    s.b[2][0].x = 35;
+    s.b[2][0].y = 36;
+    c_array_array_struct(s, 5);
+    c_test_array_array_struct();
+}
+
+const Eightbyte_array_union = extern struct {
+    a: i32,
+    b: [1]extern union { x: [3]u16, y: i32 },
+};
+export fn zig_ret_array_union() Eightbyte_array_union {
+    var s: Eightbyte_array_union = undefined;
+    s.a = 1;
+    s.b[0].x[0] = 2;
+    s.b[0].x[1] = 3;
+    s.b[0].x[2] = 4;
+    return s;
+}
+export fn zig_array_union(s: Eightbyte_array_union, i: c_int) void {
+    expect(s.a == 10 and s.b[0].x[0] == 11 and s.b[0].x[1] == 12 and s.b[0].x[2] == 13) catch @panic("test failure: zig_array_union");
+    expect(i == 5) catch @panic("test failure: zig_array_union i");
+}
+extern fn c_ret_array_union() Eightbyte_array_union;
+extern fn c_array_union(Eightbyte_array_union, c_int) void;
+extern fn c_test_array_union() void;
+
+test "arrays whose elements cross an eightbyte: array_union" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_array_union();
+    try expect(s.a == 20 and s.b[0].x[0] == 21 and s.b[0].x[1] == 22 and s.b[0].x[2] == 23);
+    s.a = 30;
+    s.b[0].x[0] = 31;
+    s.b[0].x[1] = 32;
+    s.b[0].x[2] = 33;
+    c_array_union(s, 5);
+    c_test_array_union();
+}
+
 const preserve_none_cc: ?std.lang.CallingConvention = if (builtin.zig_backend != .stage2_llvm)
     null
 else switch (builtin.cpu.arch) {

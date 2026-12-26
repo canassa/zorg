@@ -16373,6 +16373,158 @@ void c_test_sse_exhausted_f32_f32(void) {
 }
 
 #if defined(__x86_64__) && !defined(_WIN32)
+typedef struct { float a; struct { float x, y; } b[1]; float c; } Eightbyte_array_f32_f32;
+Eightbyte_array_f32_f32 zig_ret_array_f32_f32(void);
+void zig_array_f32_f32(Eightbyte_array_f32_f32, int);
+Eightbyte_array_f32_f32 c_ret_array_f32_f32(void) {
+    Eightbyte_array_f32_f32 s;
+    s.a = 20; s.b[0].x = 21; s.b[0].y = 22; s.c = 23;
+    return s;
+}
+void c_array_f32_f32(Eightbyte_array_f32_f32 s, int i) {
+    assert_or_panic(s.a == 30);
+    assert_or_panic(s.b[0].x == 31);
+    assert_or_panic(s.b[0].y == 32);
+    assert_or_panic(s.c == 33);
+    assert_or_panic(i == 5);
+}
+void c_test_array_f32_f32(void) {
+    Eightbyte_array_f32_f32 s = zig_ret_array_f32_f32();
+    assert_or_panic(s.a == 1);
+    assert_or_panic(s.b[0].x == 2);
+    assert_or_panic(s.b[0].y == 3);
+    assert_or_panic(s.c == 4);
+    s.a = 10; s.b[0].x = 11; s.b[0].y = 12; s.c = 13;
+    zig_array_f32_f32(s, 5);
+}
+
+typedef struct { int32_t a; struct { int32_t x, y; } b[1]; } Eightbyte_array_i32_i32;
+Eightbyte_array_i32_i32 zig_ret_array_i32_i32(void);
+void zig_array_i32_i32(Eightbyte_array_i32_i32, int);
+Eightbyte_array_i32_i32 c_ret_array_i32_i32(void) {
+    Eightbyte_array_i32_i32 s;
+    s.a = 20; s.b[0].x = 21; s.b[0].y = 22;
+    return s;
+}
+void c_array_i32_i32(Eightbyte_array_i32_i32 s, int i) {
+    assert_or_panic(s.a == 30);
+    assert_or_panic(s.b[0].x == 31);
+    assert_or_panic(s.b[0].y == 32);
+    assert_or_panic(i == 5);
+}
+void c_test_array_i32_i32(void) {
+    Eightbyte_array_i32_i32 s = zig_ret_array_i32_i32();
+    assert_or_panic(s.a == 1);
+    assert_or_panic(s.b[0].x == 2);
+    assert_or_panic(s.b[0].y == 3);
+    s.a = 10; s.b[0].x = 11; s.b[0].y = 12;
+    zig_array_i32_i32(s, 5);
+}
+
+typedef struct { float a; struct { float x; int32_t y; } b[1]; } Eightbyte_array_f32_i32;
+Eightbyte_array_f32_i32 zig_ret_array_f32_i32(void);
+void zig_array_f32_i32(Eightbyte_array_f32_i32, int);
+Eightbyte_array_f32_i32 c_ret_array_f32_i32(void) {
+    Eightbyte_array_f32_i32 s;
+    s.a = 20; s.b[0].x = 21; s.b[0].y = 22;
+    return s;
+}
+void c_array_f32_i32(Eightbyte_array_f32_i32 s, int i) {
+    assert_or_panic(s.a == 30);
+    assert_or_panic(s.b[0].x == 31);
+    assert_or_panic(s.b[0].y == 32);
+    assert_or_panic(i == 5);
+}
+void c_test_array_f32_i32(void) {
+    Eightbyte_array_f32_i32 s = zig_ret_array_f32_i32();
+    assert_or_panic(s.a == 1);
+    assert_or_panic(s.b[0].x == 2);
+    assert_or_panic(s.b[0].y == 3);
+    s.a = 10; s.b[0].x = 11; s.b[0].y = 12;
+    zig_array_f32_i32(s, 5);
+}
+
+typedef struct { float a; float b[1][3]; } Eightbyte_array_array_f32;
+Eightbyte_array_array_f32 zig_ret_array_array_f32(void);
+void zig_array_array_f32(Eightbyte_array_array_f32, int);
+Eightbyte_array_array_f32 c_ret_array_array_f32(void) {
+    Eightbyte_array_array_f32 s;
+    s.a = 20; s.b[0][0] = 21; s.b[0][1] = 22; s.b[0][2] = 23;
+    return s;
+}
+void c_array_array_f32(Eightbyte_array_array_f32 s, int i) {
+    assert_or_panic(s.a == 30);
+    assert_or_panic(s.b[0][0] == 31);
+    assert_or_panic(s.b[0][1] == 32);
+    assert_or_panic(s.b[0][2] == 33);
+    assert_or_panic(i == 5);
+}
+void c_test_array_array_f32(void) {
+    Eightbyte_array_array_f32 s = zig_ret_array_array_f32();
+    assert_or_panic(s.a == 1);
+    assert_or_panic(s.b[0][0] == 2);
+    assert_or_panic(s.b[0][1] == 3);
+    assert_or_panic(s.b[0][2] == 4);
+    s.a = 10; s.b[0][0] = 11; s.b[0][1] = 12; s.b[0][2] = 13;
+    zig_array_array_f32(s, 5);
+}
+
+typedef struct { float a; struct { uint16_t x, y; } b[3][1]; } Eightbyte_array_array_struct;
+Eightbyte_array_array_struct zig_ret_array_array_struct(void);
+void zig_array_array_struct(Eightbyte_array_array_struct, int);
+Eightbyte_array_array_struct c_ret_array_array_struct(void) {
+    Eightbyte_array_array_struct s;
+    s.a = 20; s.b[0][0].x = 21; s.b[0][0].y = 22; s.b[1][0].x = 23; s.b[1][0].y = 24; s.b[2][0].x = 25; s.b[2][0].y = 26;
+    return s;
+}
+void c_array_array_struct(Eightbyte_array_array_struct s, int i) {
+    assert_or_panic(s.a == 30);
+    assert_or_panic(s.b[0][0].x == 31);
+    assert_or_panic(s.b[0][0].y == 32);
+    assert_or_panic(s.b[1][0].x == 33);
+    assert_or_panic(s.b[1][0].y == 34);
+    assert_or_panic(s.b[2][0].x == 35);
+    assert_or_panic(s.b[2][0].y == 36);
+    assert_or_panic(i == 5);
+}
+void c_test_array_array_struct(void) {
+    Eightbyte_array_array_struct s = zig_ret_array_array_struct();
+    assert_or_panic(s.a == 1);
+    assert_or_panic(s.b[0][0].x == 2);
+    assert_or_panic(s.b[0][0].y == 3);
+    assert_or_panic(s.b[1][0].x == 4);
+    assert_or_panic(s.b[1][0].y == 5);
+    assert_or_panic(s.b[2][0].x == 6);
+    assert_or_panic(s.b[2][0].y == 7);
+    s.a = 10; s.b[0][0].x = 11; s.b[0][0].y = 12; s.b[1][0].x = 13; s.b[1][0].y = 14; s.b[2][0].x = 15; s.b[2][0].y = 16;
+    zig_array_array_struct(s, 5);
+}
+
+typedef struct { int32_t a; union { uint16_t x[3]; int32_t y; } b[1]; } Eightbyte_array_union;
+Eightbyte_array_union zig_ret_array_union(void);
+void zig_array_union(Eightbyte_array_union, int);
+Eightbyte_array_union c_ret_array_union(void) {
+    Eightbyte_array_union s;
+    s.a = 20; s.b[0].x[0] = 21; s.b[0].x[1] = 22; s.b[0].x[2] = 23;
+    return s;
+}
+void c_array_union(Eightbyte_array_union s, int i) {
+    assert_or_panic(s.a == 30);
+    assert_or_panic(s.b[0].x[0] == 31);
+    assert_or_panic(s.b[0].x[1] == 32);
+    assert_or_panic(s.b[0].x[2] == 33);
+    assert_or_panic(i == 5);
+}
+void c_test_array_union(void) {
+    Eightbyte_array_union s = zig_ret_array_union();
+    assert_or_panic(s.a == 1);
+    assert_or_panic(s.b[0].x[0] == 2);
+    assert_or_panic(s.b[0].x[1] == 3);
+    assert_or_panic(s.b[0].x[2] == 4);
+    s.a = 10; s.b[0].x[0] = 11; s.b[0].x[1] = 12; s.b[0].x[2] = 13;
+    zig_array_union(s, 5);
+}
+
 void c_varargs_in_memory(int count, ...) {
     va_list va;
     va_start(va, count);

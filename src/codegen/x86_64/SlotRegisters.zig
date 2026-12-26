@@ -934,6 +934,11 @@ test "every CPU that has an instruction has the one with a register too" {
     const X86 = std.Target.x86.Feature;
     // Without vector registers, with each step of them that a rewrite can depend on, and everything.
     const long_mode = [_]X86{ .@"64bit", .cmov, .cx8 };
+    // Finding them takes most of the time, so this only happens once, for a CPU that has all of them.
+    var newest = @import("encoder.zig").test_target;
+    newest.cpu.features = std.Target.x86.featureSet(std.enums.values(X86));
+    const forms = try MovableForm.findAll(std.testing.allocator, &newest);
+    defer std.testing.allocator.free(forms);
     for ([_]struct { []const u8, []const X86 }{
         .{ "soft_float", &(long_mode ++ .{X86.soft_float}) },
         .{ "sse", &(long_mode ++ .{X86.sse}) },
@@ -954,58 +959,81 @@ test "every CPU that has an instruction has the one with a register too" {
         target.cpu.features.populateDependencies(&std.Target.x86.all_features);
         errdefer std.debug.print("{s}\n", .{name});
         var moved: std.EnumMap(Register.Class, u32) = .init(.{ .general_purpose = 0, .sse = 0 });
-        try checkForms(&target, &moved);
+        for (forms) |*form| try form.check(&target, &moved);
         try std.testing.expect(moved.get(.general_purpose).? > 0);
         try std.testing.expectEqual(target.cpu.has(.x86, .sse2), moved.get(.sse).? > 0);
     }
 }
 
-/// Rewrites every form of every instruction that the target has and that `formOf` knows.
-fn checkForms(target: *const std.Target, moved: *std.EnumMap(Register.Class, u32)) !void {
-    const pass_target: Target = .init(target);
-    const operands = [_]Register{ .none, .al, .sil, .r8b, .ah, .ax, .r8w, .eax, .r8d, .rax, .r8, .xmm0, .xmm8, .ymm0, .ymm8, .zmm0, .mm0, .st0 };
-    const new_regs = [_]Register{ .rax, .rcx, .rsi, .r8, .r9, .xmm0, .xmm1, .xmm8, .xmm9 };
-    for (std.enums.values(Mir.Inst.Tag)) |tag| for (std.enums.values(Mir.Inst.Fixes)) |fixes| {
-        for ([_]Mir.Inst.Ops{ .rm, .mr, .rrm, .m, .mi_s, .mi_u, .rmi_s, .rmi_u }) |op| for (operands) |first| {
-            const has_first = op != .m and op != .mi_s and op != .mi_u;
-            if (has_first != (first != .none)) continue;
-            // The number is only there for those with one.
-            const payload: u32 = switch (op) {
-                .mi_s, .mi_u, .rmi_s, .rmi_u => 0,
-                else => 1,
-            };
-            const data: Mir.Inst.Data = switch (op) {
-                .rrm => .{ .rrx = .{ .fixes = fixes, .r1 = first, .r2 = first, .payload = payload } },
-                .m, .mi_s, .mi_u => .{ .x = .{ .fixes = fixes, .payload = payload } },
-                else => .{ .rx = .{ .fixes = fixes, .r1 = first, .payload = payload } },
-            };
-            for ([_]bits.Memory.Size{ .byte, .word, .dword, .qword, .xword }) |mem_size| {
-                const size = Slots.byteSize(mem_size);
-                const form = formOf(tag, op, data, size);
-                var cell: Cell = .{ .frame = 0, .off = 0, .size = size };
-                cell.addForm(form, size);
-                for (new_regs) |reg| {
-                    if (!cell.allows(reg.class(), pass_target)) continue;
-                    var code = try Test.one(tag, op, data, Test.at(.{ .reg = .rbx }, 0, mem_size));
+/// An instruction whose memory can become a register, for the test of all of them.
+const MovableForm = struct {
+    tag: Mir.Inst.Tag,
+    op: Mir.Inst.Ops,
+    data: Mir.Inst.Data,
+    mem_size: bits.Memory.Size,
+    cell: Cell,
+
+    /// Every form of every instruction that `formOf` knows and the target has.
+    fn findAll(gpa: Allocator, target: *const std.Target) ![]MovableForm {
+        const operands = [_]Register{ .none, .al, .sil, .r8b, .ah, .ax, .r8w, .eax, .r8d, .rax, .r8, .xmm0, .xmm8, .ymm0, .ymm8, .zmm0, .mm0, .st0 };
+        var forms: std.ArrayList(MovableForm) = .empty;
+        errdefer forms.deinit(gpa);
+        for (std.enums.values(Mir.Inst.Tag)) |tag| for (std.enums.values(Mir.Inst.Fixes)) |fixes| {
+            for ([_]Mir.Inst.Ops{ .rm, .mr, .rrm, .m, .mi_s, .mi_u, .rmi_s, .rmi_u }) |op| for (operands) |first| {
+                const has_first = op != .m and op != .mi_s and op != .mi_u;
+                if (has_first != (first != .none)) continue;
+                // The number is only there for those with one.
+                const payload: u32 = switch (op) {
+                    .mi_s, .mi_u, .rmi_s, .rmi_u => 0,
+                    else => 1,
+                };
+                const data: Mir.Inst.Data = switch (op) {
+                    .rrm => .{ .rrx = .{ .fixes = fixes, .r1 = first, .r2 = first, .payload = payload } },
+                    .m, .mi_s, .mi_u => .{ .x = .{ .fixes = fixes, .payload = payload } },
+                    else => .{ .rx = .{ .fixes = fixes, .r1 = first, .payload = payload } },
+                };
+                for ([_]bits.Memory.Size{ .byte, .word, .dword, .qword, .xword }) |mem_size| {
+                    const size = Slots.byteSize(mem_size);
+                    var cell: Cell = .{ .frame = 0, .off = 0, .size = size };
+                    cell.addForm(formOf(tag, op, data, size), size);
+                    if (!cell.general and !cell.vector) continue;
+                    const form: MovableForm = .{ .tag = tag, .op = op, .data = data, .mem_size = mem_size, .cell = cell };
+                    var code = try form.init();
                     defer code.deinit();
-                    if (!code.isEncodable(target)) break;
-                    var slots: Slots = undefined;
-                    const insts = code.insts.slice();
-                    slots.tags = insts.items(.tag);
-                    slots.ops = insts.items(.ops);
-                    slots.datas = insts.items(.data);
-                    slots.extra = code.extra.items;
-                    rewrite(&slots, 0, reg, size, pass_target.has_avx);
-                    if (!code.isEncodable(target)) {
-                        std.debug.print("{t} {t} {t} {t} {t} in {t}\n", .{ tag, fixes, op, first, mem_size, reg });
-                        return error.NoSuchInstruction;
-                    }
-                    moved.getPtr(reg.class()).?.* += 1;
+                    if (code.isEncodable(target)) try forms.append(gpa, form);
                 }
-            }
+            };
         };
-    };
-}
+        return forms.toOwnedSlice(gpa);
+    }
+
+    fn init(form: *const MovableForm) !Test {
+        return .one(form.tag, form.op, form.data, Test.at(.{ .reg = .rbx }, 0, form.mem_size));
+    }
+
+    /// Rewrites it for each kind of register if the target has it.
+    fn check(form: *const MovableForm, target: *const std.Target, moved: *std.EnumMap(Register.Class, u32)) !void {
+        const pass_target: Target = .init(target);
+        for ([_]Register{ .rax, .rcx, .rsi, .r8, .r9, .xmm0, .xmm1, .xmm8, .xmm9 }) |reg| {
+            if (!form.cell.allows(reg.class(), pass_target)) continue;
+            var code = try form.init();
+            defer code.deinit();
+            if (!code.isEncodable(target)) return;
+            var slots: Slots = undefined;
+            const insts = code.insts.slice();
+            slots.tags = insts.items(.tag);
+            slots.ops = insts.items(.ops);
+            slots.datas = insts.items(.data);
+            slots.extra = code.extra.items;
+            rewrite(&slots, 0, reg, Slots.byteSize(form.mem_size), pass_target.has_avx);
+            if (!code.isEncodable(target)) {
+                std.debug.print("{t} {t} {t} in {t}\n", .{ form.tag, form.op, form.mem_size, reg });
+                return error.NoSuchInstruction;
+            }
+            moved.getPtr(reg.class()).?.* += 1;
+        }
+    }
+};
 
 test "more cells than the mask has bits" {
     var cells: [max_cells + 10]Cell = undefined;

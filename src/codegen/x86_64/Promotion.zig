@@ -60,18 +60,6 @@ const Analysis = struct {
     calls: u32 = 0,
 };
 
-const Depth = struct {
-    /// How many loops the body is in.
-    loops: u5 = 0,
-    /// The same, without the loops around a body that returns. That runs once at most, so a call in it costs
-    /// little. It only counts for what is compared with the calls.
-    rounds: u5 = 0,
-
-    fn next(depth: Depth) Depth {
-        return .{ .loops = depth.loops +| 1, .rounds = depth.rounds +| 1 };
-    }
-};
-
 pub fn deinit(promotion: *Promotion, gpa: std.mem.Allocator) void {
     promotion.locals.deinit(gpa);
 }
@@ -96,7 +84,7 @@ pub fn analyze(promotion: *Promotion, cg: *CodeGen) std.mem.Allocator.Error!void
     // Rather than know the operands of every instruction, removing the locals whose pointer is used
     // by anything but a load, a store to it or its debug info looks for the reference in all of the
     // words that could hold one. A word that only looks like a reference does no harm.
-    try analyzeBody(&analysis, air.getMainBody(), .{}, false);
+    try analyzeBody(&analysis, air.getMainBody(), 0, false);
     if (analysis.ints.count() == 0 and analysis.vectors.count() == 0) return;
     for (air.extra.items) |word| removeRef(&analysis, @fromBackingInt(word));
 
@@ -168,12 +156,13 @@ fn classify(ptr_ty: Type, cg: *CodeGen) ?Class {
 fn analyzeBody(
     analysis: *Analysis,
     body: []const Air.Inst.Index,
-    outer_depth: Depth,
+    outer_loop_depth: u5,
     is_cold: bool,
 ) std.mem.Allocator.Error!void {
     const cg = analysis.cg;
     const air = &cg.air;
-    const depth: Depth = if (returns(air, body)) .{ .loops = outer_depth.loops, .rounds = 0 } else outer_depth;
+    // If it returns, it runs once at most, in whatever loop it is.
+    const loop_depth = if (returns(air, body)) 0 else outer_loop_depth;
     for (body) |inst| {
         const data = air.instructions.items(.data)[@backingInt(inst)];
         const tag = air.instructions.items(.tag)[@backingInt(inst)];
@@ -182,29 +171,29 @@ fn analyzeBody(
                 .int => try analysis.ints.put(cg.gpa, inst, .{}),
                 .vector => try analysis.vectors.put(cg.gpa, inst, .{}),
             },
-            .load => countUse(analysis, data.ty_op.operand, depth),
+            .load => countUse(analysis, data.ty_op.operand, loop_depth),
             .store, .store_safe => {
-                countUse(analysis, data.bin_op.lhs, depth);
+                countUse(analysis, data.bin_op.lhs, loop_depth);
                 removeRef(analysis, data.bin_op.rhs);
             },
-            .block => try analyzeBody(analysis, air.unwrapBlock(inst).body, depth, is_cold),
-            .loop => try analyzeBody(analysis, air.unwrapBlock(inst).body, depth.next(), is_cold),
-            .dbg_inline_block => try analyzeBody(analysis, air.unwrapDbgBlock(inst).body, depth, is_cold),
+            .block => try analyzeBody(analysis, air.unwrapBlock(inst).body, loop_depth, is_cold),
+            .loop => try analyzeBody(analysis, air.unwrapBlock(inst).body, loop_depth +| 1, is_cold),
+            .dbg_inline_block => try analyzeBody(analysis, air.unwrapDbgBlock(inst).body, loop_depth, is_cold),
             .@"try", .try_cold => {
                 removeRef(analysis, data.pl_op.operand);
-                try analyzeBody(analysis, air.unwrapTry(inst).else_body, depth, is_cold or tag == .try_cold);
+                try analyzeBody(analysis, air.unwrapTry(inst).else_body, loop_depth, is_cold or tag == .try_cold);
             },
-            .try_ptr, .try_ptr_cold => try analyzeBody(analysis, air.unwrapTryPtr(inst).else_body, depth, is_cold or tag == .try_ptr_cold),
+            .try_ptr, .try_ptr_cold => try analyzeBody(analysis, air.unwrapTryPtr(inst).else_body, loop_depth, is_cold or tag == .try_ptr_cold),
             .cond_br => {
                 const cond_br = air.unwrapCondBr(inst);
                 removeRef(analysis, cond_br.condition);
-                try analyzeBody(analysis, cond_br.then_body, depth, is_cold or isUnlikely(cond_br.branch_hints.true));
-                try analyzeBody(analysis, cond_br.else_body, depth, is_cold or isUnlikely(cond_br.branch_hints.false));
+                try analyzeBody(analysis, cond_br.then_body, loop_depth, is_cold or isUnlikely(cond_br.branch_hints.true));
+                try analyzeBody(analysis, cond_br.else_body, loop_depth, is_cold or isUnlikely(cond_br.branch_hints.false));
             },
             .switch_br, .loop_switch_br => {
                 const switch_br = air.unwrapSwitch(inst);
                 removeRef(analysis, switch_br.operand);
-                const case_depth = if (tag == .loop_switch_br) depth.next() else depth;
+                const case_depth = if (tag == .loop_switch_br) loop_depth +| 1 else loop_depth;
                 var it = switch_br.iterateCases();
                 while (it.next()) |case| try analyzeBody(analysis, case.body, case_depth, is_cold or isUnlikely(switch_br.getHint(case.idx)));
                 try analyzeBody(analysis, it.elseBody(), case_depth, is_cold or isUnlikely(switch_br.getElseHint()));
@@ -226,15 +215,15 @@ fn analyzeBody(
             },
             .call, .call_never_tail, .call_never_inline => {
                 removeRef(analysis, data.pl_op.operand);
-                if (canReturn(cg, data.pl_op.operand)) analysis.calls +|= if (is_cold) 1 else weightOf(depth.rounds);
+                if (canReturn(cg, data.pl_op.operand)) analysis.calls +|= if (is_cold) 1 else weightOf(loop_depth);
             },
             .runtime_nav_ptr => if (cg.callsForAddress(data.ty_nav.nav)) {
-                analysis.calls +|= if (is_cold) 1 else weightOf(depth.rounds);
+                analysis.calls +|= if (is_cold) 1 else weightOf(loop_depth);
             },
-            .legalize_compiler_rt_call => analysis.calls +|= if (is_cold) 1 else weightOf(depth.rounds),
+            .legalize_compiler_rt_call => analysis.calls +|= if (is_cold) 1 else weightOf(loop_depth),
             .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10 => {
                 removeRef(analysis, data.un_op);
-                analysis.calls +|= if (is_cold) 1 else weightOf(depth.rounds);
+                analysis.calls +|= if (is_cold) 1 else weightOf(loop_depth);
             },
             .is_null,
             .is_non_null,
@@ -303,12 +292,10 @@ fn removeRef(analysis: *Analysis, ref: Air.Inst.Ref) void {
     if (!analysis.ints.swapRemove(inst)) _ = analysis.vectors.swapRemove(inst);
 }
 
-fn countUse(analysis: *Analysis, ptr: Air.Inst.Ref, depth: Depth) void {
+fn countUse(analysis: *Analysis, ptr: Air.Inst.Ref, loop_depth: u5) void {
     const inst = ptr.toIndex() orelse return;
-    if (analysis.ints.getPtr(inst)) |local|
-        local.count(depth.loops)
-    else if (analysis.vectors.getPtr(inst)) |local|
-        local.count(depth.rounds);
+    const local = analysis.ints.getPtr(inst) orelse analysis.vectors.getPtr(inst) orelse return;
+    local.count(loop_depth);
 }
 
 const Air = @import("../../Air.zig");

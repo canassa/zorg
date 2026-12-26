@@ -257,9 +257,9 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
     info.effect = effect;
     info.changed = writtenBy(tag, op, data, effect);
     if (dead.labels[index] != Slots.no_label) dead.constants = 0;
-    const is_constant = dead.readsConstant(op, data);
+    const constants = dead.constants;
     dead.constants &= if (info.written()) |regs| ~regs else 0;
-    if (tag == .lea and is_constant and data.rx.r1.size() == .qword) dead.constants |= bitOf(data.rx.r1);
+    if (tag == .lea and data.rx.r1.size() == .qword and dead.isConstant(op, data, constants)) dead.constants |= bitOf(data.rx.r1);
     if (tag == .pseudo) switch (op) {
         .pseudo_dbg_arg_ro, .pseudo_dbg_var_ro => {
             dead.kept = dead.kept.merge(.whole(bitOf(data.ro.reg)));
@@ -445,7 +445,7 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
 
     if (!is_written or first.class() != .general_purpose) return;
     // Other loads could be meant to fail, or be volatile.
-    if (base != null and base != .frame and tag != .lea and !is_constant) return;
+    if (base != null and base != .frame and tag != .lea and !dead.isConstant(op, data, constants)) return;
     const changes_flags = switch (tag) {
         .mov, .not => if (is_plain) false else return,
         .movzx, .movsx, .lea, .set, .cmov => false,
@@ -457,13 +457,13 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
 }
 
 /// Whether the memory operand is inside of a constant without a name. A load from there never fails, and nobody can
-/// tell whether it happened.
-fn readsConstant(dead: *const DeadMoves, op: Mir.Inst.Ops, data: Mir.Inst.Data) bool {
+/// tell whether it happened. `constants`: the registers with the address of one before the instruction.
+fn isConstant(dead: *const DeadMoves, op: Mir.Inst.Ops, data: Mir.Inst.Data, constants: u16) bool {
     const mem = Slots.memory(dead.extra, Slots.memoryPayload(op, data) orelse return false);
     if (mem.info.mod != .rm or mem.info.index != .none) return false;
     return switch (mem.info.base) {
         .uav => true,
-        .reg => bitOf(@fromBackingInt(@intCast(mem.base))) & dead.constants != 0,
+        .reg => bitOf(@fromBackingInt(@intCast(mem.base))) & constants != 0,
         else => false,
     };
 }

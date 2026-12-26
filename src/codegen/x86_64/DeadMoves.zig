@@ -23,6 +23,8 @@ ip: *const InternPool,
 /// `Slots.no_label` for each instruction that no jump leads to.
 labels: []const u32,
 table: []const Mir.Inst.Index,
+/// See `Slots.findTables`.
+table_ends: []const u32,
 infos: []Info,
 /// These are always read.
 kept: Set,
@@ -148,6 +150,7 @@ pub fn init(slots: *const Slots, table: []const Mir.Inst.Index, interface: Inter
         .ip = slots.ip,
         .labels = slots.labels,
         .table = table,
+        .table_ends = slots.table_ends,
         .infos = infos,
         .kept = .whole(Slots.bit(.rsp) | Slots.bit(.rbp)),
         .returned = interface.ret,
@@ -201,7 +204,7 @@ fn walk(dead: *DeadMoves, comptime is_last: bool) bool {
                 },
                 .j => if (op != .inst) {
                     live = .none;
-                    for (dead.table) |target| live = live.merge(dead.infos[target].live);
+                    for (dead.targetsOf(@intCast(index))) |target| live = live.merge(dead.infos[target].live);
                 } else if (dead.datas[index].inst.fixes == ._mp) {
                     live = .none;
                 },
@@ -235,6 +238,14 @@ fn walk(dead: *DeadMoves, comptime is_last: bool) bool {
         if (is_last) leaving = info.live.regs();
     }
     return changed;
+}
+
+/// The labels that a jump through a table can lead to. Without knowing its table, these are those of all tables.
+fn targetsOf(dead: *const DeadMoves, index: Mir.Inst.Index) []const Mir.Inst.Index {
+    const start = Slots.tableStart(dead.tags[index], dead.ops[index], dead.datas[index], dead.extra, dead.table.len) orelse
+        return dead.table;
+    const end = dead.table_ends[start];
+    return if (end == 0) dead.table else dead.table[start..end];
 }
 
 /// `effect` is that of the instruction.

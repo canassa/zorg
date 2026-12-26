@@ -1998,6 +1998,23 @@ const Test = struct {
         // Only thread-local variables need the `InternPool`, and there are none here.
         try run(gpa, undefined, &encoder.test_target, .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto }, old.mir(table), new.mir(table));
     }
+
+    /// Runs the passes with the check, which have to make `after` from `before`.
+    fn expectAfterPass(table: []const Index, before: []const Line, after: []const Line) !void {
+        var code: Test = try .init(before);
+        defer code.deinit();
+        var expected: Test = try .init(after);
+        defer expected.deinit();
+        const sizes: [bits.FrameIndex.named_count + 2]u31 = @splat(64);
+        const insts = code.insts.slice();
+        try Slots.runVerified(gpa, undefined, insts, code.extra.items, table, &sizes, .{ .calls = &.{}, .ret = DeadMoves.bitOf(.rax), .cc = .auto }, &encoder.test_target);
+        for (0..insts.len) |index| {
+            errdefer std.debug.print("instruction {d}\n", .{index});
+            try std.testing.expectEqual(expected.insts.items(.ops)[index], insts.items(.ops)[index]);
+            if (insts.items(.ops)[index] == .pseudo_dead_none) continue;
+            try std.testing.expect(!isChanged(code.mir(table), expected.mir(table), @intCast(index)));
+        }
+    }
 };
 
 const extensions = struct {
@@ -2653,39 +2670,47 @@ const jump_tables = struct {
     const to_rcx: Line = .{ .table_jump = entry(0) };
     const to_rdx: Line = .{ .table_jump = entry(3 * 8) };
 
-    /// The tables, the code before and after, and whether that is right.
-    const Case = struct { []const u8, []const Index, [11]Line, [11]Line, bool };
+    /// The tables, the code before and after, whether that is right, and whether the passes do it.
+    const Case = struct { []const u8, []const Index, [11]Line, [11]Line, bool, bool };
     const list = [_]Case{
-        .{ "only the other table needs it", &both, code(edx, to_rcx, ecx, to_rdx), code(.dead, to_rcx, .dead, to_rdx), true },
-        .{ "the tables in another order", &(reads_rdx ++ reads_rcx), code(edx, .{ .table_jump = entry(2 * 8) }, ecx, .{ .table_jump = entry(0) }), code(.dead, .{ .table_jump = entry(2 * 8) }, .dead, .{ .table_jump = entry(0) }), true },
-        .{ "its own table needs it", &both, code(ecx, to_rcx, edx, to_rdx), code(ecx, to_rcx, edx, to_rdx), true },
-        .{ "the first table needs it", &both, code(ecx, to_rcx, edx, to_rdx), code(.dead, to_rcx, edx, to_rdx), false },
-        .{ "the second table needs it", &both, code(ecx, to_rcx, edx, to_rdx), code(ecx, to_rcx, .dead, to_rdx), false },
-        .{ "the first jump takes the second table", &both, code(ecx, to_rcx, edx, to_rdx), code(ecx, to_rdx, edx, to_rdx), false },
-        .{ "the second jump takes the first table", &both, code(ecx, to_rcx, edx, to_rdx), code(ecx, to_rcx, edx, to_rcx), false },
-        .{ "two jumps through one table", &reads_rcx, code(ecx, to_rcx, edx, to_rcx), code(ecx, to_rcx, .dead, to_rcx), true },
-        .{ "a second jump through a table", &both, code(edx, to_rdx, edx, to_rdx), code(edx, to_rdx, .dead, to_rdx), false },
-        .{ "distances", &both, code(edx, .{ .distance_jump = .{ .rdi, entry(0) } }, ecx, .{ .distance_jump = .{ .rdi, entry(3 * 8) } }), code(.dead, .{ .distance_jump = .{ .rdi, entry(0) } }, .dead, .{ .distance_jump = .{ .rdi, entry(3 * 8) } }), true },
-        .{ "distances to where it is needed", &both, code(ecx, .{ .distance_jump = .{ .rdi, entry(0) } }, edx, .{ .distance_jump = .{ .rdi, entry(3 * 8) } }), code(ecx, .{ .distance_jump = .{ .rdi, entry(0) } }, .dead, .{ .distance_jump = .{ .rdi, entry(3 * 8) } }), false },
+        .{ "only the other table needs it", &both, code(edx, to_rcx, ecx, to_rdx), code(.dead, to_rcx, .dead, to_rdx), true, true },
+        .{ "the tables in another order", &(reads_rdx ++ reads_rcx), code(edx, .{ .table_jump = entry(2 * 8) }, ecx, .{ .table_jump = entry(0) }), code(.dead, .{ .table_jump = entry(2 * 8) }, .dead, .{ .table_jump = entry(0) }), true, true },
+        .{ "its own table needs it", &both, code(ecx, to_rcx, edx, to_rdx), code(ecx, to_rcx, edx, to_rdx), true, true },
+        .{ "the first table needs it", &both, code(ecx, to_rcx, edx, to_rdx), code(.dead, to_rcx, edx, to_rdx), false, false },
+        .{ "the second table needs it", &both, code(ecx, to_rcx, edx, to_rdx), code(ecx, to_rcx, .dead, to_rdx), false, false },
+        .{ "the first jump takes the second table", &both, code(ecx, to_rcx, edx, to_rdx), code(ecx, to_rdx, edx, to_rdx), false, false },
+        .{ "the second jump takes the first table", &both, code(ecx, to_rcx, edx, to_rdx), code(ecx, to_rcx, edx, to_rcx), false, false },
+        .{ "two jumps through one table", &reads_rcx, code(ecx, to_rcx, edx, to_rcx), code(ecx, to_rcx, .dead, to_rcx), true, true },
+        .{ "a second jump through a table", &both, code(edx, to_rdx, edx, to_rdx), code(edx, to_rdx, .dead, to_rdx), false, false },
+        .{ "distances", &both, code(edx, .{ .distance_jump = .{ .rdi, entry(0) } }, ecx, .{ .distance_jump = .{ .rdi, entry(3 * 8) } }), code(.dead, .{ .distance_jump = .{ .rdi, entry(0) } }, .dead, .{ .distance_jump = .{ .rdi, entry(3 * 8) } }), true, true },
+        .{ "distances to where it is needed", &both, code(ecx, .{ .distance_jump = .{ .rdi, entry(0) } }, edx, .{ .distance_jump = .{ .rdi, entry(3 * 8) } }), code(ecx, .{ .distance_jump = .{ .rdi, entry(0) } }, .dead, .{ .distance_jump = .{ .rdi, entry(3 * 8) } }), false, false },
         // Nothing says where the first table ends.
-        .{ "no jump through the second table", &both, code(edx, to_rcx, ecx, to_rcx), code(edx, to_rcx, ecx, to_rcx), true },
-        .{ "a register for a table without a jump", &both, code(edx, to_rcx, ecx, to_rcx), code(.dead, to_rcx, ecx, to_rcx), false },
+        .{ "no jump through the second table", &both, code(edx, to_rcx, ecx, to_rcx), code(edx, to_rcx, ecx, to_rcx), true, true },
+        .{ "a register for a table without a jump", &both, code(edx, to_rcx, ecx, to_rcx), code(.dead, to_rcx, ecx, to_rcx), false, false },
         // Nothing says which table it is.
-        .{ "a jump into the middle of an entry", &both, code(edx, .{ .table_jump = entry(4) }, ecx, to_rdx), code(edx, .{ .table_jump = entry(4) }, .dead, to_rdx), true },
-        .{ "a jump behind the tables", &both, code(edx, .{ .table_jump = entry(5 * 8) }, ecx, to_rdx), code(edx, .{ .table_jump = entry(5 * 8) }, .dead, to_rdx), true },
-        .{ "a jump in front of the tables", &both, code(edx, .{ .table_jump = entry(-8) }, ecx, to_rdx), code(edx, .{ .table_jump = entry(-8) }, .dead, to_rdx), true },
-        .{ "a register for an unknown table", &both, code(edx, .{ .table_jump = entry(4) }, ecx, to_rdx), code(.dead, .{ .table_jump = entry(4) }, .dead, to_rdx), false },
+        .{ "a jump into the middle of an entry", &both, code(edx, .{ .table_jump = entry(4) }, ecx, to_rdx), code(edx, .{ .table_jump = entry(4) }, .dead, to_rdx), true, true },
+        .{ "a jump behind the tables", &both, code(edx, .{ .table_jump = entry(5 * 8) }, ecx, to_rdx), code(edx, .{ .table_jump = entry(5 * 8) }, .dead, to_rdx), true, true },
+        .{ "a jump in front of the tables", &both, code(edx, .{ .table_jump = entry(-8) }, ecx, to_rdx), code(edx, .{ .table_jump = entry(-8) }, .dead, to_rdx), true, true },
+        .{ "a register for an unknown table", &both, code(edx, .{ .table_jump = entry(4) }, ecx, to_rdx), code(.dead, .{ .table_jump = entry(4) }, .dead, to_rdx), false, false },
         // Line 3 or 0 is a target of the first table, so what it leads to counts too.
-        .{ "a table that leads to the other jump", &([_]Index{ 9, 3 } ++ reads_rdx), code(edx, .{ .table_jump = entry(0) }, ecx, .{ .table_jump = entry(2 * 8) }), code(edx, .{ .table_jump = entry(0) }, .dead, .{ .table_jump = entry(2 * 8) }), true },
-        .{ "a table that leads back", &([_]Index{ 9, 0 } ++ reads_rcx), code(ecx, .{ .table_jump = entry(0) }, edx, .{ .table_jump = entry(2 * 8) }), code(ecx, .{ .table_jump = entry(0) }, .dead, .{ .table_jump = entry(2 * 8) }), true },
+        .{ "a table that leads to the other jump", &([_]Index{ 9, 3 } ++ reads_rdx), code(edx, .{ .table_jump = entry(0) }, ecx, .{ .table_jump = entry(2 * 8) }), code(edx, .{ .table_jump = entry(0) }, .dead, .{ .table_jump = entry(2 * 8) }), true, true },
+        .{ "a table that leads back", &([_]Index{ 9, 0 } ++ reads_rcx), code(ecx, .{ .table_jump = entry(0) }, edx, .{ .table_jump = entry(2 * 8) }), code(ecx, .{ .table_jump = entry(0) }, .dead, .{ .table_jump = entry(2 * 8) }), true, true },
     };
 };
 
 test "registers that only the targets of another jump table read" {
     for (&jump_tables.list) |*case| {
-        const name, const table, const before, const after, const is_right = case.*;
+        const name, const table, const before, const after, const is_right, _ = case.*;
         errdefer std.debug.print("{s}\n", .{name});
         const result = Test.checkTables(table, &before, &after);
         if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "a jump through a table needs what the targets in it read" {
+    for (&jump_tables.list) |*case| {
+        const name, const table, const before, const after, _, const is_done = case.*;
+        errdefer std.debug.print("{s}\n", .{name});
+        if (is_done) try Test.expectAfterPass(table, &before, &after);
     }
 }

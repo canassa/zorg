@@ -33,6 +33,8 @@ excluded: std.bit_set.Dynamic,
 /// For each instruction, `no_label`, `opaque_label` or an index into `states` for a label
 /// which only later code than all of its jumps can follow.
 labels: []u32,
+/// See `findTables`.
+table_ends: []u32,
 states: std.ArrayList(State),
 
 pub const no_label = std.math.maxInt(u32);
@@ -153,16 +155,20 @@ pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []u32, ta
         .extra = extra,
         .excluded = try .initEmpty(gpa, frame_sizes.len),
         .labels = &.{},
+        .table_ends = &.{},
         .states = .empty,
     };
     defer {
         slots.excluded.deinit(gpa);
         gpa.free(slots.labels);
+        gpa.free(slots.table_ends);
         slots.states.deinit(gpa);
     }
     if (!slots.excludeAddressed()) return;
     slots.labels = try gpa.alloc(u32, insts.len + 1);
     slots.findLabels(table);
+    slots.table_ends = try gpa.alloc(u32, table.len);
+    if (table.len > 0) slots.findTables();
     const infos = try gpa.alloc(DeadMoves.Info, insts.len + 1);
     defer gpa.free(infos);
     var dead: DeadMoves = .init(&slots, table, interface, infos);
@@ -202,6 +208,37 @@ fn findLabels(slots: *Slots, table: []const Mir.Inst.Index) void {
         if (data.inst.inst <= index) label.* = opaque_label else if (label.* == no_label) label.* = new_label;
     }
     for (table) |target| slots.labels[target] = opaque_label;
+}
+
+/// The tables of all switches are behind each other. Finds the end of each one, for the index of its first entry.
+/// All others are 0. A table ends where the next one starts that a jump uses. If no jump uses the next one any
+/// more, the end is too far behind, which only adds targets.
+fn findTables(slots: *Slots) void {
+    const ends = slots.table_ends;
+    @memset(ends, 0);
+    for (slots.tags, slots.ops, slots.datas) |tag, op, data| {
+        if (tableStart(tag, op, data, slots.extra, ends.len)) |start| ends[start] = 1;
+    }
+    var end: u32 = @intCast(ends.len);
+    var start = end;
+    while (start > 0) {
+        start -= 1;
+        if (ends[start] == 0) continue;
+        ends[start] = end;
+        end = start;
+    }
+}
+
+/// The index of the first entry of the table that this jumps through. `null` if this is anything else, or if it is
+/// not certain where the table starts.
+pub fn tableStart(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data, extra: []const u32, table_len: usize) ?u32 {
+    if (tag != .j or op != .m and op != .rm) return null;
+    const mem = memory(extra, memoryPayload(op, data).?);
+    if (mem.info.base != .table or mem.info.mod != .rm or mem.info.index == .none) return null;
+    // The index counts entries. A negative offset is larger than any table.
+    const entry_size = mem.info.scale.toFactor();
+    if (mem.off % entry_size != 0 or mem.off / entry_size >= table_len) return null;
+    return mem.off / entry_size;
 }
 
 /// `size` bytes of the slot `frame` at `off`, where `size` is 0 for no slot.

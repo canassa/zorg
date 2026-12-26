@@ -726,3 +726,51 @@ test "align expression is implicitly comptime" {
     };
     try S.check();
 }
+
+test "aligned locals next to aligned arguments on the stack" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        const Block = struct { bytes: [32]u8 align(32) };
+
+        noinline fn misalignment(address: usize) usize {
+            return address % 32;
+        }
+
+        noinline fn next(value: u32) u32 {
+            return value +% 1;
+        }
+
+        /// The values that live across the calls change how many registers the function saves.
+        noinline fn run(comptime live: usize, block: Block, rounds: u32) !u32 {
+            var local = block;
+            var a: u32 = 0;
+            var b: u32 = 0;
+            var c: u32 = 0;
+            var d: u32 = 0;
+            var round: u32 = 0;
+            while (round < rounds) : (round += 1) {
+                if (live > 0) a = next(a) +% round;
+                if (live > 1) b = next(b) +% a;
+                if (live > 2) c = next(c) +% b;
+                if (live > 3) d = next(d) +% c;
+                local.bytes[round % 32] +%= 1;
+                try std.testing.expectEqual(0, misalignment(@intFromPtr(&local)));
+                try std.testing.expectEqual(0, misalignment(@intFromPtr(&block)));
+            }
+            try std.testing.expectEqual(8, local.bytes[0]);
+            try std.testing.expectEqual(7, block.bytes[0]);
+            return a +% b +% c +% d;
+        }
+    };
+
+    const block: S.Block = .{ .bytes = @splat(7) };
+    try std.testing.expectEqual(0, try S.run(0, block, 3));
+    try std.testing.expectEqual(6, try S.run(1, block, 3));
+    try std.testing.expectEqual(19, try S.run(2, block, 3));
+    try std.testing.expectEqual(43, try S.run(3, block, 3));
+    try std.testing.expectEqual(83, try S.run(4, block, 3));
+}

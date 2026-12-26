@@ -23,6 +23,8 @@
 //!     %3 = agg_field_val(%1, 1)        ...
 //!
 //! They are loaded where the whole was loaded, so what is written before a use does not matter.
+//!
+//! If fields of such a field are read, the pass runs again and splits the load of that field too.
 
 const Forward = @This();
 
@@ -37,6 +39,8 @@ loads: std.ArrayList(Load) = .empty,
 /// What is loaded for each part of each load that is split.
 part_values: std.ArrayList(Air.Inst.Ref) = .empty,
 next_scope_id: u32 = 0,
+/// There are reads of fields inside of the fields of a load.
+has_nested: bool = false,
 
 const no_root = std.math.maxInt(u32);
 const load_bit = 1 << 31;
@@ -69,6 +73,8 @@ const Local = struct {
     /// What is read of `value` other than by loads of all of it, if it is one of `loads`.
     parts: Parts = .empty,
     whole: bool = false,
+    /// Fields inside of its fields are read, which is only good if the stored load is split.
+    nested: bool = false,
 
     fn canForward(local: Local) bool {
         return local.has_load and !local.failed;
@@ -90,11 +96,19 @@ const Scope = struct {
 
 const Error = Allocator.Error || error{Unsupported};
 
+/// How many levels of fields inside of fields `run` follows.
+const max_depth = 4;
+
 pub fn run(pt: Zcu.PerThread, air: *Air) Allocator.Error!void {
+    for (0..max_depth) |_| if (!try runOnce(pt, air)) return;
+}
+
+/// Returns whether it left loads of fields of which only parts can be needed.
+fn runOnce(pt: Zcu.PerThread, air: *Air) Allocator.Error!bool {
     for (air.instructions.items(.tag)) |tag| switch (tag) {
         .alloc, .agg_field_val, .get_union_tag => break,
         else => {},
-    } else return;
+    } else return false;
 
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
@@ -107,12 +121,12 @@ pub fn run(pt: Zcu.PerThread, air: *Air) Allocator.Error!void {
     defer forward.part_values.deinit(gpa);
     forward.analyzeBody(air.getMainBody(), null, 0) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
-        error.Unsupported => return,
+        error.Unsupported => return false,
     };
     const has_split = try forward.splitLoads();
     for (forward.locals.items) |local| {
         if (local.canForward()) break;
-    } else if (!has_split) return;
+    } else if (!has_split) return false;
 
     var instructions: std.MultiArrayList(Air.Inst) = .empty;
     var extra: std.ArrayList(u32) = .empty;
@@ -130,13 +144,14 @@ pub fn run(pt: Zcu.PerThread, air: *Air) Allocator.Error!void {
     defer copier.deinit();
     const main_block = copier.copyMainBody(air.getMainBody()) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
-        error.Unsupported => return,
+        error.Unsupported => return false,
     };
     extra.items[@backingInt(Air.ExtraIndex.main_block)] = main_block;
 
     owned = false;
     air.deinit(gpa);
     air.* = .{ .instructions = instructions.slice(), .extra = extra };
+    return has_split and forward.has_nested;
 }
 
 fn analyzeBody(f: *Forward, body: []const Air.Inst.Index, parent: ?*const Scope, loop_depth: u32) Error!void {
@@ -189,9 +204,9 @@ fn analyzeInst(f: *Forward, inst: Air.Inst.Index, scope: *const Scope) Error!voi
         },
         .agg_field_val => {
             const field = air.extraData(Air.StructField, data.ty_pl.payload).data;
-            if (f.loadOf(field.struct_operand)) |load| load.parts.set(field.field_index);
+            if (f.loadOf(field.struct_operand)) |load| load.parts.set(field.field_index) else f.noteNested(field.struct_operand);
         },
-        .get_union_tag => if (f.loadOf(data.ty_op.operand)) |load| load.parts.set(tag_part),
+        .get_union_tag => if (f.loadOf(data.ty_op.operand)) |load| load.parts.set(tag_part) else f.noteNested(data.ty_op.operand),
         .unwrap_errunion_err_ptr => f.analyzeLoad(data.ty_op.operand, null, scope),
         .is_null_ptr,
         .is_non_null_ptr,
@@ -221,6 +236,14 @@ fn analyzeInst(f: *Forward, inst: Air.Inst.Index, scope: *const Scope) Error!voi
         },
         else => try f.analyzeOther(inst, scope),
     }
+}
+
+/// A part of `ref` is read.
+fn noteNested(f: *Forward, ref: Air.Inst.Ref) void {
+    const inst = ref.toIndex() orelse return;
+    if (f.air.instructions.items(.tag)[@backingInt(inst)] != .agg_field_val) return;
+    const payload = f.air.instructions.items(.data)[@backingInt(inst)].ty_pl.payload;
+    if (f.loadOf(f.air.extraData(Air.StructField, payload).data.struct_operand) != null) f.has_nested = true;
 }
 
 /// `load`: the instruction, if it reads all that `ptr` points to.
@@ -306,6 +329,10 @@ fn splitLoads(f: *Forward) Allocator.Error!bool {
             any = true;
         }
     }
+    // Without a split, each read of a nested field would copy all of the outer one.
+    for (f.locals.items) |*local| if (local.nested and local.canForward()) {
+        if (f.splitLoadOf(local.value) == null) local.failed = true else f.has_nested = true;
+    };
     return any;
 }
 
@@ -415,8 +442,11 @@ fn analyzePart(f: *Forward, inst: Air.Inst.Index, ptr: Air.Inst.Ref, ptr_ty: Typ
             .@"struct", .@"union" => if (parent_ty.containerLayout(zcu) == .@"packed") break :ok false,
             else => {},
         }
-        // Reading a part of a part reads all of the outer one first.
-        break :ok f.isLocal(ptr) or f.isTryPayload(ptr) or parent_ty.abiSize(zcu) <= max_nested_size;
+        if (f.isLocal(ptr) or f.isTryPayload(ptr) or parent_ty.abiSize(zcu) <= max_nested_size) break :ok true;
+        // Reading a part of a part reads all of the outer one first, unless its load can be split again.
+        if (!f.isNestedField(ptr) or (local.value != .none and f.loadOf(local.value) == null)) break :ok false;
+        local.nested = true;
+        break :ok true;
     };
     if (ok) f.roots[@backingInt(inst)] = f.roots[@backingInt(ptr.toIndex().?)] else local.failed = true;
 }
@@ -469,6 +499,30 @@ fn isLocal(f: *const Forward, ref: Air.Inst.Ref) bool {
         .ptr_cast => inst = f.air.instructions.items(.data)[@backingInt(inst)].ty_op.operand.toIndex().?,
         else => return false,
     };
+}
+
+/// Whether `ref`, which has a root, points to a struct or union that is reached through fields only.
+fn isNestedField(f: *const Forward, ref: Air.Inst.Ref) bool {
+    const zcu = f.zcu;
+    switch (f.air.typeOf(ref, &zcu.intern_pool).childType(zcu).zigTypeTag(zcu)) {
+        .@"struct", .@"union" => {},
+        else => return false,
+    }
+    var inst = ref.toIndex().?;
+    while (true) {
+        const data = f.air.instructions.items(.data)[@backingInt(inst)];
+        inst = switch (f.air.instructions.items(.tag)[@backingInt(inst)]) {
+            .alloc => return true,
+            .struct_field_ptr => f.air.extraData(Air.StructField, data.ty_pl.payload).data.struct_operand,
+            .ptr_cast,
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            => data.ty_op.operand,
+            else => return false,
+        }.toIndex().?;
+    }
 }
 
 /// Whether `ref`, which has a root, points to all of what a `try_ptr` returned.

@@ -16701,6 +16701,52 @@ void c_test_f16_i16(void) {
     zig_f16_i16(s, 5);
 }
 
+typedef struct { int32_t a; uint16_t b; union { float x, y; } c; } Eightbyte_i32_u16_union_f32;
+Eightbyte_i32_u16_union_f32 zig_ret_i32_u16_union_f32(void);
+void zig_i32_u16_union_f32(Eightbyte_i32_u16_union_f32, int);
+Eightbyte_i32_u16_union_f32 c_ret_i32_u16_union_f32(void) {
+    Eightbyte_i32_u16_union_f32 s;
+    s.a = 20; s.b = 21; s.c.x = 22;
+    return s;
+}
+void c_i32_u16_union_f32(Eightbyte_i32_u16_union_f32 s, int i) {
+    assert_or_panic(s.a == 30);
+    assert_or_panic(s.b == 31);
+    assert_or_panic(s.c.x == 32);
+    assert_or_panic(i == 5);
+}
+void c_test_i32_u16_union_f32(void) {
+    Eightbyte_i32_u16_union_f32 s = zig_ret_i32_u16_union_f32();
+    assert_or_panic(s.a == 1);
+    assert_or_panic(s.b == 2);
+    assert_or_panic(s.c.x == 3);
+    s.a = 10; s.b = 11; s.c.x = 12;
+    zig_i32_u16_union_f32(s, 5);
+}
+
+typedef union { float a[3], b[3]; } Eightbyte_union_array_3_f32;
+Eightbyte_union_array_3_f32 zig_ret_union_array_3_f32(void);
+void zig_union_array_3_f32(Eightbyte_union_array_3_f32, int);
+Eightbyte_union_array_3_f32 c_ret_union_array_3_f32(void) {
+    Eightbyte_union_array_3_f32 s;
+    s.a[0] = 20; s.a[1] = 21; s.a[2] = 22;
+    return s;
+}
+void c_union_array_3_f32(Eightbyte_union_array_3_f32 s, int i) {
+    assert_or_panic(s.a[0] == 30);
+    assert_or_panic(s.a[1] == 31);
+    assert_or_panic(s.a[2] == 32);
+    assert_or_panic(i == 5);
+}
+void c_test_union_array_3_f32(void) {
+    Eightbyte_union_array_3_f32 s = zig_ret_union_array_3_f32();
+    assert_or_panic(s.a[0] == 1);
+    assert_or_panic(s.a[1] == 2);
+    assert_or_panic(s.a[2] == 3);
+    s.a[0] = 10; s.a[1] = 11; s.a[2] = 12;
+    zig_union_array_3_f32(s, 5);
+}
+
 void c_varargs_in_memory(int count, ...) {
     va_list va;
     va_start(va, count);

@@ -18612,6 +18612,66 @@ test "f16 in structs: f16_i16" {
     c_test_f16_i16();
 }
 
+const Eightbyte_i32_u16_union_f32 = extern struct {
+    a: i32,
+    b: u16,
+    c: extern union { x: f32, y: f32 },
+};
+export fn zig_ret_i32_u16_union_f32() Eightbyte_i32_u16_union_f32 {
+    var s: Eightbyte_i32_u16_union_f32 = undefined;
+    s.a = 1;
+    s.b = 2;
+    s.c.x = 3;
+    return s;
+}
+export fn zig_i32_u16_union_f32(s: Eightbyte_i32_u16_union_f32, i: c_int) void {
+    expect(s.a == 10 and s.b == 11 and s.c.x == 12) catch @panic("test failure: zig_i32_u16_union_f32");
+    expect(i == 5) catch @panic("test failure: zig_i32_u16_union_f32 i");
+}
+extern fn c_ret_i32_u16_union_f32() Eightbyte_i32_u16_union_f32;
+extern fn c_i32_u16_union_f32(Eightbyte_i32_u16_union_f32, c_int) void;
+extern fn c_test_i32_u16_union_f32() void;
+
+test "a union of floats at the end: i32_u16_union_f32" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_i32_u16_union_f32();
+    try expect(s.a == 20 and s.b == 21 and s.c.x == 22);
+    s.a = 30;
+    s.b = 31;
+    s.c.x = 32;
+    c_i32_u16_union_f32(s, 5);
+    c_test_i32_u16_union_f32();
+}
+
+const Eightbyte_union_array_3_f32 = extern union { a: [3]f32, b: [3]f32 };
+export fn zig_ret_union_array_3_f32() Eightbyte_union_array_3_f32 {
+    var s: Eightbyte_union_array_3_f32 = undefined;
+    s.a[0] = 1;
+    s.a[1] = 2;
+    s.a[2] = 3;
+    return s;
+}
+export fn zig_union_array_3_f32(s: Eightbyte_union_array_3_f32, i: c_int) void {
+    expect(s.a[0] == 10 and s.a[1] == 11 and s.a[2] == 12) catch @panic("test failure: zig_union_array_3_f32");
+    expect(i == 5) catch @panic("test failure: zig_union_array_3_f32 i");
+}
+extern fn c_ret_union_array_3_f32() Eightbyte_union_array_3_f32;
+extern fn c_union_array_3_f32(Eightbyte_union_array_3_f32, c_int) void;
+extern fn c_test_union_array_3_f32() void;
+
+test "a union of floats at the end: union_array_3_f32" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_union_array_3_f32();
+    try expect(s.a[0] == 20 and s.a[1] == 21 and s.a[2] == 22);
+    s.a[0] = 30;
+    s.a[1] = 31;
+    s.a[2] = 32;
+    c_union_array_3_f32(s, 5);
+    c_test_union_array_3_f32();
+}
+
 const preserve_none_cc: ?std.lang.CallingConvention = if (builtin.zig_backend != .stage2_llvm)
     null
 else switch (builtin.cpu.arch) {

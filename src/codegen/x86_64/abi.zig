@@ -326,6 +326,10 @@ pub fn classifySystemV(ty: Type, zcu: *Zcu, target: *const std.Target, ctx: Cont
                     .sse, .sseup => {},
                     else => class.* = .sse,
                 },
+                // Fields of a union can be the same `f32`.
+                .float_combine => if (ty_size - 8 * i <= 4) {
+                    class.* = .float;
+                },
                 .float => if (i + 1 < result.len) switch (result[i + 1]) {
                     .none => {},
                     else => class.* = .float_combine,

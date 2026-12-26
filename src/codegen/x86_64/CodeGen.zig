@@ -184970,7 +184970,10 @@ fn splitType(self: *CodeGen, comptime parts_len: usize, ty: Type) ![parts_len]Ty
             },
             .float => .f32,
             .float_combine => try pt.arrayType(.{ .len = 2, .child = .f32_type }),
-            .sse => .f64,
+            .sse => switch (ty.abiSize(zcu) - part_i * 8) {
+                2, 4, 6 => |size| try pt.arrayType(.{ .len = @divExact(size, 2), .child = .f16_type }),
+                else => .f64,
+            },
             else => break,
         };
     } else {
@@ -186549,6 +186552,7 @@ const Temp = struct {
                 .integer => .u64,
                 .sse => switch (part_size) {
                     else => unreachable,
+                    2, 4, 6 => try cg.pt.arrayType(.{ .len = @divExact(part_size, 2), .child = .f16_type }),
                     8 => .f64,
                     16 => .vector_2_f64,
                     32 => .vector_4_f64,

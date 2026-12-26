@@ -7787,7 +7787,13 @@ fn fnReturnStrat_x86_64_sysv(o: *Object, ret_ty: Type) Allocator.Error!FnReturnS
             types_len += 1;
         },
         .sse => {
-            types_buffer[types_len] = .double;
+            // The last eightbyte can be shorter if it has `f16`. This is loaded from the value itself.
+            types_buffer[types_len] = switch (ret_ty.abiSize(zcu) - 8 * class_index) {
+                2 => .half,
+                4 => try o.builder.vectorType(.normal, 2, .half),
+                6 => try o.builder.vectorType(.normal, 3, .half),
+                else => .double,
+            };
             types_len += 1;
         },
         .sseup => {

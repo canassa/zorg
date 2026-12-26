@@ -200,11 +200,8 @@ pub fn classifySystemV(ty: Type, zcu: *Zcu, target: *const std.Target, ctx: Cont
             80, 128 => return Class.two_integers,
         } else switch (ty.floatBits(target)) {
             else => unreachable,
-            16 => {
-                if (ctx == .other) return Class.stack;
-                // TODO clang doesn't allow __fp16 as .ret or .arg
-                return Class.f16;
-            },
+            // This is `_Float16`. Clang passes a struct with `__fp16`, which only is a format for memory, on the stack.
+            16 => return Class.f16,
             32 => return Class.f32,
             64 => return Class.f64,
             // "The 64-bit mantissa of arguments of type long double

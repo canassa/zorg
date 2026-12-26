@@ -16525,6 +16525,182 @@ void c_test_array_union(void) {
     zig_array_union(s, 5);
 }
 
+typedef struct { _Float16 a; } Eightbyte_one_f16;
+Eightbyte_one_f16 zig_ret_one_f16(void);
+void zig_one_f16(Eightbyte_one_f16, int);
+Eightbyte_one_f16 c_ret_one_f16(void) {
+    Eightbyte_one_f16 s;
+    s.a = 20;
+    return s;
+}
+void c_one_f16(Eightbyte_one_f16 s, int i) {
+    assert_or_panic(s.a == 30);
+    assert_or_panic(i == 5);
+}
+void c_test_one_f16(void) {
+    Eightbyte_one_f16 s = zig_ret_one_f16();
+    assert_or_panic(s.a == 1);
+    s.a = 10;
+    zig_one_f16(s, 5);
+}
+
+typedef struct { _Float16 a, b; } Eightbyte_f16_f16;
+Eightbyte_f16_f16 zig_ret_f16_f16(void);
+void zig_f16_f16(Eightbyte_f16_f16, int);
+Eightbyte_f16_f16 c_ret_f16_f16(void) {
+    Eightbyte_f16_f16 s;
+    s.a = 20; s.b = 21;
+    return s;
+}
+void c_f16_f16(Eightbyte_f16_f16 s, int i) {
+    assert_or_panic(s.a == 30);
+    assert_or_panic(s.b == 31);
+    assert_or_panic(i == 5);
+}
+void c_test_f16_f16(void) {
+    Eightbyte_f16_f16 s = zig_ret_f16_f16();
+    assert_or_panic(s.a == 1);
+    assert_or_panic(s.b == 2);
+    s.a = 10; s.b = 11;
+    zig_f16_f16(s, 5);
+}
+
+typedef struct { _Float16 a, b, c; } Eightbyte_f16_f16_f16;
+Eightbyte_f16_f16_f16 zig_ret_f16_f16_f16(void);
+void zig_f16_f16_f16(Eightbyte_f16_f16_f16, int);
+Eightbyte_f16_f16_f16 c_ret_f16_f16_f16(void) {
+    Eightbyte_f16_f16_f16 s;
+    s.a = 20; s.b = 21; s.c = 22;
+    return s;
+}
+void c_f16_f16_f16(Eightbyte_f16_f16_f16 s, int i) {
+    assert_or_panic(s.a == 30);
+    assert_or_panic(s.b == 31);
+    assert_or_panic(s.c == 32);
+    assert_or_panic(i == 5);
+}
+void c_test_f16_f16_f16(void) {
+    Eightbyte_f16_f16_f16 s = zig_ret_f16_f16_f16();
+    assert_or_panic(s.a == 1);
+    assert_or_panic(s.b == 2);
+    assert_or_panic(s.c == 3);
+    s.a = 10; s.b = 11; s.c = 12;
+    zig_f16_f16_f16(s, 5);
+}
+
+typedef struct { _Float16 a[5]; } Eightbyte_array_5_f16;
+Eightbyte_array_5_f16 zig_ret_array_5_f16(void);
+void zig_array_5_f16(Eightbyte_array_5_f16, int);
+Eightbyte_array_5_f16 c_ret_array_5_f16(void) {
+    Eightbyte_array_5_f16 s;
+    s.a[0] = 20; s.a[1] = 21; s.a[2] = 22; s.a[3] = 23; s.a[4] = 24;
+    return s;
+}
+void c_array_5_f16(Eightbyte_array_5_f16 s, int i) {
+    assert_or_panic(s.a[0] == 30);
+    assert_or_panic(s.a[1] == 31);
+    assert_or_panic(s.a[2] == 32);
+    assert_or_panic(s.a[3] == 33);
+    assert_or_panic(s.a[4] == 34);
+    assert_or_panic(i == 5);
+}
+void c_test_array_5_f16(void) {
+    Eightbyte_array_5_f16 s = zig_ret_array_5_f16();
+    assert_or_panic(s.a[0] == 1);
+    assert_or_panic(s.a[1] == 2);
+    assert_or_panic(s.a[2] == 3);
+    assert_or_panic(s.a[3] == 4);
+    assert_or_panic(s.a[4] == 5);
+    s.a[0] = 10; s.a[1] = 11; s.a[2] = 12; s.a[3] = 13; s.a[4] = 14;
+    zig_array_5_f16(s, 5);
+}
+
+typedef struct { _Float16 a; float b; } Eightbyte_f16_f32;
+Eightbyte_f16_f32 zig_ret_f16_f32(void);
+void zig_f16_f32(Eightbyte_f16_f32, int);
+Eightbyte_f16_f32 c_ret_f16_f32(void) {
+    Eightbyte_f16_f32 s;
+    s.a = 20; s.b = 21;
+    return s;
+}
+void c_f16_f32(Eightbyte_f16_f32 s, int i) {
+    assert_or_panic(s.a == 30);
+    assert_or_panic(s.b == 31);
+    assert_or_panic(i == 5);
+}
+void c_test_f16_f32(void) {
+    Eightbyte_f16_f32 s = zig_ret_f16_f32();
+    assert_or_panic(s.a == 1);
+    assert_or_panic(s.b == 2);
+    s.a = 10; s.b = 11;
+    zig_f16_f32(s, 5);
+}
+
+typedef struct { float a, b; _Float16 c; } Eightbyte_f32_f32_f16;
+Eightbyte_f32_f32_f16 zig_ret_f32_f32_f16(void);
+void zig_f32_f32_f16(Eightbyte_f32_f32_f16, int);
+Eightbyte_f32_f32_f16 c_ret_f32_f32_f16(void) {
+    Eightbyte_f32_f32_f16 s;
+    s.a = 20; s.b = 21; s.c = 22;
+    return s;
+}
+void c_f32_f32_f16(Eightbyte_f32_f32_f16 s, int i) {
+    assert_or_panic(s.a == 30);
+    assert_or_panic(s.b == 31);
+    assert_or_panic(s.c == 32);
+    assert_or_panic(i == 5);
+}
+void c_test_f32_f32_f16(void) {
+    Eightbyte_f32_f32_f16 s = zig_ret_f32_f32_f16();
+    assert_or_panic(s.a == 1);
+    assert_or_panic(s.b == 2);
+    assert_or_panic(s.c == 3);
+    s.a = 10; s.b = 11; s.c = 12;
+    zig_f32_f32_f16(s, 5);
+}
+
+typedef struct { double a; _Float16 b; } Eightbyte_f64_f16;
+Eightbyte_f64_f16 zig_ret_f64_f16(void);
+void zig_f64_f16(Eightbyte_f64_f16, int);
+Eightbyte_f64_f16 c_ret_f64_f16(void) {
+    Eightbyte_f64_f16 s;
+    s.a = 20; s.b = 21;
+    return s;
+}
+void c_f64_f16(Eightbyte_f64_f16 s, int i) {
+    assert_or_panic(s.a == 30);
+    assert_or_panic(s.b == 31);
+    assert_or_panic(i == 5);
+}
+void c_test_f64_f16(void) {
+    Eightbyte_f64_f16 s = zig_ret_f64_f16();
+    assert_or_panic(s.a == 1);
+    assert_or_panic(s.b == 2);
+    s.a = 10; s.b = 11;
+    zig_f64_f16(s, 5);
+}
+
+typedef struct { _Float16 a; int16_t b; } Eightbyte_f16_i16;
+Eightbyte_f16_i16 zig_ret_f16_i16(void);
+void zig_f16_i16(Eightbyte_f16_i16, int);
+Eightbyte_f16_i16 c_ret_f16_i16(void) {
+    Eightbyte_f16_i16 s;
+    s.a = 20; s.b = 21;
+    return s;
+}
+void c_f16_i16(Eightbyte_f16_i16 s, int i) {
+    assert_or_panic(s.a == 30);
+    assert_or_panic(s.b == 31);
+    assert_or_panic(i == 5);
+}
+void c_test_f16_i16(void) {
+    Eightbyte_f16_i16 s = zig_ret_f16_i16();
+    assert_or_panic(s.a == 1);
+    assert_or_panic(s.b == 2);
+    s.a = 10; s.b = 11;
+    zig_f16_i16(s, 5);
+}
+
 void c_varargs_in_memory(int count, ...) {
     va_list va;
     va_start(va, count);
@@ -16788,7 +16964,12 @@ __fp16 c_f16(__fp16 a) {
 #endif
 
 typedef struct {
+#ifdef __x86_64__
+    // The System V ABI only has this type. Clang passes structs with `__fp16` in memory.
+    _Float16 a;
+#else
     __fp16 a;
+#endif
 } f16_struct;
 f16_struct c_f16_struct(f16_struct a) {
     assert_or_panic(a.a == 12);

@@ -18396,6 +18396,222 @@ test "arrays whose elements cross an eightbyte: array_union" {
     c_test_array_union();
 }
 
+const Eightbyte_one_f16 = extern struct { a: f16 };
+export fn zig_ret_one_f16() Eightbyte_one_f16 {
+    var s: Eightbyte_one_f16 = undefined;
+    s.a = 1;
+    return s;
+}
+export fn zig_one_f16(s: Eightbyte_one_f16, i: c_int) void {
+    expect(s.a == 10) catch @panic("test failure: zig_one_f16");
+    expect(i == 5) catch @panic("test failure: zig_one_f16 i");
+}
+extern fn c_ret_one_f16() Eightbyte_one_f16;
+extern fn c_one_f16(Eightbyte_one_f16, c_int) void;
+extern fn c_test_one_f16() void;
+
+test "f16 in structs: one_f16" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_one_f16();
+    try expect(s.a == 20);
+    s.a = 30;
+    c_one_f16(s, 5);
+    c_test_one_f16();
+}
+
+const Eightbyte_f16_f16 = extern struct { a: f16, b: f16 };
+export fn zig_ret_f16_f16() Eightbyte_f16_f16 {
+    var s: Eightbyte_f16_f16 = undefined;
+    s.a = 1;
+    s.b = 2;
+    return s;
+}
+export fn zig_f16_f16(s: Eightbyte_f16_f16, i: c_int) void {
+    expect(s.a == 10 and s.b == 11) catch @panic("test failure: zig_f16_f16");
+    expect(i == 5) catch @panic("test failure: zig_f16_f16 i");
+}
+extern fn c_ret_f16_f16() Eightbyte_f16_f16;
+extern fn c_f16_f16(Eightbyte_f16_f16, c_int) void;
+extern fn c_test_f16_f16() void;
+
+test "f16 in structs: f16_f16" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_f16_f16();
+    try expect(s.a == 20 and s.b == 21);
+    s.a = 30;
+    s.b = 31;
+    c_f16_f16(s, 5);
+    c_test_f16_f16();
+}
+
+const Eightbyte_f16_f16_f16 = extern struct { a: f16, b: f16, c: f16 };
+export fn zig_ret_f16_f16_f16() Eightbyte_f16_f16_f16 {
+    var s: Eightbyte_f16_f16_f16 = undefined;
+    s.a = 1;
+    s.b = 2;
+    s.c = 3;
+    return s;
+}
+export fn zig_f16_f16_f16(s: Eightbyte_f16_f16_f16, i: c_int) void {
+    expect(s.a == 10 and s.b == 11 and s.c == 12) catch @panic("test failure: zig_f16_f16_f16");
+    expect(i == 5) catch @panic("test failure: zig_f16_f16_f16 i");
+}
+extern fn c_ret_f16_f16_f16() Eightbyte_f16_f16_f16;
+extern fn c_f16_f16_f16(Eightbyte_f16_f16_f16, c_int) void;
+extern fn c_test_f16_f16_f16() void;
+
+test "f16 in structs: f16_f16_f16" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_f16_f16_f16();
+    try expect(s.a == 20 and s.b == 21 and s.c == 22);
+    s.a = 30;
+    s.b = 31;
+    s.c = 32;
+    c_f16_f16_f16(s, 5);
+    c_test_f16_f16_f16();
+}
+
+const Eightbyte_array_5_f16 = extern struct { a: [5]f16 };
+export fn zig_ret_array_5_f16() Eightbyte_array_5_f16 {
+    var s: Eightbyte_array_5_f16 = undefined;
+    s.a[0] = 1;
+    s.a[1] = 2;
+    s.a[2] = 3;
+    s.a[3] = 4;
+    s.a[4] = 5;
+    return s;
+}
+export fn zig_array_5_f16(s: Eightbyte_array_5_f16, i: c_int) void {
+    expect(s.a[0] == 10 and s.a[1] == 11 and s.a[2] == 12 and s.a[3] == 13 and s.a[4] == 14) catch @panic("test failure: zig_array_5_f16");
+    expect(i == 5) catch @panic("test failure: zig_array_5_f16 i");
+}
+extern fn c_ret_array_5_f16() Eightbyte_array_5_f16;
+extern fn c_array_5_f16(Eightbyte_array_5_f16, c_int) void;
+extern fn c_test_array_5_f16() void;
+
+test "f16 in structs: array_5_f16" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_array_5_f16();
+    try expect(s.a[0] == 20 and s.a[1] == 21 and s.a[2] == 22 and s.a[3] == 23 and s.a[4] == 24);
+    s.a[0] = 30;
+    s.a[1] = 31;
+    s.a[2] = 32;
+    s.a[3] = 33;
+    s.a[4] = 34;
+    c_array_5_f16(s, 5);
+    c_test_array_5_f16();
+}
+
+const Eightbyte_f16_f32 = extern struct { a: f16, b: f32 };
+export fn zig_ret_f16_f32() Eightbyte_f16_f32 {
+    var s: Eightbyte_f16_f32 = undefined;
+    s.a = 1;
+    s.b = 2;
+    return s;
+}
+export fn zig_f16_f32(s: Eightbyte_f16_f32, i: c_int) void {
+    expect(s.a == 10 and s.b == 11) catch @panic("test failure: zig_f16_f32");
+    expect(i == 5) catch @panic("test failure: zig_f16_f32 i");
+}
+extern fn c_ret_f16_f32() Eightbyte_f16_f32;
+extern fn c_f16_f32(Eightbyte_f16_f32, c_int) void;
+extern fn c_test_f16_f32() void;
+
+test "f16 in structs: f16_f32" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_f16_f32();
+    try expect(s.a == 20 and s.b == 21);
+    s.a = 30;
+    s.b = 31;
+    c_f16_f32(s, 5);
+    c_test_f16_f32();
+}
+
+const Eightbyte_f32_f32_f16 = extern struct { a: f32, b: f32, c: f16 };
+export fn zig_ret_f32_f32_f16() Eightbyte_f32_f32_f16 {
+    var s: Eightbyte_f32_f32_f16 = undefined;
+    s.a = 1;
+    s.b = 2;
+    s.c = 3;
+    return s;
+}
+export fn zig_f32_f32_f16(s: Eightbyte_f32_f32_f16, i: c_int) void {
+    expect(s.a == 10 and s.b == 11 and s.c == 12) catch @panic("test failure: zig_f32_f32_f16");
+    expect(i == 5) catch @panic("test failure: zig_f32_f32_f16 i");
+}
+extern fn c_ret_f32_f32_f16() Eightbyte_f32_f32_f16;
+extern fn c_f32_f32_f16(Eightbyte_f32_f32_f16, c_int) void;
+extern fn c_test_f32_f32_f16() void;
+
+test "f16 in structs: f32_f32_f16" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_f32_f32_f16();
+    try expect(s.a == 20 and s.b == 21 and s.c == 22);
+    s.a = 30;
+    s.b = 31;
+    s.c = 32;
+    c_f32_f32_f16(s, 5);
+    c_test_f32_f32_f16();
+}
+
+const Eightbyte_f64_f16 = extern struct { a: f64, b: f16 };
+export fn zig_ret_f64_f16() Eightbyte_f64_f16 {
+    var s: Eightbyte_f64_f16 = undefined;
+    s.a = 1;
+    s.b = 2;
+    return s;
+}
+export fn zig_f64_f16(s: Eightbyte_f64_f16, i: c_int) void {
+    expect(s.a == 10 and s.b == 11) catch @panic("test failure: zig_f64_f16");
+    expect(i == 5) catch @panic("test failure: zig_f64_f16 i");
+}
+extern fn c_ret_f64_f16() Eightbyte_f64_f16;
+extern fn c_f64_f16(Eightbyte_f64_f16, c_int) void;
+extern fn c_test_f64_f16() void;
+
+test "f16 in structs: f64_f16" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_f64_f16();
+    try expect(s.a == 20 and s.b == 21);
+    s.a = 30;
+    s.b = 31;
+    c_f64_f16(s, 5);
+    c_test_f64_f16();
+}
+
+const Eightbyte_f16_i16 = extern struct { a: f16, b: i16 };
+export fn zig_ret_f16_i16() Eightbyte_f16_i16 {
+    var s: Eightbyte_f16_i16 = undefined;
+    s.a = 1;
+    s.b = 2;
+    return s;
+}
+export fn zig_f16_i16(s: Eightbyte_f16_i16, i: c_int) void {
+    expect(s.a == 10 and s.b == 11) catch @panic("test failure: zig_f16_i16");
+    expect(i == 5) catch @panic("test failure: zig_f16_i16 i");
+}
+extern fn c_ret_f16_i16() Eightbyte_f16_i16;
+extern fn c_f16_i16(Eightbyte_f16_i16, c_int) void;
+extern fn c_test_f16_i16() void;
+
+test "f16 in structs: f16_i16" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var s = c_ret_f16_i16();
+    try expect(s.a == 20 and s.b == 21);
+    s.a = 30;
+    s.b = 31;
+    c_f16_i16(s, 5);
+    c_test_f16_i16();
+}
+
 const preserve_none_cc: ?std.lang.CallingConvention = if (builtin.zig_backend != .stage2_llvm)
     null
 else switch (builtin.cpu.arch) {

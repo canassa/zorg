@@ -62,7 +62,7 @@ test "truncated and cast integers used in wider contexts" {
     }
     var sum: u64 = 0;
     for (0..4) |i| {
-        const k: u32 = @truncate(wide(0xffff_ffff_0000_0000 + i));
+        const k: u32 = @truncate(wide(0xffff_ffff_0000_0000 + @as(u64, i)));
         sum += k;
     }
     try expectEqual(@as(u64, 0 + 1 + 2 + 3), sum);

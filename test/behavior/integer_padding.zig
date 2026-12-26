@@ -109,8 +109,8 @@ test "operations on integers with unused limbs in memory" {
     if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
 
     @setEvalBranchQuota(100_000);
-    // LLVM crashes on aarch64 for conversions between floats and integers of more than 128 bits.
-    const floats = builtin.zig_backend != .stage2_llvm or builtin.cpu.arch != .aarch64; // TODO
+    // LLVM crashes on these for conversions between floats and integers of more than 128 bits.
+    const floats = builtin.zig_backend != .stage2_llvm or builtin.cpu.arch != .aarch64 and !builtin.cpu.arch.isWasm(); // TODO
     inline for (.{ i129, u129, i192, u193, i255, i256 }) |T| {
         const S = Ops(T);
         const signed = @typeInfo(T).int.signedness == .signed;

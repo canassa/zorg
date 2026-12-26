@@ -83,7 +83,7 @@ fn Suite(comptime T: type) type {
 
         noinline fn clobber() void {
             var x: [64]u64 = undefined;
-            for (&x, 0..) |*e, i| e.* = i *% 0x9e3779b97f4a7c15;
+            for (&x, 0..) |*e, i| e.* = @as(u64, i) *% 0x9e3779b97f4a7c15;
             std.mem.doNotOptimizeAway(&x);
         }
 

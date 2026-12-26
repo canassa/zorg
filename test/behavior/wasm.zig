@@ -149,7 +149,7 @@ test "asm .i64.load and .i64.store" {
     var slot: u64 = 0;
     const value: u64 = 0x4444;
 
-    const result = asm (
+    const result = asm volatile (
         \\ local.get %[ptr]
         \\ local.get %[value]
         \\ i64.store 0:p2align=0
@@ -159,7 +159,7 @@ test "asm .i64.load and .i64.store" {
         : [ret] "=r" (-> u64),
         : [ptr] "r" (@intFromPtr(&slot)),
           [value] "r" (value),
-    );
+        : .{ .memory = true });
 
     try expect(result == value);
     try expect(slot == value);

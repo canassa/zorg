@@ -120,6 +120,9 @@ fn testLengths(comptime T: type) !void {
         if (builtin.zig_backend == .stage2_llvm and len == 1 and T == u1) continue; // TODO
         if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .aarch64 and (T == *u8 or T == ?*u8) and
             len % 2 == 0 and !comptime std.math.isPowerOfTwo(len)) continue; // TODO
+        // LLVM merges the functions for vectors of pointers and of u32, and then the call with the other type
+        // traps on wasm.
+        if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch.isWasm() and (T == *u8 or T == ?*u8)) continue; // TODO
         try Convert(T, len).check(memory[0..page]);
     }
 }

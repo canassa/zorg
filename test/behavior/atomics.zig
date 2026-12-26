@@ -256,8 +256,10 @@ test "atomicrmw min and max of floats ignore NaN" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest; // TODO
 
     try testAtomicRmwNan(f32);
-    try testAtomicRmwNan(f64);
     try comptime testAtomicRmwNan(f32);
+    // Not every 32-bit target has atomics of 64 bits.
+    if (@bitSizeOf(usize) < 64) return;
+    try testAtomicRmwNan(f64);
     try comptime testAtomicRmwNan(f64);
 }
 
@@ -508,6 +510,8 @@ test "atomic load and store of floats" {
 
     try testAtomicLoadStoreFloat(f16);
     try testAtomicLoadStoreFloat(f32);
+    // Not every 32-bit target has atomics of 64 bits.
+    if (@bitSizeOf(usize) < 64) return;
     try testAtomicLoadStoreFloat(f64);
 }
 
@@ -573,6 +577,8 @@ test "128-bit atomic store and rmw of a value in registers" {
 
 test "atomic rmw loops do not overwrite other values when they run again" {
     if (builtin.single_threaded) return error.SkipZigTest;
+    // Not every 32-bit target has atomics of 64 bits.
+    if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest; // TODO
     if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
 

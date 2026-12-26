@@ -554,7 +554,7 @@ fn testHolding(arg: anytype, comptime body: anytype, expected: anytype) !void {
         }
     };
     var values: [16]u64 = undefined;
-    for (&values, 0..) |*value, i| value.* = (i + 1) *% 0x9e3779b97f4a7c15;
+    for (&values, 0..) |*value, i| value.* = @as(u64, i + 1) *% 0x9e3779b97f4a7c15;
     inline for (0..values.len + 1) |count| {
         var out: [16]u64 = @splat(0);
         try expectEqual(expected, S.call(count, &values, &out, arg));
@@ -764,7 +764,7 @@ test "slices kept over loops and branches while other registers are in use" {
             const b = q.b;
             var sum: u64 = 0;
             while (rest.len > 0) {
-                const n = @min(rest.len, 1 + b[sum % b.len] % 3);
+                const n = @min(rest.len, 1 + b[@intCast(sum % b.len)] % 3);
                 sum = if (rest[0] % 2 == 0) weigh(sum, rest[0], rest.len) else sum +% rest[n - 1];
                 rest = rest[n..];
             }

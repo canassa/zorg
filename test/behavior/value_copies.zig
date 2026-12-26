@@ -502,7 +502,7 @@ test "copies and fills without a free register" {
     @setEvalBranchQuota(10_000);
     const p: [18]u64 = comptime p: {
         var p: [18]u64 = undefined;
-        for (&p, 1..) |*value, i| value.* = i *% 0x9e3779b97f4a7c15;
+        for (&p, 1..) |*value, i| value.* = @as(u64, i) *% 0x9e3779b97f4a7c15;
         break :p p;
     };
     var hash: ?u64 = null;

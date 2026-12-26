@@ -44,7 +44,7 @@ noinline fn compareUnproven(i: u16) u32 {
 
 test "u8 indexes into 256 or more elements" {
     var keys: [600]u64 = undefined;
-    for (&keys, 0..) |*k, i| k.* = (i *% 0x9e3779b97f4a7c15) ^ (i << 8);
+    for (&keys, 0..) |*k, i| k.* = (@as(u64, i) *% 0x9e3779b97f4a7c15) ^ (i << 8);
     var counts: [256]u32 = @splat(0);
     histogram(&keys, 8, &counts);
     var total: u32 = 0;

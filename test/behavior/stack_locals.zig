@@ -18,7 +18,7 @@ noinline fn identity(p: *u64) *u64 {
 
 noinline fn clobber() void {
     var x: [8]u64 = undefined;
-    for (&x, 0..) |*e, i| e.* = i *% 0x9e3779b97f4a7c15;
+    for (&x, 0..) |*e, i| e.* = @as(u64, i) *% 0x9e3779b97f4a7c15;
     std.mem.doNotOptimizeAway(&x);
 }
 
@@ -101,14 +101,14 @@ test "addresses of locals stored, compared and passed" {
     holder.* += 1;
     try expectEqual(@as(u64, 7), y);
     try expectEqual(@intFromPtr(&x), @intFromPtr(identity(&x)));
-    const addr = @intFromPtr(&x);
+    const addr: u64 = @intFromPtr(&x);
     clobber();
     try expectEqual(addr, @intFromPtr(&x));
     const lo: u32 = @truncate(addr);
     const hi: u32 = @truncate(addr >> 32);
     try expectEqual(addr, @as(u64, hi) << 32 | lo);
     const Halves = packed struct(u64) { lo: u32, hi: u32 };
-    const halves: Halves = @bitCast(@intFromPtr(&y));
+    const halves: Halves = @bitCast(@as(u64, @intFromPtr(&y)));
     try expectEqual(@intFromPtr(&y), @as(u64, halves.hi) << 32 | halves.lo);
 
     var pair: Pair = .{ .a = 1, .b = 2, .c = .{ 3, 4, 5 } };

@@ -650,10 +650,13 @@ const Case = struct {
             if (new.extra.items.len > 0) return error.LineWithMemory;
             after.insts.set(change[0], new.insts.get(0));
         }
+        // Encoding the same address twice can give other unused bits, so both have the same data, as in `Slots`.
+        var after_mir = after.mir(&.{});
+        after_mir.extra = before.extra.items;
         const calls = try Test.callsOf(case.before);
         defer gpa.free(calls);
         const interface: DeadMoves.Interface = .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .ret_vectors = 1, .cc = .auto };
-        const result = run(gpa, undefined, &encoder.test_target, interface, before.mir(&.{}), after.mir(&.{}));
+        const result = run(gpa, undefined, &encoder.test_target, interface, before.mir(&.{}), after_mir);
         if (case.is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
     }
 };

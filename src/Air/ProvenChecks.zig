@@ -6,6 +6,8 @@
 //! address of that local, and no store to it can run between them. Loads of any other memory never do.
 
 conditions: [capacity]Condition = undefined,
+/// Whether to use several conditions together. That takes too long for a debug build.
+follow: bool = false,
 /// How many conditions hold here. Those that no longer fit in `conditions` are forgotten.
 len: u32 = 0,
 /// `len` at the end of the body that was left last.
@@ -45,7 +47,7 @@ pub const Removed = union(enum) {
     overflow: Air.Inst.Index,
 };
 
-const capacity = 8;
+const capacity = 16;
 /// How far to compare the instructions that compute two operands.
 const max_depth = 3;
 /// The longest body to look for a way out in.
@@ -86,10 +88,10 @@ pub fn unwrap(air: *const Air, block_inst: Air.Inst.Index) ?Check {
     return .{ .condition = cond_br.condition.toIndex() orelse return null, .leave = leave };
 }
 
-pub fn init(gpa: Allocator, air: *const Air) Allocator.Error!ProvenChecks {
+pub fn init(gpa: Allocator, air: *const Air, follow: bool) Allocator.Error!ProvenChecks {
     const tags = air.instructions.items(.tag);
-    if (std.mem.findScalar(Air.Inst.Tag, tags, .alloc) == null) return .{};
-    var proven: ProvenChecks = .{ .notes = try gpa.alloc(u32, tags.len) };
+    if (std.mem.findScalar(Air.Inst.Tag, tags, .alloc) == null) return .{ .follow = follow };
+    var proven: ProvenChecks = .{ .follow = follow, .notes = try gpa.alloc(u32, tags.len) };
     for (proven.notes, tags) |*note, tag| note.* = @intFromBool(tag == .alloc);
     if (!proven.findEscapes(air)) @memset(proven.notes, 0);
     return proven;
@@ -204,6 +206,13 @@ fn addInner(proven: *ProvenChecks, air: *const Air, zcu: *const Zcu, inst: Air.I
     };
     const less: ?Less = .init(proven, air, zcu, inst, holds);
     if (less == null) {
+        if (holds and proven.follow and air.instructions.items(.tag)[@backingInt(inst)] == .cmp_eq) {
+            // Neither side is greater. The first of these also is the condition itself.
+            const both = Less.initEqual(proven, air, zcu, inst);
+            proven.push(.{ .inst = inst, .holds = true, .less = if (both) |less_both| less_both[0] else null });
+            if (both) |less_both| proven.push(.{ .inst = inst, .holds = true, .less = less_both[1] });
+            return;
+        }
         // Everything else can only be compared to the condition of a check, which is always true.
         if (!holds) return;
         switch (air.instructions.items(.tag)[@backingInt(inst)]) {
@@ -211,9 +220,18 @@ fn addInner(proven: *ProvenChecks, air: *const Air, zcu: *const Zcu, inst: Air.I
             else => return,
         }
     }
+    proven.push(.{ .inst = inst, .holds = holds, .less = less });
+}
+
+/// The first condition to look at.
+fn oldest(proven: *const ProvenChecks) u32 {
+    return @min(@max(proven.first, proven.len -| @as(u32, if (proven.follow) capacity else capacity / 2)), proven.len);
+}
+
+fn push(proven: *ProvenChecks, condition: Condition) void {
     // Leaving a scope can leave none of the conditions before it.
     proven.first = @min(proven.first, proven.len);
-    proven.conditions[proven.len % capacity] = .{ .inst = inst, .holds = holds, .less = less };
+    proven.conditions[proven.len % capacity] = condition;
     proven.len += 1;
     proven.first = @max(proven.first, proven.len -| capacity);
 }
@@ -329,8 +347,9 @@ fn isClosed(air: *const Air, block: Air.Inst.Index, depth: u32) bool {
 /// Whether the condition of a check is true.
 pub fn contains(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, condition: Air.Inst.Index) bool {
     if (Less.init(proven, air, zcu, condition, true)) |goal| if (proven.implied(air, zcu, goal)) return true;
+    const oldest_index = proven.oldest();
     var index = proven.len;
-    while (index > proven.first) {
+    while (index > oldest_index) {
         index -= 1;
         const known = &proven.conditions[index % capacity];
         if (known.holds and proven.sameInst(air, known.inst, condition, max_depth)) return true;
@@ -368,17 +387,40 @@ pub fn fits(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, op: e
         .{ .lhs = .{ .number = range.min - change }, .rhs = value, .strict = false });
 }
 
+/// Goes from the left side of `goal` to the right one, over any of the conditions that hold: from `a < b` and `b <= c`
+/// follows `a < c`. Every condition is used once at most, by the first way that gets to it, so this can miss something
+/// but takes at most `capacity * capacity` comparisons. LLVM solves the same as a system of inequalities, in
+/// `ConstraintElimination`.
 fn implied(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, goal: Less) bool {
-    if (!goal.strict and goal.lhs.eql(goal.rhs, proven, air)) return true;
-    if (goal.lhs.range(air, zcu)) |lhs| if (goal.rhs.range(air, zcu)) |rhs| {
-        if (lhs.max + @intFromBool(goal.strict) <= rhs.min) return true;
-    };
-    var index = proven.len;
-    while (index > proven.first) {
-        index -= 1;
-        if (proven.conditions[index % capacity].less) |less| if (less.implies(goal, proven, air, zcu)) return true;
+    const wanted: i128 = @intFromBool(goal.strict);
+    if (Less.distance(goal.lhs, goal.rhs, proven, air, zcu)) |distance| if (distance >= wanted) return true;
+    const count = proven.len - proven.oldest();
+    if (count == 0) return false;
+
+    // `goal.lhs + distance <= side`
+    var reached: [capacity]struct { side: Less.Side, distance: i128 } = undefined;
+    var reached_len: usize = 0;
+    var used: std.bit_set.IntegerBitSet(capacity) = .empty;
+    var current = goal.lhs;
+    var current_distance: i128 = 0;
+    var next: usize = 0;
+    while (true) {
+        for (0..count) |back| {
+            if (used.isSet(back)) continue;
+            const less = proven.conditions[(proven.len - 1 - back) % capacity].less orelse continue;
+            const distance = current_distance + (Less.distance(current, less.lhs, proven, air, zcu) orelse continue) + @intFromBool(less.strict);
+            // Only a limit that is too low by one can still be enough, together with a condition that is strict.
+            if (distance < 0) continue;
+            used.set(back);
+            if (Less.distance(less.rhs, goal.rhs, proven, air, zcu)) |rest| if (distance + rest >= wanted) return true;
+            reached[reached_len] = .{ .side = less.rhs, .distance = distance };
+            reached_len += 1;
+        }
+        if (next == reached_len or !proven.follow) return false;
+        current = reached[next].side;
+        current_distance = reached[next].distance;
+        next += 1;
     }
-    return false;
 }
 
 /// `lhs < rhs`, or `lhs <= rhs` if not `strict`, of integers as numbers, whatever their types are.
@@ -491,21 +533,25 @@ const Less = struct {
         return null;
     }
 
-    fn implies(less: Less, goal: Less, proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu) bool {
-        const difference = @as(i128, @intFromBool(less.strict)) - @intFromBool(goal.strict);
-        // `lhs + strict <= rhs` says the same for both. A side that differs is at most or at least the limit of its type.
-        if (less.lhs.eql(goal.lhs, proven, air)) {
-            if (difference >= 0 and less.rhs.eql(goal.rhs, proven, air)) return true;
-            const known = less.rhs.range(air, zcu) orelse return false;
-            const wanted = goal.rhs.range(air, zcu) orelse return false;
-            return known.max - difference <= wanted.min;
+    /// Both `lhs <= rhs` and `rhs <= lhs`, for a condition that says that they are equal.
+    fn initEqual(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, condition: Air.Inst.Index) ?[2]Less {
+        const bin_op = air.instructions.items(.data)[@backingInt(condition)].bin_op;
+        if (air.typeOf(bin_op.lhs, &zcu.intern_pool).zigTypeTag(zcu) != .int) return null;
+        const lhs: Side = .init(proven, air, zcu, bin_op.lhs);
+        const rhs: Side = .init(proven, air, zcu, bin_op.rhs);
+        return .{ .{ .lhs = lhs, .rhs = rhs, .strict = false }, .{ .lhs = rhs, .rhs = lhs, .strict = false } };
+    }
+
+    /// The largest number that is known without any condition to satisfy `a + number <= b`, from the values that their
+    /// types have. Null if there is none.
+    fn distance(a: Side, b: Side, proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu) ?i128 {
+        if (a == .ref and b == .ref) {
+            // The smallest value of a type is never more than the largest one of another.
+            return if (a.eql(b, proven, air)) 0 else null;
         }
-        if (less.rhs.eql(goal.rhs, proven, air)) {
-            const known = less.lhs.range(air, zcu) orelse return false;
-            const wanted = goal.lhs.range(air, zcu) orelse return false;
-            return known.min + difference >= wanted.max;
-        }
-        return false;
+        const a_range = a.range(air, zcu) orelse return null;
+        const b_range = b.range(air, zcu) orelse return null;
+        return b_range.min - a_range.max;
     }
 };
 

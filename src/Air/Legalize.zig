@@ -385,7 +385,7 @@ pub fn legalize(air: *Air, pt: Zcu.PerThread, features: *const Features) Error!v
         .removes_proven = pt.zcu.comp.debug_proven_checks != .off,
     };
     defer air.* = l.getTmpAir();
-    if (l.removesProven()) l.proven = try .init(pt.zcu.gpa, air);
+    if (l.removesProven()) l.proven = try .init(pt.zcu.gpa, air, pt.zcu.comp.root_mod.optimize_mode != .debug);
     defer l.proven.deinit(pt.zcu.gpa);
     const main_extra = l.extraData(Air.Block, l.air_extra.items[@backingInt(Air.ExtraIndex.main_block)]);
     defer l.removed.deinit(pt.zcu.gpa);

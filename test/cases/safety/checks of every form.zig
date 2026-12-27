@@ -132,6 +132,7 @@ const cases = cases: {
         condition(oob, chains.limitChanged, .{ three, 2, 2 }),
         condition(oob, chains.unequalLengths, .{ three, three[0..2], 2 }),
         condition(oob, chains.equalInOneBranch, .{ three, three[0..2], 2 }),
+        condition(oob, chains.equalInOtherBranch, .{ three, three[0..2], 2 }),
         condition(oob, chains.numbers, .{ three, 3 }),
         condition(oob, chains.long, .{ three, 3, 3, 3, 3 }),
         condition(no_fit, chains.negative, .{ three, -1, 2 }),
@@ -543,6 +544,11 @@ const chains = struct {
         if (a.len == b.len) sum = 1;
         if (i < a.len) sum += b[i];
         return sum;
+    }
+
+    noinline fn equalInOtherBranch(a: []const u32, b: []const u32, i: usize) u32 {
+        if (a.len == b.len) return 0;
+        return if (i < a.len) b[i] else 0;
     }
 
     noinline fn numbers(a: []const u32, i: usize) u32 {

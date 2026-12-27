@@ -140,6 +140,46 @@ const cases = cases: {
         condition(overflow, chains.plusOne, .{ max, max, max }),
         condition(overflow, chains.plusTwo, .{ max - 1, max }),
         condition(no_fit, chains.widened, .{ 255, 300, 299 }),
+        condition(oob, counters.upFromChecked, .{ usize, three, 0 }),
+        condition(oob, counters.upFromChecked, .{ i32, three, 0 }),
+        condition(no_fit, counters.upFromChecked, .{ i32, three, -1 }),
+        condition(no_fit, counters.downFromChecked, .{ i32, three, 2 }),
+        condition(oob, counters.downFromChecked, .{ i32, three, 3 }),
+        condition(overflow, counters.downFromChecked, .{ usize, three, 2 }),
+        condition(oob, counters.downFromChecked, .{ usize, three, 3 }),
+        condition(no_fit, counters.downToNegative, .{ i8, three, 1 }),
+        condition(no_fit, counters.downToNegative, .{ i33, three, 1 }),
+        condition(overflow, counters.distanceUp, .{ u8, 250, .wrap }),
+        condition(overflow, counters.distanceUp, .{ u7, 120, .wrap }),
+        condition(overflow, counters.distanceUp, .{ u65, std.math.maxInt(u65) - 3, .wrap }),
+        condition(overflow, counters.distanceUp, .{ u8, 250, .with_overflow }),
+        condition(overflow, counters.distanceUp, .{ u32, 10, .assign }),
+        condition(overflow, counters.distanceUp, .{ u32, 10, .down }),
+        condition(overflow, counters.distanceUp, .{ u32, 10, .down_in_branch }),
+        condition(overflow, counters.distanceUp, .{ u32, 10, .down_in_loop }),
+        condition(overflow, counters.distanceUp, .{ u32, 10, .down_in_else }),
+        condition(overflow, counters.distanceUp, .{ u32, 10, .down_in_switch }),
+        condition(overflow, counters.distanceUp, .{ u32, 10, .by_pointer }),
+        condition(overflow, counters.manyLocals, .{10}),
+        condition(overflow, counters.otherLocal, .{ 10, 3 }),
+        condition(overflow, counters.distanceUp, .{ u32, 10, .limit }),
+        condition(overflow, counters.distanceDown, .{ u8, 5, .wrap }),
+        condition(overflow, counters.distanceDown, .{ u65, 5, .wrap }),
+        condition(overflow, counters.distanceDown, .{ u32, 10, .assign }),
+        condition(overflow, counters.distanceDown, .{ u32, 10, .up }),
+        condition(overflow, counters.distanceDown, .{ u32, 10, .up_in_branch }),
+        condition(overflow, counters.distanceDown, .{ u32, 10, .limit }),
+        condition(overflow, counters.stepFromOldValue, .{ 5, 9 }),
+        condition(overflow, counters.lowerAfterLoop, .{ 5, 9 }),
+        condition(overflow, counters.startInOneBranch, .{ 5, false }),
+        condition(no_fit, counters.unknownSign, .{-1}),
+        condition(overflow, counters.storedTwice, .{ 9, 3 }),
+        condition(overflow, counters.loadedBefore, .{ 3, 5 }),
+        condition(oob, counters.upperLimitOnce, .{ usize, three, 2 }),
+        condition(oob, counters.upperLimitOnce, .{ i64, three, 2 }),
+        condition(no_fit, counters.lowerLimitOnce, .{ three, 2 }),
+        condition(overflow, counters.stepItself, .{ u8, 250 }),
+        condition(overflow, counters.stepItself, .{ i8, 100 }),
     };
     break :cases list[0..list.len].*;
 };
@@ -577,6 +617,239 @@ const chains = struct {
 
     noinline fn widened(x: u8, y: u32, z: u32) u8 {
         return if (x < y and z < y) @intCast(z) else 0;
+    }
+};
+
+/// Loops that change a value in a way which almost keeps it on one side of what it was before.
+const counters = struct {
+    noinline fn upFromChecked(comptime T: type, a: []const u32, start: T) u32 {
+        var i = start;
+        if (i >= a.len) return 0;
+        while (true) : (i += 1) if (a[@intCast(i)] == 9) return 1;
+    }
+
+    noinline fn downFromChecked(comptime T: type, a: []const u32, start: T) u32 {
+        var i = start;
+        if (i < 0) return 0;
+        while (true) : (i -= 1) if (a[@intCast(i)] == 9) return 1;
+    }
+
+    noinline fn downToNegative(comptime T: type, a: []const u32, start: T) u32 {
+        var i = start;
+        var sum: u32 = 0;
+        while (i < 3) : (i -= 1) sum +%= a[@intCast(i)];
+        return sum;
+    }
+
+    const Change = enum { wrap, with_overflow, assign, down, up, down_in_branch, up_in_branch, down_in_loop, down_in_else, down_in_switch, by_pointer, limit };
+
+    /// `i - start` is right for as long as `i` only goes up from there.
+    noinline fn distanceUp(comptime T: type, start: T, comptime change: Change) T {
+        var i = start;
+        var limit = start;
+        const p = if (change == .by_pointer) &i else {};
+        var most: T = 0;
+        for (0..20) |n| {
+            most = @max(most, if (change == .limit) i - limit else i - start);
+            switch (change) {
+                .wrap => i +%= 1,
+                .with_overflow => i = @addWithOverflow(i, 1)[0],
+                .assign => {
+                    i += 1;
+                    if (n == 7) i = 3;
+                },
+                .down => {
+                    i += 1;
+                    i -= 2;
+                },
+                .down_in_branch => if (n == 7) {
+                    i -= 8;
+                } else {
+                    i += 1;
+                },
+                .down_in_else => if (n < 3) {
+                    i += 1;
+                } else {
+                    i -= 1;
+                },
+                .down_in_switch => switch (n) {
+                    3 => i -= 8,
+                    else => i += 1,
+                },
+                .down_in_loop => {
+                    i += 1;
+                    for (0..2) |_| i -= 1;
+                },
+                .by_pointer => p.* -= 1,
+                .limit => {
+                    i += 1;
+                    limit += 2;
+                },
+                else => comptime unreachable,
+            }
+        }
+        return most;
+    }
+
+    /// `start - i` is right for as long as `i` only goes down from there.
+    noinline fn distanceDown(comptime T: type, start: T, comptime change: Change) T {
+        var i = start;
+        var limit = start;
+        var most: T = 0;
+        for (0..20) |n| {
+            most = @max(most, if (change == .limit) limit - i else start - i);
+            switch (change) {
+                .wrap => i -%= 1,
+                .assign => {
+                    i -|= 1;
+                    if (n == 7) i = start + 1;
+                },
+                .up => {
+                    i -= 1;
+                    i += 2;
+                },
+                .up_in_branch => if (n == 7) {
+                    i += 8;
+                } else {
+                    i -= 1;
+                },
+                .limit => {
+                    i -= 1;
+                    limit -= 2;
+                },
+                else => comptime unreachable,
+            }
+        }
+        return most;
+    }
+
+    /// The step does not add to what `i` is, but to what it was before the loop.
+    noinline fn stepFromOldValue(start: u32, first: u32) u32 {
+        var i = start;
+        const old = i;
+        i = first;
+        var sum: u32 = 0;
+        for (0..3) |_| {
+            sum += i - first;
+            i = old + 1;
+        }
+        return sum;
+    }
+
+    /// More locals change than are looked at, and only the last one goes down.
+    noinline fn manyLocals(start: u32) u32 {
+        var a: u32, var b: u32, var c: u32, var d: u32 = .{ 0, 1, 2, 3 };
+        var e: u32, var f: u32, var g: u32, var h: u32 = .{ 4, 5, 6, 7 };
+        var i = start;
+        var most: u32 = 0;
+        for (0..20) |n| {
+            most = @max(most, i - start);
+            a += 1;
+            b += 2;
+            c += 1;
+            d += 1;
+            e += 1;
+            f += 3;
+            if (n == 7) i += 1;
+            g += 1;
+            h += g;
+            i -= 1;
+        }
+        return most + a + b + c + d + e + f + g + h;
+    }
+
+    /// The step goes up from another local.
+    noinline fn otherLocal(start: u32, first: u32) u32 {
+        var i = start;
+        var j = first;
+        var most: u32 = 0;
+        for (0..20) |_| {
+            most = @max(most, i - start);
+            i = j + 1;
+            j += 1;
+        }
+        return most;
+    }
+
+    noinline fn lowerAfterLoop(start: u32, end: u32) u32 {
+        var i = start;
+        while (i < end) i += 1;
+        i -= 5;
+        return i - start;
+    }
+
+    noinline fn startInOneBranch(start: u32, flag: bool) u32 {
+        var i: u32 = 0;
+        if (flag) i = start;
+        var sum: u32 = 0;
+        for (0..3) |_| {
+            sum += i - start;
+            i += 1;
+        }
+        return sum;
+    }
+
+    noinline fn unknownSign(step: i8) u32 {
+        var i: i8 = 0;
+        var sum: u32 = 0;
+        for (0..3) |_| {
+            sum += @as(u8, @intCast(i));
+            i += step;
+        }
+        return sum;
+    }
+
+    /// Only the last store before the loop is where the counter starts.
+    noinline fn storedTwice(start: u32, first: u32) u32 {
+        var i = start;
+        i = first;
+        var sum: u32 = 0;
+        for (0..3) |_| {
+            sum += i - start;
+            i += 1;
+        }
+        return sum;
+    }
+
+    /// The loop says nothing about a value from before it.
+    noinline fn loadedBefore(start: u32, first: u32) u32 {
+        var i = start;
+        const old = i;
+        i = first;
+        var sum: u32 = 0;
+        for (0..3) |_| {
+            sum += old - first;
+            i += 1;
+        }
+        return sum + i;
+    }
+
+    /// That an upper limit held once says nothing about the next round.
+    noinline fn upperLimitOnce(comptime T: type, a: []const u32, start: T) u32 {
+        var i = start;
+        var sum: u32 = 0;
+        for (0..5) |_| {
+            sum +%= a[@intCast(i)];
+            i += 1;
+        }
+        return sum;
+    }
+
+    noinline fn lowerLimitOnce(a: []const u32, start: i32) u32 {
+        var i = start;
+        var sum: u32 = 0;
+        for (0..5) |_| {
+            sum +%= a[@intCast(i)];
+            i -= 1;
+        }
+        return sum;
+    }
+
+    /// That the steps before did not wrap does not keep the next one from it.
+    noinline fn stepItself(comptime T: type, start: T) T {
+        var i = start;
+        while (i >= start) i += 1;
+        return i;
     }
 };
 

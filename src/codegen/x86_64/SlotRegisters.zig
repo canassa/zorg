@@ -8,9 +8,13 @@
 //! still needed. That is the simple case of what `RAGreedy::selectOrSplit` of LLVM does: a value gets one register for
 //! all of its life or none, nothing is split or evicted. The cells with the most uses in the deepest loops choose first.
 //!
-//! No cell lives across a call. The function never has to save a register because of this, and code that a call
-//! returns to twice still finds its variables in memory. Integers only go to general purpose registers and floats only
-//! to vector registers, because the way between the two takes longer than a store and a load.
+//! A cell that lives across a call needs a register that the call preserves. If the function does not save one of them
+//! yet, it does so for a cell with enough uses, which is what `RAGreedy::tryAssignCSRFirstTime` of LLVM decides by the
+//! frequency of the blocks. A variable that has to survive a second return from a call has to be volatile, as in C.
+//! Functions with volatile accesses of slots never come here, see `Slots.isSupported`.
+//!
+//! Integers only go to general purpose registers and floats only to vector registers, because the way between the two
+//! takes longer than a store and a load.
 //!
 //! `DeadMoves.zig` calls `step` for each instruction while it finds out which registers are needed, from the last one
 //! to the first. `RegistersCheck.zig` proves the result with an implementation of its own.
@@ -33,9 +37,14 @@ is_first_walk: bool = true,
 has_vectors: bool = false,
 /// The vector registers with the result of the function.
 returned_vectors: u16,
+/// The registers that the function saves at its start.
+saved: u16,
 
 /// More take a wider mask. The ones with the most uses count.
 const max_cells = 64;
+/// A cell with more uses gets a register that the function has to save for it. The push and the pop are two accesses
+/// too. The rest makes up for uses on paths that rarely run, as nothing here knows how often a branch is taken.
+const max_unsaved_weight = 4;
 /// More places in one slot are left alone, because each access looks for its place.
 const max_places = 32;
 
@@ -412,7 +421,9 @@ pub fn step(pass: *SlotRegisters, index: Mir.Inst.Index, info: *const DeadMoves.
     if (use.writes) {
         // Without a read behind it, this still changes the register.
         pass.setCells(pass.live.cells | bit);
-        pass.busy |= live.regs();
+        // A return needs those that a call preserves. If the function does not save one, nothing in it uses it, and it
+        // is free as soon as the function does.
+        pass.busy |= live.regs() & ~(preserved & ~pass.saved);
         pass.busy_vectors |= pass.live.vectors;
     }
     if (pass.live.cells != 0) pass.busy |= writtenBy(info);
@@ -424,8 +435,8 @@ pub fn step(pass: *SlotRegisters, index: Mir.Inst.Index, info: *const DeadMoves.
 fn writtenBy(info: *const DeadMoves.Info) u16 {
     return switch (info.effect) {
         .none, .first, .first_ax_dx, .both, .end => info.changed | info.writes.regs(),
-        // No cell stays in a register here, even in one that a call preserves.
-        .call, .unknown => std.math.maxInt(u16),
+        .call => info.writes.regs(),
+        .unknown => std.math.maxInt(u16),
     };
 }
 
@@ -489,14 +500,18 @@ pub fn label(pass: *SlotRegisters, index: Mir.Inst.Index) bool {
     return is_new;
 }
 
-/// Moves the cells. `saved` are the registers that the function saves anyway.
-pub fn apply(pass: *SlotRegisters, dead: *DeadMoves, saved: u16, target: Target) bool {
+/// Moves the cells.
+pub fn apply(pass: *SlotRegisters, dead: *DeadMoves, target: Target, interface_frame: ?DeadMoves.Interface.Frame) bool {
     // For the cells that are needed at the start of the function.
     pass.setCells(0);
     const cells = pass.cells.items;
-    var usable: u16 = saved;
+    // These cost nothing.
+    var usable: u16 = pass.saved;
     for (abi.getCallerPreservedRegs(.auto)) |reg| usable |= DeadMoves.bitOf(reg);
     usable &= ~(Slots.bit(.rsp) | Slots.bit(.rbp) | dead.kept.regs());
+    const frame: ?Frame = if (interface_frame) |frame| .find(pass.slots, frame) else null;
+    const unsaved: u16 = if (frame != null) preserved & ~(pass.saved | dead.kept.regs()) else 0;
+    var added: u16 = 0;
 
     var order: [max_cells]u8 = undefined;
     for (order[0..cells.len], 0..) |*id, i| id.* = @intCast(i);
@@ -509,7 +524,8 @@ pub fn apply(pass: *SlotRegisters, dead: *DeadMoves, saved: u16, target: Target)
     for (order[0..cells.len]) |id| {
         const cell = &cells[id];
         const is_vector = cell.vector;
-        var free = if (is_vector) ~cell.busy_vectors else usable & ~cell.busy;
+        var free = if (is_vector) ~cell.busy_vectors else ~cell.busy &
+            (usable | if (cell.weight > max_unsaved_weight) unsaved else added);
         var it: Bits = .{ .mask = moved };
         while (it.next()) |other_id| {
             const other = &cells[other_id];
@@ -519,12 +535,25 @@ pub fn apply(pass: *SlotRegisters, dead: *DeadMoves, saved: u16, target: Target)
         cell.reg = if (is_vector) reg: {
             if (free == 0) continue;
             break :reg @fromBackingInt(@intCast(@backingInt(Register.xmm0) + @as(u16, @ctz(free))));
-        } else for (preference) |reg| {
-            if (free & Slots.bit(reg) != 0) break reg;
-        } else continue;
+        } else reg: {
+            const without_cost = free & (usable | added);
+            if (without_cost != 0) free = without_cost;
+            for (preference) |reg| {
+                if (free & Slots.bit(reg) != 0) break :reg reg;
+            }
+            continue;
+        };
+        if (!is_vector) added |= Slots.bit(cell.reg) & unsaved;
         moved |= @as(u64, 1) << @intCast(id);
     }
     if (moved == 0) return false;
+    if (added != 0) for (pass.infos) |*info| {
+        // Until now, the return needed them everywhere.
+        info.live = info.live.without(.whole(added));
+        // Nothing in the function used them, so an instruction that could read any register does not read these. A loop
+        // around it would need more in the end than its label says.
+        if (info.effect == .unknown) info.reads = info.reads.without(.whole(added));
+    };
 
     const slots = pass.slots;
     var len: usize = 0;
@@ -541,6 +570,7 @@ pub fn apply(pass: *SlotRegisters, dead: *DeadMoves, saved: u16, target: Target)
         dead.addAgain(index, Slots.effectOf(slots.tags[index], slots.ops[index], slots.datas[index]));
     }
     slots.accesses.shrinkRetainingCapacity(len);
+    if (added != 0) frame.?.save(pass, dead, added);
     for (pass.labels, pass.infos) |known, *info| {
         var it: Bits = .{ .mask = known.cells & moved };
         while (it.next()) |id| {
@@ -552,6 +582,98 @@ pub fn apply(pass: *SlotRegisters, dead: *DeadMoves, saved: u16, target: Target)
     }
     return true;
 }
+
+/// The general purpose registers that a call of a function with our own convention preserves.
+const preserved = regs: {
+    var regs: u16 = 0;
+    for (abi.getCalleePreservedRegs(.auto)) |reg| {
+        if (reg.isClass(.general_purpose)) regs |= DeadMoves.bitOf(reg);
+    }
+    break :regs regs;
+};
+
+/// Where `DeadMoves.Interface.Frame.restore` has the offset from rbp.
+pub const restore_offset = std.meta.fieldIndex(Mir.Memory, "off").?;
+
+/// The start and the end of the function, where it saves registers and restores them. Slots have an address from rsp
+/// and arguments one from rbp, so more pushes between the two move neither.
+const Frame = struct {
+    interface: DeadMoves.Interface.Frame,
+    push: Mir.Inst.Index,
+    /// `null` if the function never returns.
+    pop: ?Mir.Inst.Index,
+
+    /// A frame of more than a page touches each of its pages, which this does not change.
+    const max_size = 4096;
+
+    /// `CodeGen.gen` makes this one and an instruction for more alignment behind the pushes, and then this.
+    fn alignOf(push: Mir.Inst.Index) Mir.Inst.Index {
+        return push + 1;
+    }
+
+    fn allocOf(push: Mir.Inst.Index) Mir.Inst.Index {
+        return push + 3;
+    }
+
+    /// `null` if this knows too little about the frame to change it.
+    fn find(slots: *const Slots, interface: DeadMoves.Interface.Frame) ?Frame {
+        const push = slots.findPushes() orelse return null;
+        const alloc = allocOf(push);
+        const size: u32 = switch (slots.ops[alloc]) {
+            .pseudo_dead_none => 0,
+            .ri_s => slots.datas[alloc].ri.i,
+            else => return null,
+        };
+        if (size + interface.alignment > max_size) return null;
+        const pop = std.mem.findScalarLast(Mir.Inst.Ops, slots.ops, .pseudo_pop_reg_list);
+        return .{ .interface = interface, .push = push, .pop = if (pop) |index| @intCast(index) else null };
+    }
+
+    fn save(frame: Frame, pass: *SlotRegisters, dead: *DeadMoves, added: u16) void {
+        const slots = pass.slots;
+        const all = abi.getCalleePreservedRegs(.auto);
+        var list = slots.datas[frame.push].reg_list;
+        for (all) |reg| if (added & DeadMoves.bitOf(reg) != 0) list.push(all, reg);
+        slots.datas[frame.push].reg_list = list;
+
+        const alloc = allocOf(frame.push);
+        const is_aligned = slots.ops[alignOf(frame.push)] != .pseudo_dead_none;
+        if (!is_aligned) {
+            const pushed = 8 * @as(u32, @popCount(added));
+            const padding = std.mem.alignForward(u32, pushed, frame.interface.alignment) - pushed;
+            const size = if (slots.ops[alloc] == .pseudo_dead_none) 0 else slots.datas[alloc].ri.i;
+            if (padding > 0) frame.replace(pass, dead, alloc, .{
+                .tag = .sub,
+                .ops = .ri_s,
+                .data = .{ .ri = .{ .r1 = .rsp, .i = size + padding } },
+            });
+        }
+        const pop = frame.pop orelse return;
+        frame.replace(pass, dead, pop, .{ .tag = .pseudo, .ops = .pseudo_pop_reg_list, .data = .{ .reg_list = list } });
+        if (!is_aligned and slots.ops[alloc] == .pseudo_dead_none) return;
+        slots.extra[frame.interface.restore + restore_offset] = @bitCast(-8 * @as(i32, @intCast(list.count())));
+        // `CodeGen.gen` has a place for this in front of the pops.
+        assert(switch (slots.ops[pop - 1]) {
+            .pseudo_dead_none => true,
+            .rr => slots.datas[pop - 1].rr.r1 == .rsp,
+            .rm => slots.datas[pop - 1].rx.r1 == .rsp,
+            else => false,
+        });
+        frame.replace(pass, dead, pop - 1, .{
+            .tag = .lea,
+            .ops = .rm,
+            .data = .{ .rx = .{ .r1 = .rsp, .payload = frame.interface.restore } },
+        });
+    }
+
+    fn replace(_: Frame, pass: *SlotRegisters, dead: *DeadMoves, index: Mir.Inst.Index, inst: Mir.Inst) void {
+        pass.slots.tags[index] = inst.tag;
+        pass.slots.ops[index] = inst.ops;
+        pass.slots.datas[index] = inst.data;
+        pass.infos[index] = .{ .live = pass.infos[index].live };
+        dead.addAgain(index, Slots.effectOf(inst.tag, inst.ops, inst.data));
+    }
+};
 
 pub const Target = struct {
     has_avx: bool,
@@ -854,6 +976,7 @@ const Vectors = struct {
 };
 
 const abi = @import("abi.zig");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const bits = @import("bits.zig");
 const DeadMoves = @import("DeadMoves.zig");
@@ -873,6 +996,7 @@ fn accessesAfterPass(lines: []const Test.Line, target: Target) !usize {
     defer code.deinit();
     const calls = try Test.callsOf(lines);
     defer gpa.free(calls);
+    for (calls) |*call| call.writes = ~preserved;
     const sizes: [bits.FrameIndex.named_count + 2]u31 = @splat(64);
     const insts = code.insts.slice();
     const interface: DeadMoves.Interface = .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .ret_vectors = 1, .cc = .auto };
@@ -960,6 +1084,118 @@ test "a label needs only the bytes that something reads of a slot" {
     try std.testing.expectEqual(.r, insts.items(.ops)[3]);
     try std.testing.expectEqual(.cl, insts.items(.data)[3].r.r1);
     try std.testing.expectEqual(.pseudo_dead_none, insts.items(.ops)[1]);
+}
+
+test "a loop with an unknown instruction does not need the registers that a function saves for slots" {
+    const gpa = std.testing.allocator;
+    const cell = Test.qword(.{ .frame = Test.slot }, 0);
+    const lines = [_]Test.Line{
+        .{ .push = .rbp },
+        .{ .move = .{ .rbp, .rsp } },
+        .{ .push_all = 0 },
+        .dead,
+        .dead,
+        .{ .alloc = 64 },
+        .dead,
+        .{ .store = .{ cell, .rdi } },
+        // 8: the slot gets a register here.
+        .{ .add_load = .{ .rax, cell } },
+        .{ .number = .{ .sub, .edi, 1 } },
+        .{ .jump = .{ ._nz, 8 } },
+        // 11: nothing needs the register here.
+        .cpuid,
+        .{ .number = .{ .sub, .eax, 1 } },
+        .{ .jump = .{ ._nz, 11 } },
+        .{ .move = .{ .rsp, .rbp } },
+        .{ .pop_all = 0 },
+        .{ .pop = .rbp },
+        .ret,
+    };
+    var code: Test = try .init(&lines);
+    defer code.deinit();
+    const interface: DeadMoves.Interface = .{
+        .calls = &.{},
+        .ret = DeadMoves.bitOf(.rax),
+        .cc = .auto,
+        .frame = .{ .restore = try code.add(Test.qword(.{ .reg = .rbp }, 0)), .alignment = 16 },
+    };
+    const sizes: [bits.FrameIndex.named_count + 2]u31 = @splat(64);
+    const insts = code.insts.slice();
+    const target: Target = .{ .has_avx = false, .has_insertps = false, .has_sse2 = true };
+    try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, interface, target, &@import("encoder.zig").test_target);
+    try std.testing.expect(insts.items(.data)[2].reg_list.count() == 1);
+    try std.testing.expectEqual(.rr, insts.items(.ops)[8]);
+}
+
+test "slots move to registers that the function has to save" {
+    const gpa = std.testing.allocator;
+    const cell = Test.qword(.{ .frame = Test.slot }, 0);
+    const store: Test.Line = .{ .store = .{ cell, .rdi } };
+    const load: Test.Line = .{ .load = .{ .rax, cell } };
+    // `max_unsaved_weight` is less than the weight of what is in a loop.
+    const loop: []const Test.Line = &.{ store, .call_r10, .{ .number = .{ .sub, .edi, 1 } }, .{ .add_load = .{ .rax, cell } }, .{ .jump = .{ ._nz, 8 } } };
+    const once: []const Test.Line = &.{ store, .call_r10, load };
+    const all = abi.getCalleePreservedRegs(.auto);
+    const list_r11 = @as(u32, 1) << @intCast(std.mem.findScalar(Register, all, .r11).?);
+    const list_r12 = @as(u32, 1) << @intCast(std.mem.findScalar(Register, all, .r12).?);
+    for ([_]struct {
+        name: []const u8,
+        body: []const Test.Line,
+        saved: u32 = 0,
+        size: u32 = 0,
+        aligned: bool = false,
+        alignment: u32 = 16,
+        returns: bool = true,
+        /// What the call changes too.
+        written: u16 = 0,
+        expected: struct { list: u32, size: u32, disp: ?i32 = null },
+    }{
+        .{ .name = "in a loop", .body = loop, .size = 64, .expected = .{ .list = list_r11, .size = 72, .disp = -8 } },
+        .{ .name = "no frame", .body = loop, .expected = .{ .list = list_r11, .size = 8, .disp = -8 } },
+        .{ .name = "too few uses", .body = once, .size = 64, .expected = .{ .list = 0, .size = 64 } },
+        .{ .name = "one that is saved already", .body = once, .saved = list_r12, .size = 72, .expected = .{ .list = list_r12, .size = 72 } },
+        .{ .name = "the caller aligns to 32", .body = loop, .size = 64, .alignment = 32, .expected = .{ .list = list_r11, .size = 88, .disp = -8 } },
+        .{ .name = "the function aligns", .body = loop, .size = 64, .aligned = true, .alignment = 32, .expected = .{ .list = list_r11, .size = 64, .disp = -8 } },
+        .{ .name = "a call that changes r11", .body = loop, .size = 64, .written = DeadMoves.bitOf(.r11), .expected = .{ .list = list_r12, .size = 72, .disp = -8 } },
+        .{ .name = "it never returns", .body = loop, .size = 64, .returns = false, .expected = .{ .list = list_r11, .size = 72 } },
+        .{ .name = "a page", .body = loop, .size = 4096, .expected = .{ .list = 0, .size = 4096 } },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        var lines: std.ArrayList(Test.Line) = .empty;
+        defer lines.deinit(gpa);
+        try lines.appendSlice(gpa, &.{ .{ .push = .rbp }, .{ .move = .{ .rbp, .rsp } }, .{ .push_all = case.saved } });
+        try lines.append(gpa, if (case.aligned) .{ .align_stack = case.alignment } else .dead);
+        try lines.appendSlice(gpa, &.{ .dead, if (case.size > 0) .{ .alloc = case.size } else .dead, .dead });
+        try lines.appendSlice(gpa, case.body);
+        const pop = lines.items.len + 1;
+        try lines.appendSlice(gpa, if (case.returns)
+            &.{ if (case.size > 0) .{ .move = .{ .rsp, .rbp } } else .dead, .{ .pop_all = case.saved }, .{ .pop = .rbp }, .ret }
+        else
+            &.{.call_r10});
+        var code: Test = try .init(lines.items);
+        defer code.deinit();
+        const restore = try code.add(Test.qword(.{ .reg = .rbp }, 0));
+        const calls = try Test.callsOf(lines.items);
+        defer gpa.free(calls);
+        for (calls) |*call| call.writes = ~preserved | case.written;
+        if (!case.returns) calls[calls.len - 1].returns = false;
+        const sizes: [bits.FrameIndex.named_count + 2]u31 = @splat(64);
+        const insts = code.insts.slice();
+        const interface: DeadMoves.Interface = .{
+            .calls = calls,
+            .ret = DeadMoves.bitOf(.rax),
+            .cc = .auto,
+            .frame = .{ .restore = restore, .alignment = case.alignment },
+        };
+        const target: Target = .{ .has_avx = false, .has_insertps = false, .has_sse2 = true };
+        try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, interface, target, &@import("encoder.zig").test_target);
+        try std.testing.expectEqual(case.expected.list, insts.items(.data)[2].reg_list.bitset.mask);
+        const alloc = insts.get(5);
+        try std.testing.expectEqual(case.expected.size, if (alloc.ops == .pseudo_dead_none) 0 else alloc.data.ri.i);
+        if (case.returns) try std.testing.expectEqual(case.expected.list, insts.items(.data)[pop].reg_list.bitset.mask);
+        try std.testing.expectEqual(case.expected.disp orelse 0, @as(i32, @bitCast(code.extra.items[restore + restore_offset])));
+        if (case.expected.disp != null) try std.testing.expectEqual(.lea, insts.items(.tag)[pop - 1]);
+    }
 }
 
 test "every CPU that has an instruction has the one with a register too" {

@@ -58,6 +58,7 @@ fn maxLen(mir: *const Mir, index: Mir.Inst.Index) u32 {
         .m => maxMemLen(mir, data.x.payload),
         .mi_s, .mi_u => 4 + maxMemLen(mir, data.x.payload + 1),
         .rrr, .rri_s, .rri_u, .ri_64, .rrri, .rrrr, .i_s, .i_u => max_inst_len,
+        .pseudo_push_reg_list, .pseudo_pop_reg_list => if (data.reg_list.count() == 0) 0 else unknown_len,
         else => unknown_len,
     };
 }

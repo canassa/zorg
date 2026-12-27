@@ -475,9 +475,14 @@ fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
         assert(lowered_relocs.len == 0);
 
         if (lowered.insts.len == 0) {
-            if (try emit.postpone(is_late, mir_index, .debug_info)) continue;
             const mir_inst = emit.lower.mir.instructions.get(mir_index);
             assert(mir_inst.tag == .pseudo);
+            switch (mir_inst.ops) {
+                // `Lower` makes no instruction of a list without registers.
+                .pseudo_push_reg_list, .pseudo_pop_reg_list => continue,
+                else => {},
+            }
+            if (try emit.postpone(is_late, mir_index, .debug_info)) continue;
             switch (mir_inst.ops) {
                 else => unreachable,
                 .pseudo_dbg_prologue_end_none => switch (emit.debug_output) {

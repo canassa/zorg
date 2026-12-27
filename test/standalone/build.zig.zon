@@ -141,6 +141,9 @@
         .linked_object_unwind = .{
             .path = "linked_object_unwind",
         },
+        .unwind_registers = .{
+            .path = "unwind_registers",
+        },
         .loop_alignment = .{
             .path = "loop_alignment",
         },

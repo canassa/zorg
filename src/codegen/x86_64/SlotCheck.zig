@@ -45,6 +45,8 @@ reads: std.array_hash_map.Auto(u32, std.ArrayList(Mem)) = .empty,
 calls: std.array_hash_map.Auto(Index, DeadMoves.Call) = .empty,
 /// A return reads these.
 returned: u16,
+/// See `DeadMoves.Interface`.
+unnamed: u16,
 /// Whether the last instruction wrote what the register held.
 is_kept: bool = false,
 /// Debug info says that variables are in these registers.
@@ -701,6 +703,7 @@ pub fn init(
         .lower_before = lower_before,
         .lower_after = lower_after,
         .returned = interface.ret | DeadMoves.bitOf(.rsp) | DeadMoves.bitOf(.rbp),
+        .unnamed = interface.unnamed,
     };
     for (interface.calls) |call| try check.calls.put(arena, call.inst, call);
     for (abi.getCalleePreservedRegs(interface.cc)) |reg| check.returned |= DeadMoves.bitOf(reg);
@@ -811,7 +814,8 @@ pub fn findPreds(check: *SlotCheck) Error!void {
     }
     for (insts.items(.tag), insts.items(.ops), insts.items(.data), 0..) |tag, op, data, index| {
         if (jumpTarget(tag, op, data)) |label| try check.addPred(label, @intCast(index));
-        for (check.tableLabels(@intCast(index))) |label| try check.addPred(label, @intCast(index));
+        // Codegen leaves a zero in the table for a case that can not happen.
+        for (check.tableLabels(@intCast(index))) |label| if (label != 0) try check.addPred(label, @intCast(index));
     }
 }
 
@@ -1632,7 +1636,8 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
         .anything => switch (mnemonic) {
             .ret => check.returned,
             .ud2 => 0,
-            else => all_regs,
+            // The operands are checked below.
+            else => all_regs & ~check.unnamed,
         },
         .call => check.calls.get(index).?.reads,
         else => if (mnemonic == .ret) check.returned else 0,
@@ -1977,10 +1982,21 @@ pub const Test = struct {
         /// The same with distances, whose address needs this register.
         distance_jump: struct { Register, bits.Memory },
         call,
+        /// Uses no register that calls preserve.
+        call_r10,
+        /// Uses registers without naming them.
+        cpuid,
         variable: Register,
         dead,
         /// The two that are at the end of a function. The first one restores `saved`.
         restore,
+        /// All registers in a list, by their place in that of the convention.
+        push_all: u32,
+        pop_all: u32,
+        /// Moves rsp down.
+        alloc: u32,
+        /// Aligns rsp to this.
+        align_stack: u32,
         cfi,
         ret,
     };
@@ -2024,9 +2040,15 @@ pub const Test = struct {
             .table_jump => |mem| .{ .tag = .j, .ops = .m, .data = .{ .x = .{ .fixes = ._mp, .payload = try code.add(mem) } } },
             .distance_jump => |x| .{ .tag = .j, .ops = .rm, .data = .{ .rx = .{ .fixes = ._mp, .r1 = x[0], .payload = try code.add(x[1]) } } },
             .call => .{ .tag = .call, .ops = .r, .data = .{ .r = .{ .r1 = .r12 } } },
+            .call_r10 => .{ .tag = .call, .ops = .r, .data = .{ .r = .{ .r1 = .r10 } } },
+            .cpuid => .{ .tag = .cpuid, .ops = .none, .data = .{ .none = .{} } },
             .variable => |reg| .{ .tag = .pseudo, .ops = .pseudo_dbg_var_ro, .data = .{ .ro = .{ .reg = reg, .off = 0 } } },
             .dead => .{ .tag = .pseudo, .ops = .pseudo_dead_none, .data = .{ .none = .{} } },
             .restore => .{ .tag = .pseudo, .ops = .pseudo_pop_reg_list, .data = .{ .reg_list = .{ .bitset = .{ .mask = 1 } } } },
+            .push_all => |mask| .{ .tag = .pseudo, .ops = .pseudo_push_reg_list, .data = .{ .reg_list = .{ .bitset = .{ .mask = mask } } } },
+            .pop_all => |mask| .{ .tag = .pseudo, .ops = .pseudo_pop_reg_list, .data = .{ .reg_list = .{ .bitset = .{ .mask = mask } } } },
+            .alloc => |size| .{ .tag = .sub, .ops = .ri_s, .data = .{ .ri = .{ .r1 = .rsp, .i = size } } },
+            .align_stack => |alignment| .{ .tag = .@"and", .ops = .ri_s, .data = .{ .ri = .{ .r1 = .rsp, .i = ~(alignment - 1) } } },
             .cfi => .{ .tag = .pseudo, .ops = .pseudo_cfi_def_cfa_ri_s, .data = .{ .ri = .{ .r1 = .rsp, .i = 8 } } },
             .ret => .{ .tag = .ret, .ops = .none, .data = .{ .none = .{} } },
         });
@@ -2060,7 +2082,15 @@ pub const Test = struct {
         return if (tag == .movsx and size == 4) ._d else ._;
     }
 
-    fn add(code: *Test, mem: bits.Memory) !u32 {
+    /// Puts a line without memory in the place of another one.
+    pub fn set(code: *Test, index: Index, line: Line) !void {
+        var new: Test = try .init(&.{line});
+        defer new.deinit();
+        if (new.extra.items.len > 0) return error.LineWithMemory;
+        code.insts.set(index, new.insts.get(0));
+    }
+
+    pub fn add(code: *Test, mem: bits.Memory) !u32 {
         const payload: u32 = @intCast(code.extra.items.len);
         const encoded: Mir.Memory = .encode(mem);
         try code.extra.appendSlice(gpa, &.{ @bitCast(encoded.info), encoded.base, encoded.off, encoded.extra });
@@ -2098,7 +2128,7 @@ pub const Test = struct {
     pub fn callsOf(lines: []const Line) ![]DeadMoves.Call {
         var calls: std.ArrayList(DeadMoves.Call) = .empty;
         errdefer calls.deinit(gpa);
-        for (lines, 0..) |line, i| if (line == .call) try calls.append(gpa, .{
+        for (lines, 0..) |line, i| if (line == .call or line == .call_r10) try calls.append(gpa, .{
             .inst = @intCast(i),
             .reads = DeadMoves.bitOf(.rdi),
             .writes = DeadMoves.bitOf(.rax) | DeadMoves.bitOf(.rdi) | DeadMoves.bitOf(.rcx) | DeadMoves.bitOf(.rdx),
@@ -3275,6 +3305,26 @@ test "registers that only the targets of another jump table read" {
         const name, const table, const before, const after, const is_right, _ = case.*;
         errdefer std.debug.print("{s}\n", .{name});
         const result = Test.checkTables(table, &before, &after);
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "a register that only an unknown instruction could read" {
+    const move: Test.Line = .{ .move = .{ .r12, .rcx } };
+    // The caller needs this one.
+    const back: Test.Line = .{ .move = .{ .r12, .rax } };
+    for ([_]struct { []const u8, u16, []const Test.Line, bool }{
+        .{ "an instruction that uses what it does not name", 1 << 12, &.{ move, .cpuid, back, .ret }, true },
+        .{ "one that can read it", 0, &.{ move, .cpuid, back, .ret }, false },
+    }) |case| {
+        const name, const unnamed, const lines, const is_right = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        var old: Test = try .init(lines);
+        defer old.deinit();
+        var new: Test = try .init(lines);
+        defer new.deinit();
+        try new.set(0, .dead);
+        const result = run(Test.gpa, undefined, &encoder.test_target, .{ .calls = &.{}, .ret = DeadMoves.bitOf(.rax), .cc = .auto, .unnamed = unnamed }, old.mir(&.{}), new.mir(&.{}));
         if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
     }
 }

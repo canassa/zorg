@@ -8,6 +8,10 @@
 //! wrote has no value that anything could depend on, so it is in all registers.
 //!
 //! The slot itself is not up to date any more in the new code, so nothing else can access any of its bytes.
+//!
+//! The new code can save more registers at its start. The old code must not use those at all, so in the old code they
+//! have the values of the caller all the time. In the new code they have these again behind the pops, and each `ret`
+//! needs them. What a call preserves comes from the same list as in the old code.
 
 const RegistersCheck = @This();
 
@@ -21,6 +25,24 @@ returned: u16,
 returned_vectors: u16,
 /// Debug info says that variables are in these registers.
 variables: u16 = 0,
+/// If the new code saves more registers.
+frame: ?Frame = null,
+
+/// The instructions that are different then.
+const Frame = struct {
+    push: Index,
+    alloc: Index,
+    pop: ?Index,
+    /// The registers that only the new code saves.
+    added: u16,
+    /// The memory for `lea rsp` in front of the pops.
+    restore: u32,
+
+    fn has(frame: Frame, index: Index) bool {
+        const pop = frame.pop orelse return index == frame.push or index == frame.alloc;
+        return index == frame.push or index == frame.alloc or index == pop or index == pop - 1;
+    }
+};
 
 const Edge = struct { from: Index, to: Index };
 const fallthrough = std.math.maxInt(Index);
@@ -98,6 +120,7 @@ const State = struct {
 };
 
 /// `mir.frame_locs` has to be empty in both, so that slots keep their names.
+/// Returns the registers that only the new code saves.
 pub fn run(
     gpa: Allocator,
     ip: *const InternPool,
@@ -105,7 +128,7 @@ pub fn run(
     interface: DeadMoves.Interface,
     before: Mir,
     after: Mir,
-) SlotCheck.Error!void {
+) SlotCheck.Error!u16 {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -122,9 +145,11 @@ pub fn run(
         .returned_vectors = interface.ret_vectors,
         .variables = code.variables,
     };
+    try check.findFrame(interface);
     try check.findMoved();
     while (try check.walk(false)) {}
     _ = try check.walk(true);
+    return if (check.frame) |frame| frame.added else 0;
 }
 
 fn fail(check: *const RegistersCheck, index: Index, reason: []const u8) SlotCheck.Error {
@@ -147,10 +172,133 @@ fn slotOperand(check: *const RegistersCheck, old: Instruction, index: Index) Slo
     return check.fail(index, "a change of an instruction without a slot");
 }
 
+fn isFrame(check: *const RegistersCheck, index: Index) bool {
+    return if (check.frame) |frame| frame.has(index) else false;
+}
+
+/// Checks everything about more pushes and pops but the values of the registers.
+fn findFrame(check: *RegistersCheck, interface: DeadMoves.Interface) SlotCheck.Error!void {
+    const before = check.code.before;
+    const after = check.code.after;
+    const ops = before.instructions.items(.ops);
+    const new_ops = after.instructions.items(.ops);
+    const push: Index = @intCast(std.mem.findScalar(Mir.Inst.Ops, ops, .pseudo_push_reg_list) orelse ops.len);
+    if (push == ops.len or !SlotCheck.isChanged(before, after, push)) {
+        if (!std.mem.eql(u32, before.extra, after.extra)) return check.fail(0, "other extra data");
+        return;
+    }
+    if (new_ops[push] != .pseudo_push_reg_list) return check.fail(push, "the pushes are gone");
+    const known = interface.frame orelse return check.fail(push, "other pushes");
+
+    const list = before.instructions.items(.data)[push].reg_list.bitset;
+    const new_list = after.instructions.items(.data)[push].reg_list.bitset;
+    if (list.differenceWith(new_list).mask != 0) return check.fail(push, "a register that is not saved any more");
+    var added: u16 = 0;
+    var it = new_list.differenceWith(list).iterator(.{});
+    const preserved = abi.getCalleePreservedRegs(interface.cc);
+    while (it.next()) |i| {
+        if (i >= preserved.len or !preserved[i].isClass(.general_purpose)) return check.fail(push, "this can not be pushed");
+        added |= DeadMoves.bitOf(preserved[i]);
+    }
+    // Some instructions use one of the others without naming it. `syscall` writes r11, but it does not read it.
+    if (added & 0x7ff != 0) return check.fail(push, "a new register that instructions can use without naming it");
+    if (added & interface.ret != 0) return check.fail(push, "a register with a result");
+    const pop: ?Index = if (std.mem.findScalar(Mir.Inst.Ops, ops, .pseudo_pop_reg_list)) |index| @intCast(index) else null;
+    const frame: Frame = .{ .push = push, .alloc = push + 3, .pop = pop, .added = added, .restore = known.restore };
+    check.frame = frame;
+
+    // Everything up to here runs once and in this order.
+    for (0..frame.alloc + 1) |i| {
+        const index: Index = @intCast(i);
+        if (check.code.preds.contains(index)) return check.fail(index, "a jump to the start of the function");
+        if (!frame.has(index) and SlotCheck.isChanged(before, after, index)) return check.fail(index, "a change at the start of the function");
+    }
+    const size = try check.allocated(before, frame.alloc);
+    const new_size = try check.allocated(after, frame.alloc);
+    const is_aligned = ops[push + 1] != .pseudo_dead_none;
+    if (is_aligned) {
+        if (new_size != size) return check.fail(frame.alloc, "another size of an aligned frame");
+    } else {
+        // The slots only have the same alignment as before if rsp moved by a multiple of it.
+        const more = 8 * @as(u32, @popCount(added));
+        if (new_size < size or (more + new_size - size) % known.alignment != 0) return check.fail(frame.alloc, "another alignment of the frame");
+    }
+    if (new_size > 4096) return check.fail(frame.alloc, "a frame that can jump over the guard page");
+
+    var is_restored = false;
+    if (pop) |index| {
+        if (std.mem.findScalar(Mir.Inst.Ops, ops[index + 1 ..], .pseudo_pop_reg_list) != null) return check.fail(index, "more than one place with pops");
+        if (new_ops[index] != .pseudo_pop_reg_list or after.instructions.items(.data)[index].reg_list.bitset.mask != new_list.mask)
+            return check.fail(index, "other pops than pushes");
+        if (check.code.preds.contains(index)) return check.fail(index, "a jump to the pops");
+        if (new_size > 0 or is_aligned) {
+            is_restored = true;
+            const insts = (try check.code.lowered(check.code.lower_after, index - 1)).insts;
+            const data = after.instructions.items(.data)[index - 1];
+            if (insts.len != 1 or insts[0].encoding.mnemonic != .lea or insts[0].ops[0] != .reg or insts[0].ops[0].reg != .rsp or data.rx.payload != known.restore)
+                return check.fail(index - 1, "this does not find the pushed registers");
+            const mem = Slots.memory(after.extra, known.restore);
+            const disp: i32 = @bitCast(after.extra[known.restore + SlotRegisters.restore_offset]);
+            if (mem.info.base != .reg or mem.base != @backingInt(Register.rbp) or mem.info.mod != .rm or mem.info.index != .none or
+                disp != -8 * @as(i32, @intCast(new_list.count())))
+                return check.fail(index - 1, "another address than that of the pushed registers");
+        } else if (new_ops[index - 1] != .pseudo_dead_none) return check.fail(index - 1, "a change of rsp in front of the pops");
+    }
+    for (before.extra, after.extra, 0..) |old, new, i| if (old != new and (!is_restored or i != known.restore + SlotRegisters.restore_offset))
+        return check.fail(0, "other extra data");
+
+    for (0..ops.len) |i| {
+        const index: Index = @intCast(i);
+        if (frame.has(index)) continue;
+        if (Slots.memoryPayload(ops[index], before.instructions.items(.data)[index])) |payload|
+            if (payload == known.restore) return check.fail(index, "another use of the memory for the end of the function");
+        if (check.code.calls.get(index)) |call| if (call.writes & added != 0) return check.fail(index, "a call that changes a new register");
+        for ((try check.code.lowered(check.code.lower_before, index)).insts) |inst| for (inst.ops) |op| {
+            const used: [2]?Register = switch (op) {
+                .reg => |reg| .{ reg, null },
+                .mem => |mem| .{ switch (mem.base()) {
+                    .reg => |reg| reg,
+                    else => null,
+                }, if (mem.scaleIndex()) |si| si.index else null },
+                else => continue,
+            };
+            for (used) |maybe_reg| if (maybe_reg) |reg| if (reg.class() == .general_purpose and added & DeadMoves.bitOf(reg) != 0)
+                return check.fail(index, "a new register that the old code uses");
+        };
+    }
+}
+
+/// How far the instruction moves rsp down.
+fn allocated(check: *const RegistersCheck, mir: Mir, index: Index) SlotCheck.Error!u32 {
+    const inst = mir.instructions.get(index);
+    if (inst.ops == .pseudo_dead_none) return 0;
+    if (inst.tag != .sub or inst.ops != .ri_s or inst.data.ri.fixes != ._ or inst.data.ri.r1 != .rsp) return check.fail(index, "a frame of another kind");
+    return inst.data.ri.i;
+}
+
+/// The instructions of `frame`. rsp is not the same behind them, but nothing depends on that: slots move with it, and
+/// the end of the function takes it from rbp or pops what was pushed. The flags can be others too, but codegen does not
+/// know the size of the frame until the end, so nothing can depend on those of the instruction that makes it.
+fn stepFrame(check: *RegistersCheck, frame: Frame, index: Index, state: *State, verify: bool) SlotCheck.Error!void {
+    if (index == frame.push) {
+        for (0..16) |id| if (check.savedRegs(index) & @as(u16, 1) << @intCast(id) != 0) try check.needSame(index, state, @intCast(id), 8, verify);
+    } else if (index == frame.pop) {
+        for (0..16) |id| if (check.savedRegs(index) & @as(u16, 1) << @intCast(id) != 0) state.change(@intCast(id), whole);
+    }
+}
+
+/// The registers in the list of the new code.
+fn savedRegs(check: *const RegistersCheck, index: Index) u16 {
+    var regs: u16 = 0;
+    var it = check.code.after.instructions.items(.data)[index].reg_list.iterator(.{});
+    while (it.next()) |i| regs |= DeadMoves.bitOf(abi.getCalleePreservedRegs(check.code.lower_after.cc)[i]);
+    return regs;
+}
+
 fn findMoved(check: *RegistersCheck) SlotCheck.Error!void {
-    if (!std.mem.eql(u32, check.code.before.extra, check.code.after.extra)) return check.fail(0, "other extra data");
     for (0..check.code.before.instructions.len) |i| {
         const index: Index = @intCast(i);
+        if (check.isFrame(index)) continue;
         const insts = try check.changed(index) orelse continue;
         const mem = SlotCheck.slotOf(insts[0].ops[try check.slotOperand(insts[0], index)]).?;
         if (mem.frame < bits.FrameIndex.named_count) return check.fail(index, "a slot that the caller can see");
@@ -168,7 +316,7 @@ fn findMoved(check: *RegistersCheck) SlotCheck.Error!void {
     // Even code that never runs has to leave them alone, as it would not be clear what is reachable.
     for (0..check.code.before.instructions.len) |i| {
         const index: Index = @intCast(i);
-        if (SlotCheck.isChanged(check.code.before, check.code.after, index)) continue;
+        if (check.isFrame(index) or SlotCheck.isChanged(check.code.before, check.code.after, index)) continue;
         const op = check.code.before.instructions.items(.ops)[index];
         const data = check.code.before.instructions.items(.data)[index];
         switch (op) {
@@ -289,6 +437,7 @@ fn isSame(state: *const State, op: Operand) bool {
 fn step(check: *RegistersCheck, index: Index, state: *State, verify: bool) SlotCheck.Error!void {
     if (verify) for (0..16) |id| if (check.variables & @as(u16, 1) << @intCast(id) != 0)
         try check.needSame(index, state, @intCast(id), 8, true);
+    if (check.frame) |frame| if (frame.has(index)) return check.stepFrame(frame, index, state, verify);
     if (try check.changed(index)) |insts| {
         return if (insts[1]) |new|
             check.stepChanged(index, state, insts[0], new, verify)
@@ -318,9 +467,11 @@ fn stepSame(check: *RegistersCheck, index: Index, state: *State, inst: Instructi
     if (mnemonic == .ud2) return;
     // Emitting the access of a thread local variable makes more instructions of it, and maybe a call.
     if (kind == .anything or is_thread_local) {
-        for (0..regs_len) |id| try check.needSame(index, state, @intCast(id), if (id < 16) 8 else whole, verify);
+        // `findFrame` proved that the old code does not name the new registers, and nothing reads them without that.
+        const added: u32 = if (check.frame) |frame| frame.added else 0;
+        for (0..regs_len) |id| if (added & @as(u32, 1) << @intCast(id) == 0) try check.needSame(index, state, @intCast(id), if (id < 16) 8 else whole, verify);
         if (verify and !state.same_flags) return check.fail(index, "other flags");
-        for (0..regs_len) |id| state.change(@intCast(id), whole);
+        for (0..regs_len) |id| state.change(@intCast(id), if (added & @as(u32, 1) << @intCast(id) == 0) whole else 0);
         return;
     }
     const flags = SlotCheck.flagsOf(inst);
@@ -604,6 +755,7 @@ fn overwritesFirst(inst: Instruction) bool {
     };
 }
 
+const abi = @import("abi.zig");
 const Allocator = std.mem.Allocator;
 const bits = @import("bits.zig");
 const DeadMoves = @import("DeadMoves.zig");
@@ -617,6 +769,7 @@ const Mir = @import("Mir.zig");
 const Operand = Instruction.Operand;
 const Register = bits.Register;
 const SlotCheck = @import("SlotCheck.zig");
+const SlotRegisters = @import("SlotRegisters.zig");
 const Slots = @import("Slots.zig");
 const std = @import("std");
 
@@ -657,7 +810,7 @@ const Case = struct {
         defer gpa.free(calls);
         const interface: DeadMoves.Interface = .{ .calls = calls, .ret = DeadMoves.bitOf(.rax), .ret_vectors = 1, .cc = .auto };
         const result = run(gpa, undefined, &encoder.test_target, interface, before.mir(&.{}), after_mir);
-        if (case.is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+        if (case.is_right) _ = try result else try std.testing.expectError(error.SlotCheckFailed, result);
     }
 };
 
@@ -835,4 +988,101 @@ test "vector registers of slots" {
         .{ .name = "4 bytes over a general purpose register for 8", .before = double, .changes = &.{ .{ 0, .{ .vector_two = .{ .mov, ._d, .ecx, .xmm1 } } }, .{ 1, .{ .vector_two = .{ .mov, ._q, .xmm0, .rcx } } } } },
         .{ .name = "one that has an argument of a call", .before = &.{ .{ .vector_store = .{ .mova, ._ps, cell16, .xmm9 } }, .{ .load_fixed = .{ .mova, ._ps, .xmm8, cell16 } }, .call, .ret }, .changes = &.{ .{ 0, .{ .vector_two = .{ .mova, ._ps, .xmm3, .xmm9 } } }, .{ 1, .{ .vector_two = .{ .mova, ._ps, .xmm8, .xmm3 } } } } },
     }) |case| try case.check();
+}
+
+/// A function that has a value in a slot over a call, before and after this value moves to a register that the function
+/// did not save.
+const saved_before: []const Line = &.{
+    .{ .push = .rbp },            .{ .move = .{ .rbp, .rsp } }, .{ .push_all = 0 },            .dead,
+    .dead,                        .{ .alloc = 32 },             .{ .store = .{ cell, .rdi } }, .call_r10,
+    .{ .load = .{ .rax, cell } }, .{ .move = .{ .rsp, .rbp } }, .{ .pop_all = 0 },             .{ .pop = .rbp },
+    .ret,
+};
+/// The value is not needed behind the call.
+const call_at_end = saved_before[0..7] ++ .{ saved_before[8], saved_before[7] } ++ saved_before[9..];
+const r12_list = 1 << std.mem.findScalar(Register, abi.getCalleePreservedRegs(.auto), .r12).?;
+const r13_list = 1 << std.mem.findScalar(Register, abi.getCalleePreservedRegs(.auto), .r13).?;
+
+test "more registers that the function saves" {
+    const gpa = std.testing.allocator;
+    const Change = struct { Index, Line };
+    // What the pass does.
+    const right = [_]Change{
+        .{ 2, .{ .push_all = r12_list } },    .{ 5, .{ .alloc = 40 } },
+        .{ 6, .{ .move = .{ .r12, .rdi } } }, .{ 8, .{ .move = .{ .rax, .r12 } } },
+        .{ 10, .{ .pop_all = r12_list } },
+    };
+    for ([_]struct {
+        name: []const u8,
+        before: []const Line = saved_before,
+        /// Changes both codes.
+        both: []const Change = &.{},
+        /// Goes over what is right.
+        changes: []const Change = &.{},
+        disp: i32 = -8,
+        alignment: u32 = 16,
+        written: u16 = 0,
+        is_right: bool = false,
+    }{
+        .{ .name = "one", .is_right = true },
+        .{ .name = "no pop", .changes = &.{.{ 10, .{ .pop_all = 0 } }} },
+        .{ .name = "no push", .changes = &.{.{ 2, .{ .push_all = 0 } }} },
+        .{ .name = "another pop", .changes = &.{.{ 10, .{ .pop_all = r13_list } }} },
+        .{ .name = "more pushes than pops", .changes = &.{ .{ 2, .{ .push_all = r12_list | r13_list } }, .{ 5, .{ .alloc = 32 } } } },
+        .{ .name = "another one is used", .changes = &.{ .{ 6, .{ .move = .{ .r13, .rdi } } }, .{ 8, .{ .move = .{ .rax, .r13 } } } } },
+        .{ .name = "one that the function saves already", .both = &.{ .{ 2, .{ .push_all = r12_list } }, .{ 10, .{ .pop_all = r12_list } } }, .changes = &.{ .{ 2, .{ .push_all = r13_list } }, .{ 10, .{ .pop_all = r13_list } } } },
+        .{ .name = "a frame that is not aligned", .changes = &.{.{ 5, .{ .alloc = 32 } }} },
+        .{ .name = "a frame that is too small", .changes = &.{.{ 5, .{ .alloc = 24 } }} },
+        .{ .name = "less alignment than the caller gives", .alignment = 32 },
+        .{ .name = "as much alignment as the caller gives", .alignment = 32, .changes = &.{.{ 5, .{ .alloc = 56 } }}, .is_right = true },
+        .{ .name = "an aligned frame", .both = &.{.{ 3, .{ .align_stack = 32 } }}, .changes = &.{.{ 5, .{ .alloc = 32 } }}, .alignment = 32, .is_right = true },
+        .{ .name = "another size of an aligned frame", .both = &.{.{ 3, .{ .align_stack = 32 } }}, .alignment = 32 },
+        .{ .name = "a frame of more than a page", .both = &.{.{ 5, .{ .alloc = 4096 } }}, .changes = &.{.{ 5, .{ .alloc = 4104 } }} },
+        .{ .name = "another address of the pushed registers", .disp = -16 },
+        .{ .name = "rsp above the pushed registers", .disp = 0 },
+        .{ .name = "a call that changes it", .written = DeadMoves.bitOf(.r12) },
+        .{ .name = "in front of an instruction that uses what it does not name", .before = call_at_end, .both = &.{.{ 8, .cpuid }}, .changes = &.{ .{ 7, .{ .move = .{ .rax, .r12 } } }, .{ 8, .cpuid } }, .is_right = true },
+        .{ .name = "over an instruction that uses what it does not name", .both = &.{.{ 7, .cpuid }} },
+        .{ .name = "a return without the pop", .both = &.{.{ 7, .ret }} },
+        .{ .name = "the old code writes it", .both = &.{.{ 7, .{ .number = .{ .mov, .r12d, 1 } } }} },
+        .{ .name = "the old code reads it", .both = &.{.{ 7, .{ .move = .{ .rcx, .r12 } } }} },
+        .{ .name = "a jump to the start", .both = &.{.{ 7, .{ .jump = .{ ._mp, 2 } } }} },
+        .{ .name = "a jump to the pops", .both = &.{.{ 7, .{ .jump = .{ ._mp, 10 } } }} },
+        .{ .name = "a jump to the end", .both = &.{.{ 7, .{ .jump = .{ ._mp, 9 } } }}, .is_right = true },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        var before: Test = try .init(case.before);
+        defer before.deinit();
+        const restore = try before.add(Test.qword(.{ .reg = .rbp }, 0));
+        var after: Test = try .init(case.before);
+        defer after.deinit();
+        // Both have the same data, as in `Slots`, but for the one offset that the pass writes.
+        const after_extra = try gpa.dupe(u32, before.extra.items);
+        defer gpa.free(after_extra);
+        after_extra[restore + SlotRegisters.restore_offset] = @bitCast(case.disp);
+        const calls = try Test.callsOf(case.before);
+        defer gpa.free(calls);
+        calls[0].writes |= case.written;
+        var has_call = true;
+        for (right) |change| try after.set(change[0], change[1]);
+        for (case.both) |change| {
+            if (change[0] == calls[0].inst) has_call = false;
+            try before.set(change[0], change[1]);
+            // Even the bytes that mean nothing are the same.
+            after.insts.set(change[0], before.insts.get(change[0]));
+        }
+        for (case.changes) |change| try after.set(change[0], change[1]);
+        after.insts.set(9, .{ .tag = .lea, .ops = .rm, .data = .{ .rx = .{ .r1 = .rsp, .payload = restore } } });
+        const interface: DeadMoves.Interface = .{
+            .calls = if (has_call) calls else &.{},
+            .ret = DeadMoves.bitOf(.rax),
+            .ret_vectors = 1,
+            .cc = .auto,
+            .frame = .{ .restore = restore, .alignment = case.alignment },
+        };
+        var after_mir = after.mir(&.{});
+        after_mir.extra = after_extra;
+        const result = run(gpa, undefined, &encoder.test_target, interface, before.mir(&.{}), after_mir);
+        if (case.is_right) _ = try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
 }

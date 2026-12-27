@@ -157,6 +157,8 @@ mir_table: std.ArrayList(Mir.Inst.Index) = .empty,
 cold_paths: std.ArrayList(ColdPaths.Path) = .empty,
 /// What calls of Zig functions and external functions do with registers. Other calls are missing.
 mir_calls: std.ArrayList(DeadMoves.Call) = .empty,
+/// For `SlotRegisters`, which can save more registers.
+saves: ?DeadMoves.Interface.Frame = null,
 /// The block with `false_relocs` that was just generated. The branch on it takes its jumps, see
 /// `takeCondition`. Only instructions which `branchesOn` looks past are in between.
 finished_condition: ?BlockData = null,
@@ -1196,7 +1198,7 @@ fn generateInner(
         const extra = function.mir_extra.items;
         const table = function.mir_table.items;
         const frame_sizes = function.frame_allocs.items(.abi_size);
-        var interface: DeadMoves.Interface = .{ .calls = function.mir_calls.items, .ret = 0, .cc = fn_info.cc };
+        var interface: DeadMoves.Interface = .{ .calls = function.mir_calls.items, .ret = 0, .cc = fn_info.cc, .frame = function.saves };
         if (function.target.cpu.arch == .x86_64 and (bin_file.cast(.elf) != null or bin_file.cast(.elf2) != null))
             interface.symbols = if (mod.pic) .pcrel else .absolute;
         for (function.ret_mcv.short.getRegs()) |reg| interface.ret |= DeadMoves.bitOf(reg);
@@ -1204,12 +1206,7 @@ fn generateInner(
         for (function.ret_mcv.short.getRegs()) |reg| if (reg.isClass(.sse)) {
             interface.ret_vectors |= @as(u16, 1) << @intCast(reg.enc());
         };
-        // In Debug, compile time is more important.
-        const registers: ?SlotRegisters.Target = if (zcu.comp.debug_slot_registers and mod.optimize_mode != .debug and
-            fn_info.cc == .auto and function.target.cpu.arch == .x86_64)
-            .init(function.target)
-        else
-            null;
+        const registers: ?SlotRegisters.Target = if (function.movesSlots(fn_info.cc)) .init(function.target) else null;
         if (zcu.comp.debug_slots == .verify) Slots.runVerified(gpa, ip, insts, extra, table, frame_sizes, interface, registers, function.target) catch |err| switch (err) {
             error.SlotCheckFailed => return function.fail("wrong use of a stack slot in '{f}' (Zig compiler bug)", .{fmtNav(func.owner_nav, ip)}),
             else => |e| return e,
@@ -1253,6 +1250,13 @@ fn generateInner(
         .requires_stack_probe = function.requires_stack_probe,
         .loop_blocks = loop_blocks,
     };
+}
+
+/// Whether `SlotRegisters` runs. In Debug, compile time is more important.
+fn movesSlots(cg: *const CodeGen, cc: std.lang.CallingConvention.Tag) bool {
+    const comp = cg.pt.zcu.comp;
+    return comp.debug_slot_registers and comp.debug_slots != .off and cg.mod.optimize_mode != .debug and
+        cc == .auto and cg.target.cpu.arch == .x86_64;
 }
 
 /// Only `link.Elf` aligns a function for its loops. In incremental compilation, bigger functions
@@ -2425,7 +2429,9 @@ fn gen(
         self.requires_stack_probe = frame_layout.stack_adjust > page_size or frame_layout.stack_mask < page_align;
         const need_frame_align = frame_layout.stack_mask != std.math.maxInt(u32);
         const need_stack_adjust = frame_layout.stack_adjust > 0;
-        const need_save_reg = frame_layout.save_reg_list.count() > 0;
+        const moves_slots = self.movesSlots(fn_info.cc);
+        // `SlotRegisters` can add registers to an empty list.
+        const need_save_reg = moves_slots or frame_layout.save_reg_list.count() > 0;
         if (need_frame_align) {
             self.mir_instructions.set(backpatch_frame_align, .{
                 .tag = .@"and",
@@ -2488,6 +2494,13 @@ fn gen(
                 });
             }
         }
+        if (moves_slots) self.saves = .{
+            .restore = try self.addExtra(Mir.Memory.encode(.{
+                .base = .{ .reg = .rbp },
+                .mod = .{ .rm = .{ .size = .qword } },
+            })),
+            .alignment = frame_layout.alignment,
+        };
         if (epilogue) |e| if (need_frame_align or need_stack_adjust) {
             self.mir_instructions.set(e.backpatch_stack_dealloc, switch (-frame_layout.save_reg_list.size(self.target)) {
                 0 => .{
@@ -174714,6 +174727,8 @@ const FrameLayout = struct {
     stack_mask: u32,
     stack_adjust: u32,
     save_reg_list: Mir.RegisterList,
+    /// Of rsp behind the start of the function.
+    alignment: u32,
 };
 
 fn setFrameLoc(
@@ -174794,6 +174809,7 @@ fn computeFrameLayout(self: *CodeGen, cc: std.lang.CallingConvention.Tag) !Frame
         .stack_mask = @as(u32, std.math.maxInt(u32)) << @intCast(if (need_align_stack) @backingInt(needed_align) else 0),
         .stack_adjust = @intCast(rsp_offset - frame_offset[@backingInt(FrameIndex.call_frame)]),
         .save_reg_list = save_reg_list,
+        .alignment = @intCast(needed_align.max(.@"16").toByteUnits().?),
     };
 }
 

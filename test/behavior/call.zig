@@ -1254,3 +1254,200 @@ test "small vectors on the stack with the x86_64 SysV convention" {
     _ = &vectors;
     try expect(vectors(0, 0, 0, 0, 0, 0, 0, 0, .{ 1, 2 }, .{ 3, 4 }, 5) == 245);
 }
+
+test "values that live over calls in a loop" {
+    const S = struct {
+        noinline fn next(x: u64) u64 {
+            return x *% 3 +% 1;
+        }
+
+        /// C functions preserve other registers than ours, and this one changes those that it can.
+        noinline fn external(x: u64) callconv(.c) u64 {
+            if (builtin.cpu.arch == .x86_64) asm volatile (
+                \\ movq $-1, %%r8
+                \\ movq $-1, %%r9
+                \\ movq $-1, %%r10
+                \\ movq $-1, %%r11
+                ::: .{ .r8 = true, .r9 = true, .r10 = true, .r11 = true });
+            return x ^ 5;
+        }
+
+        noinline fn zig(rounds: u32) [5]u64 {
+            var a: u64 = 1;
+            var b: u64 = 2;
+            var c: u64 = 3;
+            var d: u64 = 4;
+            var e: u64 = 5;
+            var round: u32 = 0;
+            while (round < rounds) : (round += 1) {
+                a +%= next(b);
+                b +%= next(c);
+                c +%= next(d);
+                d +%= next(e);
+                e +%= next(a);
+            }
+            return .{ a, b, c, d, e };
+        }
+
+        noinline fn both(rounds: u32) [5]u64 {
+            var a: u64 = 1;
+            var b: u64 = 2;
+            var c: u64 = 3;
+            var d: u64 = 4;
+            var e: u64 = 5;
+            var round: u32 = 0;
+            while (round < rounds) : (round += 1) {
+                a +%= external(b);
+                b +%= next(c);
+                c +%= external(d);
+                d +%= next(e);
+                e +%= external(a);
+            }
+            return .{ a, b, c, d, e };
+        }
+
+        /// Each call has values of its own, and needs those from before the inner call.
+        noinline fn recursive(depth: u32) u64 {
+            if (depth == 0) return 1;
+            var sum: u64 = 0;
+            var product: u64 = depth;
+            var i: u32 = 0;
+            while (i < 3) : (i += 1) {
+                sum +%= recursive(depth - 1) *% product;
+                product +%= next(sum);
+            }
+            return sum +% product;
+        }
+    };
+    try expectEqual([5]u64{ 5691, 8254, 11762, 15720, 21256 }, S.zig(5));
+    try expectEqual([5]u64{ 527, 1246, 714, 1080, 740 }, S.both(5));
+    try expectEqual(7361500245175992462, S.recursive(3));
+}
+
+test "values that live over calls with several ways out" {
+    const S = struct {
+        noinline fn check(x: u32) error{TooLarge}!u32 {
+            if (x > 100) return error.TooLarge;
+            return x + 1;
+        }
+
+        noinline fn stop(x: u32) noreturn {
+            std.debug.panic("not expected: {d}", .{x});
+        }
+
+        noinline fn run(start: u32, rounds: u32) error{TooLarge}!u32 {
+            var sum: u32 = start;
+            var last: u32 = 0;
+            var i: u32 = 0;
+            while (i < rounds) : (i += 1) {
+                last = try check(sum);
+                sum += last;
+                if (sum == 63) return last;
+                if (sum == 1000) stop(sum);
+            }
+            return sum;
+        }
+
+        /// The values of this one have to be the same behind the other call, however that returns.
+        noinline fn caller(starts: []const u32) !u32 {
+            var sum: u32 = 0;
+            var errors: u32 = 0;
+            for (starts) |start| {
+                sum += run(start, 4) catch number: {
+                    errors += 1;
+                    break :number 0;
+                };
+            }
+            return sum * 10 + errors;
+        }
+    };
+    try expectEqual(782, try S.caller(&.{ 0, 1, 3, 20, 90 }));
+}
+
+test "volatile variables over a second return from a call" {
+    if (builtin.zig_backend != .stage2_x86_64) return error.SkipZigTest;
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const S = struct {
+        const Context = extern struct { regs: [9]u64 };
+
+        /// Returns 0, and again with the number that `jump` gets.
+        fn save() callconv(.naked) noreturn {
+            asm volatile (
+                \\ movq %%rbx, (%%rdi)
+                \\ movq %%rbp, 8(%%rdi)
+                \\ movq %%r11, 16(%%rdi)
+                \\ movq %%r12, 24(%%rdi)
+                \\ movq %%r13, 32(%%rdi)
+                \\ movq %%r14, 40(%%rdi)
+                \\ movq %%r15, 48(%%rdi)
+                \\ leaq 8(%%rsp), %%rdx
+                \\ movq %%rdx, 56(%%rdi)
+                \\ movq (%%rsp), %%rdx
+                \\ movq %%rdx, 64(%%rdi)
+                \\ xorl %%eax, %%eax
+                \\ retq
+            );
+        }
+
+        fn jump() callconv(.naked) noreturn {
+            asm volatile (
+                \\ movq (%%rdi), %%rbx
+                \\ movq 8(%%rdi), %%rbp
+                \\ movq 16(%%rdi), %%r11
+                \\ movq 24(%%rdi), %%r12
+                \\ movq 32(%%rdi), %%r13
+                \\ movq 40(%%rdi), %%r14
+                \\ movq 48(%%rdi), %%r15
+                \\ movq 56(%%rdi), %%rsp
+                \\ movq %%rsi, %%rax
+                \\ jmpq *64(%%rdi)
+            );
+        }
+
+        const saveC: *const fn (*Context) callconv(.c) u64 = @ptrCast(&save);
+        const jumpC: *const fn (*const Context, u64) callconv(.c) noreturn = @ptrCast(&jump);
+
+        noinline fn run(context: *Context, rounds: u32) u32 {
+            var count: u32 = 0;
+            const volatile_count: *volatile u32 = &count;
+            const result = saveC(context);
+            while (volatile_count.* < rounds) {
+                volatile_count.* += 1;
+                if (volatile_count.* % 2 == 1) jumpC(context, result + 1);
+            }
+            return volatile_count.* * 100 + @as(u32, @intCast(result));
+        }
+    };
+    var context: S.Context = undefined;
+    try expectEqual(603, S.run(&context, 6));
+}
+
+test "values that live over calls of the runtime library" {
+    const S = struct {
+        noinline fn divide(rounds: u32, divisor: u128) [6]u64 {
+            var a: u64 = 1;
+            var b: u64 = 2;
+            var c: u64 = 3;
+            var d: u64 = 4;
+            var e: u64 = 5;
+            var f: u64 = 6;
+            var wide: u128 = 1 << 100;
+            var round: u32 = 0;
+            while (round < rounds) : (round += 1) {
+                wide = wide / divisor +% a;
+                a +%= b ^ @as(u64, @truncate(wide));
+                b +%= c;
+                wide = wide *% 12345678901234567 / (divisor + e);
+                c +%= d ^ @as(u64, @truncate(wide));
+                d +%= e;
+                e +%= f;
+                f +%= a;
+            }
+            return .{ a, b, c, d, e, f };
+        }
+    };
+    var divisor: u128 = (1 << 70) + 3;
+    _ = &divisor;
+    try expectEqual([6]u64{ 35433670073, 7516540675, 23622668065, 45097244922, 61203605478, 68719911197 }, S.divide(6, divisor));
+}

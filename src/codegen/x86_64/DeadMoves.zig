@@ -44,6 +44,19 @@ pub const Interface = struct {
     ret_vectors: u16 = 0,
     cc: std.lang.CallingConvention,
     symbols: Addresses.Symbols = .none,
+    /// `null` if the function can not save more registers than it does.
+    frame: ?Frame = null,
+    /// For `SlotCheck`: registers that no instruction reads without naming them. The function only uses them
+    /// because `SlotRegisters` made it save them.
+    unnamed: u16 = 0,
+
+    pub const Frame = struct {
+        /// The index in `Mir.extra` of memory for a `lea` of rsp at the end of the function. Nothing else uses it.
+        restore: u32,
+        /// What rsp is aligned to behind the start of the function. Without an instruction that aligns it, this comes
+        /// from the caller and from the size of the frame.
+        alignment: u32,
+    };
 };
 
 /// Every call has to be in the list of these, no matter how it was generated. The passes only know from here what a

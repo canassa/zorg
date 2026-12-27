@@ -158,8 +158,9 @@ pub fn runVerified(
     };
     if (stages.moved) |moved| {
         try SlotCheck.run(gpa, ip, target, interface, before, moved[0]);
-        try RegistersCheck.run(gpa, ip, target, interface, moved[0], moved[1]);
-        try SlotCheck.run(gpa, ip, target, interface, moved[1], stages.now());
+        var moved_interface = interface;
+        moved_interface.unnamed = try RegistersCheck.run(gpa, ip, target, interface, moved[0], moved[1]);
+        try SlotCheck.run(gpa, ip, target, moved_interface, moved[1], stages.now());
     } else try SlotCheck.run(gpa, ip, target, interface, before, stages.now());
 }
 
@@ -243,13 +244,13 @@ fn runStages(
     try slots.reuse(&dead);
     slots.findAccesses();
     if (registers) |target| {
-        var pass: SlotRegisters = .{ .slots = &slots, .dead = &dead, .infos = infos, .returned_vectors = interface.ret_vectors };
+        var pass: SlotRegisters = .{ .slots = &slots, .dead = &dead, .infos = infos, .returned_vectors = interface.ret_vectors, .saved = slots.savedRegisters(interface.cc) };
         defer pass.deinit();
         const has_cells = try pass.init(frame_sizes.len, target);
         dead.findNeeded(interface.calls, if (has_cells) &pass else null);
         if (has_cells) {
             const before = if (stages) |s| try s.copy() else null;
-            if (pass.apply(&dead, slots.savedRegisters(interface.cc), target)) if (stages) |s| {
+            if (pass.apply(&dead, target, interface.frame)) if (stages) |s| {
                 s.moved = .{ before.?, try s.copy() };
             };
         }
@@ -266,10 +267,15 @@ pub const Direct = struct {
     use: SlotRegisters.Use = undefined,
 };
 
+/// Where the function saves registers. `SlotRegisters` relies on what is behind it.
+pub fn findPushes(slots: *const Slots) ?Mir.Inst.Index {
+    const start = @min(slots.ops.len, 32);
+    return @intCast(std.mem.findScalar(Mir.Inst.Ops, slots.ops[0..start], .pseudo_push_reg_list) orelse return null);
+}
+
 /// The registers that the function saves at its start.
 fn savedRegisters(slots: *const Slots, cc: std.lang.CallingConvention.Tag) u16 {
-    const start = @min(slots.ops.len, 32);
-    const index = std.mem.findScalar(Mir.Inst.Ops, slots.ops[0..start], .pseudo_push_reg_list) orelse return 0;
+    const index = slots.findPushes() orelse return 0;
     const regs = abi.getCalleePreservedRegs(cc);
     var saved: u16 = 0;
     var it = slots.datas[index].reg_list.iterator(.{});

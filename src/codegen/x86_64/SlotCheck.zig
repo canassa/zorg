@@ -627,8 +627,17 @@ const State = struct {
     fn overwrite(state: *State, mem: Mem) void {
         var i: usize = 0;
         while (i < state.slots.items.len) {
-            const slot = state.slots.items[i];
-            if (mem.overlaps(.{ .frame = slot.frame, .off = slot.off, .size = slot.end })) _ = state.slots.swapRemove(i) else i += 1;
+            const slot = &state.slots.items[i];
+            if (mem.overlaps(.{ .frame = slot.frame, .off = slot.off, .size = slot.end })) {
+                if (mem.size == 0 or mem.off <= slot.off) {
+                    _ = state.slots.swapRemove(i);
+                    continue;
+                }
+                // The bytes in front of it are the same as before.
+                slot.end = @intCast(mem.off - slot.off);
+                slot.size = @min(slot.size, slot.end);
+            }
+            i += 1;
         }
     }
 };
@@ -2818,6 +2827,41 @@ test "a slot with two names and zeros above it" {
     try std.testing.expect(!state.sameInSlot(a, .{ .value = dword, .size = 6, .zero_from = 6 }, 8));
     slots[1].off = 4;
     try std.testing.expect(!state.sameInSlot(a, b, 8));
+}
+
+test "the low bytes of a slot whose upper bytes change" {
+    const at = Test.at;
+    const slot: bits.Memory.Base = .{ .frame = Test.slot };
+    const Case = struct { []const u8, bool, i32, bits.Memory.Size, Register, Register };
+    for ([_]Case{
+        .{ "the upper half", true, 4, .dword, .ecx, .edx },
+        .{ "the second byte", true, 1, .byte, .cl, .dl },
+        .{ "a byte behind the one that is read", true, 2, .byte, .cx, .dx },
+        .{ "a byte of those that are read", false, 1, .byte, .cx, .dx },
+        .{ "the lowest byte", false, 0, .byte, .cl, .dl },
+        .{ "the lower half", false, 0, .dword, .ecx, .edx },
+    }) |case| {
+        const name, const is_right, const offset, const size, const dest, const source = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const head = [_]Test.Line{
+            .{ .store = .{ at(slot, 0, .dword), .edi } },
+            .{ .store = .{ at(slot, 4, .dword), .eax } },
+            // All 8 bytes get a new name.
+            .{ .load = .{ .rdx, at(slot, 0, .qword) } },
+            .{ .fill = .{ at(slot, offset, size), 5 } },
+        };
+        const read: bits.Memory.Size = switch (dest) {
+            .cl => .byte,
+            .cx => .word,
+            else => .dword,
+        };
+        const end = [_]Test.Line{ .{ .store = .{ at(.{ .reg = .rsi }, 0, read), dest } }, .{ .number = .{ .mov, .eax, 0 } }, .ret };
+        const result = Test.check(
+            &(head ++ [_]Test.Line{.{ .load = .{ dest, at(slot, 0, read) } }} ++ end),
+            &(head ++ [_]Test.Line{.{ .move = .{ dest, source } }} ++ end),
+        );
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
 }
 
 test "an index in another register with an address that is part of the instruction" {

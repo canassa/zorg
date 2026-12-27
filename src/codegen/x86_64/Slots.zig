@@ -148,7 +148,13 @@ pub fn runVerified(
     defer arena_state.deinit();
     var stages: Stages = .{ .arena = arena_state.allocator(), .insts = insts, .extra = extra, .table = table };
     const before = try stages.copy();
-    try runStages(gpa, ip, insts, extra, table, frame_sizes, interface, registers, &stages);
+    runStages(gpa, ip, insts, extra, table, frame_sizes, interface, registers, &stages) catch |err| switch (err) {
+        error.LoopNeedsMore => {
+            std.debug.print("stack slot check: a loop needs more registers than its jumps back knew\n", .{});
+            return error.SlotCheckFailed;
+        },
+        else => |e| return e,
+    };
     if (stages.moved) |moved| {
         try SlotCheck.run(gpa, ip, target, interface, before, moved[0]);
         try RegistersCheck.run(gpa, ip, target, interface, moved[0], moved[1]);
@@ -186,8 +192,11 @@ const Stages = struct {
     }
 };
 
+/// After `error.LoopNeedsMore`, the code can not be used.
+pub const Error = Allocator.Error || error{LoopNeedsMore};
+
 /// `registers` is `null` if no slot should move to a register.
-pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []u32, table: []const Mir.Inst.Index, frame_sizes: []const u31, interface: DeadMoves.Interface, registers: ?SlotRegisters.Target) Allocator.Error!void {
+pub fn run(gpa: Allocator, ip: *const InternPool, insts: Slice, extra: []u32, table: []const Mir.Inst.Index, frame_sizes: []const u31, interface: DeadMoves.Interface, registers: ?SlotRegisters.Target) Error!void {
     return runStages(gpa, ip, insts, extra, table, frame_sizes, interface, registers, null);
 }
 
@@ -201,7 +210,7 @@ fn runStages(
     interface: DeadMoves.Interface,
     registers: ?SlotRegisters.Target,
     stages: ?*Stages,
-) Allocator.Error!void {
+) Error!void {
     var slots: Slots = .{
         .gpa = gpa,
         .ip = ip,
@@ -242,9 +251,9 @@ fn runStages(
                 s.moved = .{ before.?, try s.copy() };
             };
         }
-        dead.remove();
-    } else dead.run(interface.calls);
-    if (try slots.dropStores(frame_sizes)) dead.remove();
+        try dead.remove();
+    } else try dead.run(interface.calls);
+    if (try slots.dropStores(frame_sizes)) try dead.remove();
 }
 
 pub const Direct = struct {

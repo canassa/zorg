@@ -178,3 +178,32 @@ test "thread-local variables" {
     try expectEqual(8, in_thread);
     try expect(in_thread != 0);
 }
+
+noinline fn numbers(result: *[8]u64) void {
+    for (result, 0..) |*number, i| number.* = i;
+}
+
+noinline fn uselessLoads(x: u64, small: u8, other: u8, count: u32) u64 {
+    var array: [8]u64 = undefined;
+    numbers(&array);
+    var left = count;
+    var i: usize = x & 7;
+    var unused: u64 = 0;
+    var byte = small;
+    // Nothing needs `i & 3` but a load whose result nobody reads. Without the load, it can go away.
+    while (byte <= 0) : (i = x & 3) {
+        unused = array[i];
+        while (byte < other) : (byte -%= 2) {}
+        left -= 1;
+        if (left == 0) return 7;
+        i = x *% 0x123456789abcdef1;
+        while (i & 0xff > left) : (i -%= 0x1000000000001) {}
+    }
+    return left;
+}
+
+test "a load that nobody needs in front of a counter" {
+    var sum: u64 = 0;
+    for (1..20) |i| sum += uselessLoads(i * 256, 0, 0, 5);
+    try expectEqual(19 * 7, sum);
+}

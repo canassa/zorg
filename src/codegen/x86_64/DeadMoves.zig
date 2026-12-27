@@ -76,7 +76,7 @@ pub const Set = packed struct(u64) {
     }
 
     /// The bytes that the name of a register stands for.
-    fn of(reg: Register) Set {
+    pub fn of(reg: Register) Set {
         return parts[@backingInt(reg)];
     }
 

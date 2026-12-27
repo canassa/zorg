@@ -125,6 +125,20 @@ const cases = cases: {
         condition(oob, sums.atLength, .{three}),
         condition(oob, sums.afterEarlyExit, .{ three, 3, true }),
         condition(oob, sums.afterBranchInBlock, .{ three, 3, true }),
+        condition(oob, chains.notStrict, .{ three, 3, 3 }),
+        condition(oob, chains.otherDirection, .{ three, 3, 4 }),
+        condition(oob, chains.gap, .{ three, 3, 4, 2 }),
+        condition(oob, chains.changedBetween, .{ three, 1, 2 }),
+        condition(oob, chains.limitChanged, .{ three, 2, 2 }),
+        condition(oob, chains.unequalLengths, .{ three, three[0..2], 2 }),
+        condition(oob, chains.equalInOneBranch, .{ three, three[0..2], 2 }),
+        condition(oob, chains.numbers, .{ three, 3 }),
+        condition(oob, chains.long, .{ three, 3, 3, 3, 3 }),
+        condition(no_fit, chains.negative, .{ three, -1, 2 }),
+        condition(overflow, chains.minusLarger, .{ 1, 2, 3 }),
+        condition(overflow, chains.plusOne, .{ max, max, max }),
+        condition(overflow, chains.plusTwo, .{ max - 1, max }),
+        condition(no_fit, chains.widened, .{ 255, 300, 299 }),
     };
     break :cases list[0..list.len].*;
 };
@@ -484,6 +498,81 @@ const conditions = struct {
 fn divide() void {
     consume(u32, 100 / opaqueValue(u32, 0));
 }
+
+/// Several conditions which almost prove the check after them together.
+const chains = struct {
+    noinline fn notStrict(a: []const u32, i: usize, j: usize) u32 {
+        return if (i <= j and j <= a.len) a[i] else 0;
+    }
+
+    noinline fn otherDirection(a: []const u32, i: usize, j: usize) u32 {
+        return if (i < j and j > a.len) a[i] else 0;
+    }
+
+    noinline fn gap(a: []const u32, i: usize, j: usize, k: usize) u32 {
+        return if (i < j and k < a.len) a[i] else 0;
+    }
+
+    noinline fn changedBetween(a: []const u32, start: usize, end: usize) u32 {
+        var i = start;
+        var j = end;
+        if (i >= j) return 0;
+        j += 1;
+        i += 2;
+        if (j > a.len) return 0;
+        return a[i];
+    }
+
+    noinline fn limitChanged(a: []const u32, i: usize, end: usize) u32 {
+        var j = end;
+        if (j >= a.len) return 0;
+        j += 1;
+        if (i >= j) return 0;
+        var k = i;
+        k += 1;
+        if (k > j) return 0;
+        return a[k];
+    }
+
+    noinline fn unequalLengths(a: []const u32, b: []const u32, i: usize) u32 {
+        return if (a.len != b.len and i < a.len) b[i] else 0;
+    }
+
+    noinline fn equalInOneBranch(a: []const u32, b: []const u32, i: usize) u32 {
+        var sum: u32 = 0;
+        if (a.len == b.len) sum = 1;
+        if (i < a.len) sum += b[i];
+        return sum;
+    }
+
+    noinline fn numbers(a: []const u32, i: usize) u32 {
+        return if (i < 4 and a.len >= 3) a[i] else 0;
+    }
+
+    noinline fn long(a: []const u32, i: usize, j: usize, k: usize, l: usize) u32 {
+        return if (i <= j and j <= k and k <= l and l <= a.len) a[i] else 0;
+    }
+
+    noinline fn negative(a: []const u32, i: i32, j: i32) u32 {
+        return if (i < j and j < 3) a[@intCast(i)] else 0;
+    }
+
+    noinline fn minusLarger(x: u32, y: u32, z: u32) u32 {
+        return if (x <= y and y <= z) x - z else 0;
+    }
+
+    noinline fn plusOne(x: usize, y: usize, z: usize) usize {
+        return if (x <= y and y <= z) x + 1 else 0;
+    }
+
+    noinline fn plusTwo(x: usize, y: usize) usize {
+        return if (x < y) x + 2 else 0;
+    }
+
+    noinline fn widened(x: u8, y: u32, z: u32) u8 {
+        return if (x < y and z < y) @intCast(z) else 0;
+    }
+};
 
 /// Sums that overflow although a condition looks as if it were enough.
 const sums = struct {

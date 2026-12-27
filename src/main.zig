@@ -825,6 +825,8 @@ const compile_usage =
     \\  --debug-relax=[mode]         Choose the lengths of jumps and the padding of loops with all code
     \\                               known in the x86_64 backend: on, off, only jumps, only loops, or
     \\                               verify to check each function
+    \\  --debug-proven-checks=[mode] Remove safety checks that are proven: on, off, count to print how many, or
+    \\                               verify to keep them as an illegal instruction instead of a panic
     \\  --debug-registers=[g,v,s,r]  Leave the register allocator of the x86_64 backend [g] general
     \\                               purpose and [v] vector registers (0 for all), chosen with the
     \\                               seed [s], in functions with a hash in the range [r] (0-ffff)
@@ -962,6 +964,7 @@ fn buildOutputType(
     var debug_slots: @FieldType(Compilation.CreateOptions, "debug_slots") = .on;
     var debug_slot_registers = true;
     var debug_relax: @FieldType(Compilation.CreateOptions, "debug_relax") = .on;
+    var debug_proven_checks: @FieldType(Compilation.CreateOptions, "debug_proven_checks") = .on;
     var debug_registers: ?RegisterStress = null;
     var verbose_link = (native_os != .wasi or builtin.link_libc) and
         EnvVar.ZIG_VERBOSE_LINK.isSet(environ_map);
@@ -1544,6 +1547,13 @@ fn buildOutputType(
                                 fatal("expected 'on', 'off', 'jumps', 'loops' or 'verify' after --debug-relax=, found '{s}'", .{rest});
                         } else {
                             warn("Zig was compiled without debug extensions. --debug-relax has no effect.", .{});
+                        }
+                    } else if (mem.cutPrefix(u8, arg, "--debug-proven-checks=")) |rest| {
+                        if (build_options.enable_debug_extensions) {
+                            debug_proven_checks = std.meta.stringToEnum(@TypeOf(debug_proven_checks), rest) orelse
+                                fatal("expected 'on', 'off', 'count' or 'verify' after --debug-proven-checks=, found '{s}'", .{rest});
+                        } else {
+                            warn("Zig was compiled without debug extensions. --debug-proven-checks has no effect.", .{});
                         }
                     } else if (mem.cutPrefix(u8, arg, "--debug-registers=")) |rest| {
                         if (build_options.enable_debug_extensions) {
@@ -3829,6 +3839,7 @@ fn buildOutputType(
         .debug_slots = debug_slots,
         .debug_slot_registers = debug_slot_registers,
         .debug_relax = debug_relax,
+        .debug_proven_checks = debug_proven_checks,
         .debug_registers = debug_registers,
         .enable_link_snapshots = enable_link_snapshots,
         .install_name = install_name,

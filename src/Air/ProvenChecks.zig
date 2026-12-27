@@ -25,6 +25,26 @@ clock: u32 = 1,
 /// every local counts as stored to then.
 loop_start: u32 = 0,
 
+/// `--debug-proven-checks`
+pub const Mode = enum {
+    on,
+    off,
+    /// Keep every check that is proven, but as an illegal instruction instead of a panic if it fails.
+    verify,
+    /// Print how many checks of each function are gone.
+    count,
+};
+
+/// A check that was removed.
+pub const Removed = union(enum) {
+    /// The `cond_br` that was the body of a block, and where the `br` that replaces it is in `extra`.
+    check: struct { cond_br: Air.Inst.Index, extra_index: u32 },
+    /// One or both limits of an `int_cast_safe`, which had this data.
+    cast: struct { inst: Air.Inst.Index, ty_op: @FieldType(Air.Inst.Data, "ty_op"), min: bool, max: bool },
+    /// The overflow of what is an `add` or `sub` now.
+    overflow: Air.Inst.Index,
+};
+
 const capacity = 8;
 /// How far to compare the instructions that compute two operands.
 const max_depth = 3;

@@ -2,6 +2,11 @@ pt: Zcu.PerThread,
 air_instructions: std.MultiArrayList(Air.Inst),
 air_extra: std.ArrayList(u32),
 proven: ProvenChecks = .{},
+removes_proven: bool,
+/// For `--debug-proven-checks`.
+removed: std.ArrayList(ProvenChecks.Removed) = .empty,
+/// Whether `Block.addPanic` adds a trap.
+proven_failure_traps: bool = false,
 features: if (switch (dev.env) {
     .bootstrap => @import("../codegen/c.zig").legalizeFeatures(undefined),
     else => null,
@@ -377,12 +382,113 @@ pub fn legalize(air: *Air, pt: Zcu.PerThread, features: *const Features) Error!v
         .air_instructions = air.instructions.toMultiArrayList(),
         .air_extra = air.extra,
         .features = .init(features),
+        .removes_proven = pt.zcu.comp.debug_proven_checks != .off,
     };
     defer air.* = l.getTmpAir();
-    if (l.features.has(.remove_proven_checks)) l.proven = try .init(pt.zcu.gpa, air);
+    if (l.removesProven()) l.proven = try .init(pt.zcu.gpa, air);
     defer l.proven.deinit(pt.zcu.gpa);
     const main_extra = l.extraData(Air.Block, l.air_extra.items[@backingInt(Air.ExtraIndex.main_block)]);
+    defer l.removed.deinit(pt.zcu.gpa);
     try l.legalizeBody(main_extra.end, main_extra.data.body_len);
+    if (l.removed.items.len > 0) switch (pt.zcu.comp.debug_proven_checks) {
+        .on, .off => unreachable,
+        .verify => try l.restoreProven(),
+        .count => {
+            var checks: u32, var limits: u32, var overflows: u32 = .{ 0, 0, 0 };
+            for (l.removed.items) |removed| switch (removed) {
+                .check => checks += 1,
+                .cast => |cast| limits += @as(u32, @intFromBool(cast.min)) + @intFromBool(cast.max),
+                .overflow => overflows += 1,
+            };
+            std.debug.print("proven checks: {d} conditions, {d} limits of casts, {d} overflows\n", .{ checks, limits, overflows });
+        },
+    };
+}
+
+/// Whether to remove checks that are proven.
+inline fn removesProven(l: *const Legalize) bool {
+    return l.features.has(.remove_proven_checks) and l.removes_proven;
+}
+
+fn noteRemoved(l: *Legalize, removed: ProvenChecks.Removed) Error!void {
+    switch (l.pt.zcu.comp.debug_proven_checks) {
+        .on, .off => {},
+        .verify, .count => try l.removed.append(l.pt.zcu.gpa, removed),
+    }
+}
+
+/// Puts everything in `removed` back, with a trap instead of the panic. Only done at the end, so that exactly the
+/// checks are proven that are without it.
+fn restoreProven(l: *Legalize) Error!void {
+    const gpa = l.pt.zcu.gpa;
+    l.removes_proven = false;
+    for (l.removed.items) |removed| {
+        try l.air_instructions.ensureUnusedCapacity(gpa, 8);
+        switch (removed) {
+            .check => |check| {
+                const pl_op = &l.air_instructions.items(.data)[@backingInt(check.cond_br)].pl_op;
+                const old = l.extraData(Air.CondBr, pl_op.payload).data;
+                const leave: Air.Inst.Index = @fromBackingInt(l.air_extra.items[check.extra_index]);
+                const trap = l.addInstAssumeCapacity(.{ .tag = .trap, .data = .{ .no_op = {} } });
+                pl_op.payload = @intCast(l.air_extra.items.len);
+                try l.air_extra.appendSlice(gpa, &.{ 1, 1, @bitCast(old.branch_hints), @backingInt(leave), @backingInt(trap) });
+                l.air_extra.items[check.extra_index] = @backingInt(check.cond_br);
+            },
+            .cast => |cast| try l.restoreLimits(cast.inst, cast.ty_op, cast.min, cast.max),
+            .overflow => |inst| {
+                l.proven_failure_traps = true;
+                defer l.proven_failure_traps = false;
+                const payload = switch (l.air_instructions.items(.tag)[@backingInt(inst)]) {
+                    .add => try l.safeArithmeticBlockPayload(inst, .add_with_overflow),
+                    .sub => try l.safeArithmeticBlockPayload(inst, .sub_with_overflow),
+                    else => unreachable,
+                };
+                _ = l.replaceInst(inst, .block, payload);
+                const block = l.extraData(Air.Block, payload.ty_pl.payload);
+                try l.legalizeBody(block.end, block.data.body_len);
+            },
+        }
+    }
+}
+
+/// Makes `inst` a block that traps if one of the limits does not hold, or else does what `inst` does now.
+fn restoreLimits(l: *Legalize, inst: Air.Inst.Index, ty_op: @FieldType(Air.Inst.Data, "ty_op"), min: bool, max: bool) Error!void {
+    const pt = l.pt;
+    const zcu = pt.zcu;
+    const operand_ty = l.typeOf(ty_op.operand);
+    const int_ty = if (ty_op.ty.zigTypeTag(zcu) == .@"enum") ty_op.ty.backingIntType(zcu) else ty_op.ty;
+    const old = l.air_instructions.get(@backingInt(inst));
+
+    var inst_buf: [7]Air.Inst.Index = undefined;
+    var main_block: Block = .init(&inst_buf);
+    const below: ?Air.Inst.Index = if (min) try main_block.addCmp(l, .lt, ty_op.operand, .fromValue(try int_ty.minInt(pt, operand_ty)), .{}) else null;
+    const above: ?Air.Inst.Index = if (max) try main_block.addCmp(l, .gt, ty_op.operand, .fromValue(try int_ty.maxInt(pt, operand_ty)), .{}) else null;
+    const outside = if (below != null and above != null) main_block.addBinOp(l, .bit_or, below.?.toRef(), above.?.toRef()) else below orelse above.?;
+    // These compare integers of any size.
+    const compare = try l.addBlockBody(main_block.instructions[0..main_block.len]);
+    try l.legalizeBody(l.extraData(Air.Block, compare).end, main_block.len);
+
+    try l.air_instructions.ensureUnusedCapacity(zcu.gpa, 4);
+    var condbr: CondBr = .init(l, outside.toRef(), &main_block, .{ .true = .cold });
+    condbr.then_block = .init(main_block.stealRemainingCapacity());
+    const trap = condbr.then_block.add(l, .{ .tag = .trap, .data = .{ .no_op = {} } });
+    if (old.tag == .block) {
+        // The block still checks the other limit.
+        const block = l.extraData(Air.Block, old.data.ty_pl.payload);
+        const len = block.data.body_len;
+        const payload: u32 = @intCast(l.air_extra.items.len);
+        try l.air_extra.ensureUnusedCapacity(zcu.gpa, 4 + len);
+        l.air_extra.appendSliceAssumeCapacity(&.{ 1, len, @bitCast(condbr.hints), @backingInt(trap) });
+        for (block.end..block.end + len) |index| l.air_extra.appendAssumeCapacity(l.air_extra.items[index]);
+        l.air_instructions.items(.data)[@backingInt(condbr.inst)].pl_op.payload = payload;
+    } else {
+        condbr.else_block = .init(condbr.then_block.stealRemainingCapacity());
+        const value = condbr.else_block.add(l, old);
+        condbr.else_block.addBr(l, inst, value.toRef());
+        _ = condbr.else_block.stealRemainingCapacity();
+        try condbr.finish(l);
+    }
+    _ = l.replaceInst(inst, .block, .{ .ty_pl = .{ .ty = ty_op.ty, .payload = try l.addBlockBody(main_block.body()) } });
 }
 
 fn getTmpAir(l: *const Legalize) Air {
@@ -406,7 +512,7 @@ fn extraData(l: *const Legalize, comptime T: type, index: usize) @TypeOf(Air.ext
 
 /// Whether it is known before the current instruction that the sum or difference that it computes does not overflow.
 fn fits(l: *Legalize, inst: Air.Inst.Index, op: @EnumLiteral()) bool {
-    if (!l.features.has(.remove_proven_checks)) return false;
+    if (!l.removesProven()) return false;
     const bin_op = l.air_instructions.items(.data)[@backingInt(inst)].bin_op;
     return l.proven.fits(&l.getTmpAir(), l.pt.zcu, op, bin_op.lhs, bin_op.rhs);
 }
@@ -546,6 +652,7 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 }
             },
             .add_safe => if (l.fits(inst, .add)) {
+                try l.noteRemoved(.{ .overflow = inst });
                 continue :inst l.replaceInst(inst, .add, .{ .bin_op = l.air_instructions.items(.data)[@backingInt(inst)].bin_op });
             } else if (l.features.has(.expand_add_safe)) {
                 assert(!l.features.has(.scalarize_add_safe)); // it doesn't make sense to do both
@@ -557,6 +664,7 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 }
             },
             .sub_safe => if (l.fits(inst, .sub)) {
+                try l.noteRemoved(.{ .overflow = inst });
                 continue :inst l.replaceInst(inst, .sub, .{ .bin_op = l.air_instructions.items(.data)[@backingInt(inst)].bin_op });
             } else if (l.features.has(.expand_sub_safe)) {
                 assert(!l.features.has(.scalarize_sub_safe)); // it doesn't make sense to do both
@@ -851,10 +959,12 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .block, .loop => |air_tag| {
                 const ty_pl = l.air_instructions.items(.data)[@backingInt(inst)].ty_pl;
                 const extra = l.extraData(Air.Block, ty_pl.payload);
-                if (air_tag == .block and l.features.has(.remove_proven_checks)) {
+                if (air_tag == .block and l.removesProven()) {
                     const air = l.getTmpAir();
                     if (ProvenChecks.unwrap(&air, inst)) |check| {
                         if (l.proven.contains(&air, zcu, check.condition)) {
+                            const cond_br: Air.Inst.Index = @fromBackingInt(l.air_extra.items[extra.end]);
+                            try l.noteRemoved(.{ .check = .{ .cond_br = cond_br, .extra_index = @intCast(extra.end) } });
                             // Only leave the block.
                             l.air_extra.items[extra.end] = @backingInt(check.leave);
                             continue;
@@ -866,7 +976,7 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 }
                 if (air_tag == .loop) l.proven.startLoop();
                 try l.legalizeBody(extra.end, extra.data.body_len);
-                if (air_tag == .block and l.features.has(.remove_proven_checks)) {
+                if (air_tag == .block and l.removesProven()) {
                     const air = l.getTmpAir();
                     if (ProvenChecks.runsToEnd(&air, inst)) l.proven.len = l.proven.last_len;
                     l.proven.addAfter(&air, zcu, inst);
@@ -956,7 +1066,7 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 const extra = l.extraData(Air.CondBr, pl_op.payload);
                 const body_starts = [2]usize{ extra.end, extra.end + extra.data.then_body_len };
                 for (body_starts, [2]u32{ extra.data.then_body_len, extra.data.else_body_len }, [2]bool{ true, false }) |start, len, holds| {
-                    if (l.features.has(.remove_proven_checks)) l.proven.add(&l.getTmpAir(), zcu, pl_op.operand, holds);
+                    if (l.removesProven()) l.proven.add(&l.getTmpAir(), zcu, pl_op.operand, holds);
                     try l.legalizeBody(start, len);
                     l.proven.len = proven_len;
                 }
@@ -2451,7 +2561,8 @@ fn safeIntcastBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!?Air.I
         };
     };
 
-    if (l.features.has(.remove_proven_checks) and !is_vector and l.proven.len > 0) {
+    if (l.removesProven() and !is_vector and l.proven.len > 0) {
+        const min_checked, const max_checked = .{ have_min_check, have_max_check };
         const dest_int_ty = if (dest_is_enum) dest_ty.backingIntType(zcu) else dest_ty;
         const air = l.getTmpAir();
         if (have_min_check) {
@@ -2462,6 +2573,12 @@ fn safeIntcastBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!?Air.I
             const max: Air.Inst.Ref = .fromValue(try dest_int_ty.maxInt(pt, operand_ty));
             have_max_check = !l.proven.isInRange(&air, zcu, operand_ref, .max, max);
         }
+        if (have_min_check != min_checked or have_max_check != max_checked) try l.noteRemoved(.{ .cast = .{
+            .inst = orig_inst,
+            .ty_op = ty_op,
+            .min = have_min_check != min_checked,
+            .max = have_max_check != max_checked,
+        } });
     }
 
     if (!have_enum_value_check and !have_min_check and !have_max_check) {
@@ -3509,7 +3626,7 @@ const Block = struct {
     /// but if `Zcu.Feature.panic_fn` is unsupported, we lower to `.trap` instead.
     fn addPanic(b: *Block, l: *Legalize, panic_id: Zcu.SimplePanicId) Error!void {
         const zcu = l.pt.zcu;
-        if (!zcu.backendSupportsFeature(.panic_fn)) {
+        if (l.proven_failure_traps or !zcu.backendSupportsFeature(.panic_fn)) {
             _ = b.add(l, .{
                 .tag = .trap,
                 .data = .{ .no_op = {} },

@@ -43,6 +43,7 @@ test {
     _ = @import("behavior/export_builtin.zig");
     _ = @import("behavior/extending_loads.zig");
     _ = @import("behavior/updates_in_place.zig");
+    _ = @import("behavior/loop_conditions.zig");
     _ = @import("behavior/field_parent_ptr.zig");
     _ = @import("behavior/floatop.zig");
     _ = @import("behavior/fn.zig");

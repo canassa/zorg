@@ -1359,7 +1359,9 @@ test {
     _ = loongarch;
     // The backend itself is only analyzed for a target that it supports.
     _ = @import("codegen/x86_64/DeadMoves.zig");
+    _ = @import("codegen/x86_64/LoopHeads.zig");
     _ = @import("codegen/x86_64/Relax.zig");
+    _ = @import("codegen/x86_64/Rotation.zig");
     _ = @import("codegen/x86_64/SlotCheck.zig");
     _ = @import("codegen/x86_64/encoder.zig");
 }

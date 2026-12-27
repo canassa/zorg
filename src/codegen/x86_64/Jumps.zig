@@ -37,6 +37,21 @@ pub fn simplify(insts: Slice, table: []Mir.Inst.Index) void {
     }
 }
 
+/// A jump and its target.
+pub const Jump = struct { from: Mir.Inst.Index, to: Mir.Inst.Index };
+
+/// Adds all jumps between instructions, in order.
+pub fn list(gpa: Allocator, insts: Slice, jumps: *std.ArrayList(Jump)) Allocator.Error!void {
+    const ops = insts.items(.ops);
+    for (insts.items(.tag), 0..) |tag, index| switch (tag) {
+        .j, .pseudo => if (isJump(tag, ops[index])) try jumps.append(gpa, .{
+            .from = @intCast(index),
+            .to = insts.items(.data)[index].inst.inst,
+        }),
+        else => {},
+    };
+}
+
 pub fn isJump(tag: Mir.Inst.Tag, op: Mir.Inst.Ops) bool {
     return switch (tag) {
         .j => op == .inst,
@@ -91,7 +106,16 @@ fn kill(insts: Slice, index: Mir.Inst.Index) void {
     insts.items(.data)[index] = .{ .none = .{} };
 }
 
-/// Makes a conditional jump jump when it did not before.
+/// Whether there is a jump for the opposite condition. There is none for `jrcxz`.
+pub fn canNegate(insts: Slice, index: Mir.Inst.Index) bool {
+    if (insts.items(.ops)[index] != .inst) return true;
+    return switch (insts.items(.data)[index].inst.fixes) {
+        ._cxz, ._ecxz, ._rcxz => false,
+        else => true,
+    };
+}
+
+/// Makes a conditional jump jump when it did not before. See `canNegate`.
 pub fn negate(insts: Slice, index: Mir.Inst.Index) void {
     const op = &insts.items(.ops)[index];
     switch (op.*) {
@@ -116,6 +140,7 @@ fn negateFixes(fixes: Mir.Inst.Fixes) Mir.Inst.Fixes {
 
 const Slice = std.MultiArrayList(Mir.Inst).Slice;
 
+const Allocator = std.mem.Allocator;
 const bits = @import("bits.zig");
 const Mir = @import("Mir.zig");
 const std = @import("std");

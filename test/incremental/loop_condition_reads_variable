@@ -1,0 +1,134 @@
+#exe {
+-Osafe
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var limit: u32 = 3;
+var table: [8]u32 = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+noinline fn sum() u32 {
+    var result: u32 = 0;
+    var index: u32 = 0;
+    // The condition reads a variable, and it is in the program twice.
+    while (index < limit) : (index += 1) {
+        result += table[index & 7];
+    }
+    return result;
+}
+pub fn main() !void {
+    var buffer: [32]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.bufPrint(&buffer, "{d}\n", .{sum()}));
+}
+#}
+#update {
+initial#}
+#check stdout {
+6
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var limit: u32 = 4;
+var table: [8]u32 = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+noinline fn sum() u32 {
+    var result: u32 = 0;
+    var index: u32 = 0;
+    // The condition reads a variable, and it is in the program twice.
+    while (index < limit) : (index += 1) {
+        result += table[index & 7];
+    }
+    return result;
+}
+pub fn main() !void {
+    var buffer: [32]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.bufPrint(&buffer, "{d}\n", .{sum()}));
+}
+#}
+#update {
+change the value#}
+#check stdout {
+10
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var before: [70000]u8 = @splat(1);
+var limit: u32 = 4;
+var table: [8]u32 = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+noinline fn sum() u32 {
+    var result: u32 = 0;
+    var index: u32 = 0;
+    // The condition reads a variable, and it is in the program twice.
+    while (index < limit) : (index += 1) {
+        result += table[index & 7];
+    }
+    return result;
+}
+pub fn main() !void {
+    if (before[69999] != 1) return error.Wrong;
+    var buffer: [32]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.bufPrint(&buffer, "{d}\n", .{sum()}));
+}
+#}
+#update {
+move the variables#}
+#check stdout {
+10
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var before: [70000]u8 = @splat(1);
+var limit: u32 = 4;
+var table: [8]u32 = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+noinline fn sum() u32 {
+    var result: u32 = 0;
+    var index: u32 = 0;
+    // The condition reads a variable, and it is in the program twice.
+    while (index < limit) : (index += 1) {
+        result += table[index & 7] * 2;
+        if (result == 12) result = table[7] * table[6] + before[index];
+    }
+    return result;
+}
+pub fn main() !void {
+    if (before[69999] != 1) return error.Wrong;
+    var buffer: [32]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.bufPrint(&buffer, "{d}\n", .{sum()}));
+}
+#}
+#update {
+the body grows#}
+#check stdout {
+65
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+var limit: u32 = 5;
+var table: [8]u32 = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+noinline fn sum() u32 {
+    var result: u32 = 0;
+    var index: u32 = 0;
+    // The condition reads a variable, and it is in the program twice.
+    while (index < limit) : (index += 1) {
+        result += table[index & 7];
+    }
+    return result;
+}
+pub fn main() !void {
+    var buffer: [32]u8 = undefined;
+    try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.bufPrint(&buffer, "{d}\n", .{sum()}));
+}
+#}
+#update {
+back#}
+#check stdout {
+15
+#}

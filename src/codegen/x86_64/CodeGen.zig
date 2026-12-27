@@ -17,6 +17,7 @@ const ColdPaths = @import("ColdPaths.zig");
 const Jumps = @import("Jumps.zig");
 const JumpTable = @import("JumpTable.zig");
 const LoopHeads = @import("LoopHeads.zig");
+const Rotation = @import("Rotation.zig");
 const Lower = @import("Lower.zig");
 const LeaFold = @import("LeaFold.zig");
 const Mir = @import("Mir.zig");
@@ -1180,7 +1181,8 @@ fn generateInner(
     if (!mod.strip) _ = try function.asmPseudo(.pseudo_dbg_end_none);
 
     // Inline assembly can refer to its labels in other ways than by jumps.
-    if (std.mem.findScalar(Air.Inst.Tag, function.air.instructions.items(.tag), .assembly) == null) {
+    const has_assembly = std.mem.findScalar(Air.Inst.Tag, function.air.instructions.items(.tag), .assembly) != null;
+    if (!has_assembly) {
         try ColdPaths.move(gpa, &function.mir_instructions, function.mir_table.items, function.cold_paths.items, function.mir_calls.items, .{
             .tag = .pseudo,
             .ops = .pseudo_cfi_def_cfa_ri_s,
@@ -1217,10 +1219,18 @@ fn generateInner(
         };
     }
 
-    const loop_blocks: []const LoopHeads.Block = if (alignsLoops(bin_file, mod) and
-        ip.getNav(func.owner_nav).resolved.?.@"align" == .none and
-        std.mem.findScalar(Air.Inst.Tag, function.air.instructions.items(.tag), .assembly) == null)
-        try LoopHeads.find(gpa, function.mir_instructions.slice(), switch (zcu.comp.debug_relax) {
+    // Both need all jumps. `loops` never got any memory if there was no loop.
+    const rotates = !has_assembly and function.loops.capacity() > 0 and zcu.comp.debug_rotation > 0 and
+        (mod.optimize_mode == .safe or mod.optimize_mode == .fast);
+    const aligns = !has_assembly and alignsLoops(bin_file, mod) and
+        ip.getNav(func.owner_nav).resolved.?.@"align" == .none;
+    var jumps: std.ArrayList(Jumps.Jump) = .empty;
+    defer jumps.deinit(gpa);
+    if (rotates or aligns) try Jumps.list(gpa, function.mir_instructions.slice(), &jumps);
+    if (rotates) try Rotation.rotate(gpa, &function.mir_instructions, &jumps, function.mir_table.items, zcu.comp.debug_rotation, !mod.strip);
+
+    const loop_blocks: []const LoopHeads.Block = if (aligns)
+        try LoopHeads.find(gpa, function.mir_instructions.slice(), jumps.items, switch (zcu.comp.debug_relax) {
             .off, .jumps => .heads,
             .on, .loops, .verify => .all,
         })

@@ -18,8 +18,8 @@ pub const Block = struct {
 };
 
 /// The blocks to align, in order: only those at the start of a loop, or also those in a loop behind a jump
-/// that is always taken, where padding costs no time. Owned by the caller.
-pub fn find(gpa: Allocator, insts: Slice, which: enum { heads, all }) Allocator.Error![]const Block {
+/// that is always taken, where padding costs no time. `jumps` are all jumps. Owned by the caller.
+pub fn find(gpa: Allocator, insts: Slice, jumps: []const Jumps.Jump, which: enum { heads, all }) Allocator.Error![]const Block {
     const tags = insts.items(.tag);
     const ops = insts.items(.ops);
     const datas = insts.items(.data);
@@ -30,11 +30,9 @@ pub fn find(gpa: Allocator, insts: Slice, which: enum { heads, all }) Allocator.
 
     var loops: std.ArrayList(Loop) = .empty;
     defer loops.deinit(gpa);
-    for (tags, ops, datas, 0..) |tag, op, data, index| {
-        if (!isJump(tag, op)) continue;
-        const target = data.inst.inst;
-        if (target > index or (index > last_ret and target < last_ret)) continue;
-        try loops.append(gpa, .{ .head = target, .end = @intCast(index) });
+    for (jumps) |x| {
+        if (x.to > x.from or (x.from > last_ret and x.to < last_ret)) continue;
+        try loops.append(gpa, .{ .head = x.to, .end = x.from });
     }
     std.mem.sortUnstable(Loop, loops.items, {}, Loop.lessThan);
 
@@ -125,16 +123,51 @@ test find {
         jump(._mp, 5),
     }) |inst| try insts.append(gpa, inst);
 
-    const all = try find(gpa, insts.slice(), .all);
+    var jumps: std.ArrayList(Jumps.Jump) = .empty;
+    defer jumps.deinit(gpa);
+    try Jumps.list(gpa, insts.slice(), &jumps);
+    const all = try find(gpa, insts.slice(), jumps.items, .all);
     defer gpa.free(all);
     try std.testing.expectEqualSlices(Block, &.{
         .{ .start = 2, .end = 5, .is_head = true },
         .{ .start = 7, .end = 11, .is_head = false },
         .{ .start = 11, .end = 13, .is_head = true },
     }, all);
-    const heads = try find(gpa, insts.slice(), .heads);
+    const heads = try find(gpa, insts.slice(), jumps.items, .heads);
     defer gpa.free(heads);
     try std.testing.expectEqualSlices(Block, &.{ all[0], all[2] }, heads);
+}
+
+test "a loop that tests its condition again at the end" {
+    const gpa = std.testing.allocator;
+    var insts: std.MultiArrayList(Mir.Inst) = .empty;
+    defer insts.deinit(gpa);
+    const code: Mir.Inst = .{ .tag = .nop, .ops = .none, .data = undefined };
+    for ([_]Mir.Inst{
+        // The old header, which `continue` still jumps to.
+        code,
+        jump(._z, 9),
+        // 2: the body
+        code,
+        jump(._z, 6),
+        code,
+        jump(._mp, 0),
+        // 6
+        code,
+        code,
+        jump(._nz, 2),
+        // 9
+        .{ .tag = .ret, .ops = .none, .data = undefined },
+    }) |inst| try insts.append(gpa, inst);
+    var jumps: std.ArrayList(Jumps.Jump) = .empty;
+    defer jumps.deinit(gpa);
+    try Jumps.list(gpa, insts.slice(), &jumps);
+    const blocks = try find(gpa, insts.slice(), jumps.items, .all);
+    defer gpa.free(blocks);
+    try std.testing.expectEqualSlices(Block, &.{
+        .{ .start = 2, .end = 6, .is_head = true },
+        .{ .start = 6, .end = 9, .is_head = false },
+    }, blocks);
 }
 
 fn jump(fixes: Mir.Inst.Fixes, target: Mir.Inst.Index) Mir.Inst {
@@ -145,8 +178,9 @@ const Slice = std.MultiArrayList(Mir.Inst).Slice;
 
 const Allocator = std.mem.Allocator;
 const InternPool = @import("../../InternPool.zig");
-const isJump = @import("Jumps.zig").isJump;
-const isUnconditional = @import("Jumps.zig").isUnconditional;
+const isJump = Jumps.isJump;
+const isUnconditional = Jumps.isUnconditional;
 const JumpDistance = @import("JumpDistance.zig");
+const Jumps = @import("Jumps.zig");
 const Mir = @import("Mir.zig");
 const std = @import("std");

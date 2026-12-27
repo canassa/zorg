@@ -822,6 +822,8 @@ const compile_usage =
     \\                               x86_64 backend: on, off, or verify to check each function
     \\  --debug-slot-registers=[on]  Move stack slots to registers that nothing else uses in the
     \\                               x86_64 backend: on or off
+    \\  --debug-rotation=[n]         Test the condition of a loop at its end in the x86_64 backend if it
+    \\                               has up to [n] instructions, 0 to switch it off
     \\  --debug-relax=[mode]         Choose the lengths of jumps and the padding of loops with all code
     \\                               known in the x86_64 backend: on, off, only jumps, only loops, or
     \\                               verify to check each function
@@ -963,6 +965,7 @@ fn buildOutputType(
     var debug_inline_stats = false;
     var debug_slots: @FieldType(Compilation.CreateOptions, "debug_slots") = .on;
     var debug_slot_registers = true;
+    var debug_rotation: u32 = 4;
     var debug_relax: @FieldType(Compilation.CreateOptions, "debug_relax") = .on;
     var debug_proven_checks: @FieldType(Compilation.CreateOptions, "debug_proven_checks") = .on;
     var debug_registers: ?RegisterStress = null;
@@ -1541,6 +1544,13 @@ fn buildOutputType(
                         } else if (mem.eql(u8, rest, "off")) {
                             debug_slot_registers = false;
                         } else fatal("expected 'on' or 'off' after --debug-slot-registers=, found '{s}'", .{rest});
+                    } else if (mem.cutPrefix(u8, arg, "--debug-rotation=")) |rest| {
+                        if (build_options.enable_debug_extensions) {
+                            debug_rotation = std.fmt.parseInt(u32, rest, 10) catch
+                                fatal("expected a number after --debug-rotation=, found '{s}'", .{rest});
+                        } else {
+                            warn("Zig was compiled without debug extensions. --debug-rotation has no effect.", .{});
+                        }
                     } else if (mem.cutPrefix(u8, arg, "--debug-relax=")) |rest| {
                         if (build_options.enable_debug_extensions) {
                             debug_relax = std.meta.stringToEnum(@TypeOf(debug_relax), rest) orelse
@@ -3838,6 +3848,7 @@ fn buildOutputType(
         .debug_inline_stats = debug_inline_stats,
         .debug_slots = debug_slots,
         .debug_slot_registers = debug_slot_registers,
+        .debug_rotation = debug_rotation,
         .debug_relax = debug_relax,
         .debug_proven_checks = debug_proven_checks,
         .debug_registers = debug_registers,

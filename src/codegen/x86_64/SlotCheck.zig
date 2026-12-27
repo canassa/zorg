@@ -272,12 +272,13 @@ const State = struct {
     }
 
     /// Whether the low bytes of both registers are at the same place in some slot. Bytes that were stored in parts
-    /// and loaded together have several names there.
+    /// and loaded together have several names there. A slot can have fewer bytes if both registers have zeros above.
     fn sameInSlot(state: *const State, a: Reg, b: Reg, size: u8) bool {
+        const needed = if (@min(a.zero_to, b.zero_to) >= size) @min(size, @max(a.zero_from, b.zero_from)) else size;
         for (state.slots.items) |x| {
-            if (x.toReg().common(a) < size) continue;
+            if (x.toReg().common(a) < needed) continue;
             for (state.slots.items) |y| {
-                if (x.frame == y.frame and x.off == y.off and y.toReg().common(b) >= size) return true;
+                if (x.frame == y.frame and x.off == y.off and y.toReg().common(b) >= needed) return true;
             }
         }
         return false;
@@ -2795,6 +2796,28 @@ test "a load across two stores that copied a slot" {
         );
         if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
     }
+}
+
+test "a slot with two names and zeros above it" {
+    const byte: Value = .{ .kind = .def, .inst = 1, .loc = .{ .reg = 9 } };
+    const dword: Value = .{ .kind = .def, .inst = 2, .loc = .{ .reg = 9 } };
+    var slots = [_]Slot{
+        .{ .frame = 1, .off = 0, .size = 1, .end = 4, .value = byte },
+        .{ .frame = 1, .off = 0, .size = 4, .end = 4, .value = dword },
+    };
+    var state: State = .{ .regs = undefined, .new_regs = undefined, .slots = .fromOwnedSlice(&slots) };
+    const a: Reg = .{ .value = byte, .size = 1, .zero_from = 1 };
+    const b: Reg = .{ .value = dword, .size = 4, .zero_from = 1 };
+    try std.testing.expect(state.sameInSlot(a, b, 8));
+    try std.testing.expect(state.sameInSlot(b, a, 8));
+    // Nothing is known about the upper half of one of them.
+    try std.testing.expect(!state.sameInSlot(a, .{ .value = dword, .size = 4 }, 8));
+    try std.testing.expect(!state.sameInSlot(a, .{ .value = dword, .size = 4, .zero_from = 1, .zero_to = 4 }, 8));
+    try std.testing.expect(!state.sameInSlot(.{ .value = byte, .size = 1 }, b, 4));
+    // The slot has not all bytes in front of the zeros.
+    try std.testing.expect(!state.sameInSlot(a, .{ .value = dword, .size = 6, .zero_from = 6 }, 8));
+    slots[1].off = 4;
+    try std.testing.expect(!state.sameInSlot(a, b, 8));
 }
 
 test "an index in another register with an address that is part of the instruction" {

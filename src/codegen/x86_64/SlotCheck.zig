@@ -246,7 +246,7 @@ const Slot = struct {
     }
 
     pub fn format(slot: Slot, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("slot {d} at {d}: {d} bytes of ({f})", .{ slot.frame, slot.off, slot.size, slot.value });
+        try w.print("slot {d} at {d}: {d} bytes of ({f}), zero up to {d}", .{ slot.frame, slot.off, slot.size, slot.value, slot.end });
     }
 };
 
@@ -280,6 +280,21 @@ const State = struct {
             for (state.slots.items) |y| {
                 if (x.frame == y.frame and x.off == y.off and y.toReg().common(b) >= needed) return true;
             }
+        }
+        return false;
+    }
+
+    /// Whether all bytes of `mem` are the low bytes of `reg`. One name of the slot can have the bytes, and another one
+    /// know that those above are zero. Then they also have to be zero in the register.
+    fn isInSlot(state: *const State, reg: Reg, mem: Mem) bool {
+        var zero_from: u8 = 8;
+        for (state.slots.items) |slot| {
+            if (slot.frame == mem.frame and slot.off == mem.off and slot.end >= mem.size) zero_from = @min(zero_from, slot.size);
+        }
+        for (state.slots.items) |slot| {
+            if (slot.frame != mem.frame or slot.off != mem.off) continue;
+            const same = reg.common(slot.toReg());
+            if (same >= mem.size or same >= zero_from and reg.zero_from <= same and reg.zero_to >= mem.size) return true;
         }
         return false;
     }
@@ -1832,9 +1847,7 @@ fn verifyReg(check: *SlotCheck, index: Index, state: *const State, old: u4, new:
 fn verifySame(check: *const SlotCheck, index: Index, state: *const State, id: u4, mem: Mem) Error!void {
     if (check.addressed.contains(mem.frame)) return check.fail(index, "memory with an address is read from a register");
     const reg = state.new_regs[id];
-    for (state.slots.items) |slot| {
-        if (slot.frame == mem.frame and slot.off == mem.off and slot.end >= mem.size and reg.common(slot.toReg()) >= mem.size) return;
-    }
+    if (state.isInSlot(reg, mem)) return;
     print("register {d}: {f}\n", .{ id, reg });
     for (state.slots.items) |slot| if (slot.frame == mem.frame) print("{f}\n", .{slot});
     check.printEdges(index, id, &.{mem});
@@ -2790,6 +2803,71 @@ test "a register of which one path knows fewer bytes than the other" {
             &(head ++ [_]Test.Line{.{ .move = .{ .cx, .dx } }} ++ end),
         );
         if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "a register whose upper bytes are not those of the slot on one path" {
+    const at = Test.at;
+    const rbx: bits.Memory.Base = .{ .reg = .rbx };
+    const slot: bits.Memory.Base = .{ .frame = Test.slot };
+    const Case = struct { []const u8, bool, Test.Line, bits.Memory.Size, Register, Register };
+    const low: Test.Line = .{ .load = .{ .dl, at(slot, 8, .byte) } };
+    const all: Test.Line = .{ .load = .{ .edx, at(slot, 8, .dword) } };
+    for ([_]Case{
+        .{ "all bytes, the same on both paths", true, all, .dword, .ecx, .edx },
+        .{ "the low byte, the only one that is the same on both paths", true, low, .byte, .cl, .dl },
+        .{ "all bytes, but those above the low one differ on one path", false, low, .dword, .ecx, .edx },
+        .{ "two bytes, but the upper one differs on one path", false, low, .word, .cx, .dx },
+    }) |case| {
+        const name, const is_right, const other, const size, const dest, const source = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const head = [_]Test.Line{
+            .{ .load = .{ .eax, at(rbx, 0, .dword) } },
+            .{ .store = .{ at(slot, 8, .dword), .eax } },
+            .{ .load = .{ .eax, at(rbx, 8, .dword) } },
+            .{ .load = .{ .edx, at(rbx, 16, .dword) } },
+            .{ .jump = .{ ._z, 7 } },
+            other,
+            .{ .jump = .{ ._mp, 8 } },
+            // 7
+            all,
+        };
+        // 8
+        const end = [_]Test.Line{ .{ .store = .{ at(.{ .reg = .rsi }, 0, size), dest } }, .{ .number = .{ .mov, .eax, 0 } }, .ret };
+        const result = Test.check(
+            &(head ++ [_]Test.Line{.{ .load = .{ dest, at(slot, 8, size) } }} ++ end),
+            &(head ++ [_]Test.Line{.{ .move = .{ dest, source } }} ++ end),
+        );
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "a slot with the bytes under one name and the zeros above them under another" {
+    const value: Value = .{ .kind = .def, .inst = 1, .loc = .{ .reg = 0 } };
+    const other: Value = .{ .kind = .def, .inst = 2, .loc = .{ .reg = 1 } };
+    const mem: Mem = .{ .frame = 7, .off = 0, .size = 4 };
+    const byte: Slot = .{ .frame = 7, .off = 0, .size = 1, .end = 1, .value = value };
+    const zeros: Slot = .{ .frame = 7, .off = 0, .size = 1, .end = 4, .value = other };
+    const reg: Reg = .{ .value = value, .size = 1, .zero_from = 1, .zero_to = 8 };
+    const Case = struct { []const u8, bool, Slot, Slot, Reg };
+    for ([_]Case{
+        .{ "the same bytes", true, byte, zeros, reg },
+        .{ "another value in the register", false, byte, zeros, .{ .value = .{ .kind = .def, .inst = 3, .loc = .{ .reg = 0 } }, .size = 1, .zero_from = 1, .zero_to = 8 } },
+        .{ "no zeros in the register", false, byte, zeros, .{ .value = value, .size = 1 } },
+        .{ "zeros in the register that begin too high", false, byte, zeros, .{ .value = value, .size = 1, .zero_from = 2, .zero_to = 8 } },
+        .{ "zeros in the register that end too low", false, byte, zeros, .{ .value = value, .size = 1, .zero_from = 1, .zero_to = 3 } },
+        .{ "zeros in the slot that begin too high", false, byte, .{ .frame = 7, .off = 0, .size = 2, .end = 4, .value = other }, reg },
+        .{ "zeros in the slot that end too low", false, byte, .{ .frame = 7, .off = 0, .size = 1, .end = 3, .value = other }, reg },
+        .{ "zeros in another slot", false, byte, .{ .frame = 8, .off = 0, .size = 1, .end = 4, .value = other }, reg },
+        .{ "zeros at another place of the slot", false, byte, .{ .frame = 7, .off = 4, .size = 1, .end = 4, .value = other }, reg },
+    }) |case| {
+        const name, const is_right, const first, const second, const in_reg = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        for ([_][2]Slot{ .{ first, second }, .{ second, first } }) |slots| {
+            var items = slots;
+            const state: State = .{ .regs = undefined, .new_regs = undefined, .slots = .fromOwnedSlice(&items) };
+            try std.testing.expectEqual(is_right, state.isInSlot(in_reg, mem));
+        }
     }
 }
 

@@ -530,28 +530,54 @@ const State = struct {
     fn spread(state: *State, gpa: Allocator, mem: Mem) Allocator.Error!void {
         if (mem.size == 0 or mem.size > 8) return;
         const count = state.slots.items.len;
-        for (0..count) |i| if (mem.isIn(state.slots.items[i])) for (0..count) |j| {
-            const b = state.slots.items[j];
-            const off = isCopyOf(state.slots.items[i], mem, b, b.frame) orelse continue;
-            if (b.frame == mem.frame and off == mem.off) continue;
-            for (0..count) |k| {
-                const named = state.slots.items[k];
-                if (named.end < mem.size) continue;
-                var slot = named;
-                if (named.frame == b.frame and named.off == off) {
-                    slot.frame = mem.frame;
-                    slot.off = mem.off;
-                } else if (named.frame == mem.frame and named.off == mem.off) {
-                    slot.frame = b.frame;
-                    slot.off = off;
-                } else continue;
-                slot.size = @intCast(@min(slot.size, mem.size));
-                slot.end = @intCast(mem.size);
-                for (state.slots.items) |old| {
-                    if (std.meta.eql(old, slot)) break;
-                } else try state.slots.append(gpa, slot);
-            }
+        for (try state.placesOf(gpa, mem)) |place| for (0..count) |i| {
+            const named = state.slots.items[i];
+            if (named.end < mem.size) continue;
+            var slot = named;
+            if (named.frame == place.frame and named.off == place.off) {
+                slot.frame = mem.frame;
+                slot.off = mem.off;
+            } else if (named.frame == mem.frame and named.off == mem.off) {
+                slot.frame = place.frame;
+                slot.off = place.off;
+            } else continue;
+            slot.size = @intCast(@min(slot.size, mem.size));
+            slot.end = @intCast(mem.size);
+            for (state.slots.items) |old| {
+                if (std.meta.eql(old, slot)) break;
+            } else try state.slots.append(gpa, slot);
         };
+    }
+
+    /// The other places with the same bytes as `mem`.
+    fn placesOf(state: *const State, gpa: Allocator, mem: Mem) Allocator.Error![]const Mem {
+        var places: std.ArrayList(Mem) = .empty;
+        const has_name = for (state.slots.items) |slot| {
+            if (mem.isIn(slot)) break true;
+        } else false;
+        // The bytes can come from two stores, and then each of them counts alone.
+        const start: Mem = .{ .frame = mem.frame, .off = mem.off, .size = if (has_name) mem.size else 1 };
+        for (state.slots.items) |a| if (start.isIn(a)) for (state.slots.items) |b| {
+            const place: Mem = .{ .frame = b.frame, .off = isCopyOf(a, start, b, b.frame) orelse continue, .size = mem.size };
+            if (std.meta.eql(place, mem)) continue;
+            const is_known = for (places.items) |other| {
+                if (std.meta.eql(place, other)) break true;
+            } else false;
+            if (!is_known and (has_name or state.isCopyInParts(mem, place))) try places.append(gpa, place);
+        };
+        return places.items;
+    }
+
+    fn isCopyInParts(state: *const State, mem: Mem, place: Mem) bool {
+        for (1..mem.size) |i| {
+            const distance: i32 = @intCast(i);
+            const byte: Mem = .{ .frame = mem.frame, .off = mem.off + distance, .size = 1 };
+            const is_same = found: for (state.slots.items) |a| {
+                if (byte.isIn(a)) for (state.slots.items) |b| if (isCopyOf(a, byte, b, place.frame) == place.off + distance) break :found true;
+            } else false;
+            if (!is_same) return false;
+        }
+        return true;
     }
 
     /// Gives the parts of a slot that was just written the names that they have in slots with the same bytes.
@@ -1214,12 +1240,8 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction, symbo
                 return;
             }
             state.define(id, index);
-            const count = state.slots.items.len;
-            for (0..count) |i| for (0..count) |j| {
-                const b = state.slots.items[j];
-                const off = State.isCopyOf(state.slots.items[i], mem, b, b.frame) orelse continue;
-                if (b.frame != mem.frame or off != mem.off) try state.slots.append(check.temp(), .{ .frame = b.frame, .off = off, .size = size, .end = size, .value = state.regs[id].value });
-            };
+            for (try state.placesOf(check.temp(), mem)) |place|
+                try state.slots.append(check.temp(), .{ .frame = place.frame, .off = place.off, .size = size, .end = size, .value = state.regs[id].value });
             try state.slots.append(check.temp(), .{ .frame = mem.frame, .off = mem.off, .size = size, .end = size, .value = state.regs[id].value });
             if (dest_size >= 4) state.regs[id].zero_from = size;
             return;
@@ -2484,6 +2506,43 @@ test "a slot that is a copy as a whole on one path and in parts on the other" {
         const result = Test.check(
             &(head ++ [_]Test.Line{.{ .load = .{ .cl, at(copy, offset, .byte) } }} ++ end),
             &(head ++ [_]Test.Line{.{ .load = .{ .cl, at(slot, 8 + offset, .byte) } }} ++ end),
+        );
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "a load across two stores that copied a slot" {
+    const at = Test.at;
+    const slot: bits.Memory.Base = .{ .frame = Test.slot };
+    const copy: bits.Memory.Base = .{ .frame = Test.other_slot };
+    const Case = struct { []const u8, bool, Test.Line, i32, i32, i32 };
+    for ([_]Case{
+        .{ "a byte of the first store", true, .dead, 4, 1, 3 },
+        .{ "a byte of the second store", true, .dead, 4, 2, 4 },
+        .{ "another byte", false, .dead, 4, 1, 4 },
+        .{ "the second store is from another place", false, .dead, 6, 2, 4 },
+        .{ "a copy that changes", false, .{ .store = .{ at(copy, 3, .byte), .r8b } }, 4, 1, 3 },
+        .{ "a source that changes", false, .{ .store = .{ at(slot, 3, .byte), .r8b } }, 4, 1, 3 },
+    }) |case| {
+        const name, const is_right, const change, const second, const part, const offset = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const head = [_]Test.Line{
+            .{ .store = .{ at(slot, 0, .qword), .rdi } },
+            .{ .load = .{ .eax, at(slot, 0, .dword) } },
+            .{ .store = .{ at(copy, 0, .dword), .eax } },
+            .{ .load = .{ .ax, at(slot, second, .word) } },
+            .{ .store = .{ at(copy, 4, .word), .ax } },
+            change,
+            .{ .load = .{ .eax, at(copy, 2, .dword) } },
+            .{ .store = .{ at(copy, 16, .dword), .eax } },
+            .{ .load = .{ .cl, at(copy, 16 + part, .byte) } },
+            .{ .store = .{ at(copy, 24, .byte), .cl } },
+            .{ .number = .{ .mov, .ecx, 0 } },
+        };
+        const end = [_]Test.Line{ .{ .store = .{ at(.{ .reg = .rsi }, 0, .byte), .cl } }, .{ .number = .{ .mov, .eax, 0 } }, .ret };
+        const result = Test.check(
+            &(head ++ [_]Test.Line{.{ .load = .{ .cl, at(copy, 24, .byte) } }} ++ end),
+            &(head ++ [_]Test.Line{.{ .load = .{ .cl, at(slot, offset, .byte) } }} ++ end),
         );
         if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
     }

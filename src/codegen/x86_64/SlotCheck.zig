@@ -1044,6 +1044,25 @@ fn join(check: *SlotCheck, label: Index, preds: []const Index) Error!?State {
         slot.value = try Namer.name(check, &classes, label, values, .{ .reg = Loc.slot, .frame = slot.frame, .off = slot.off });
         if (slot.value.kind != .unknown) try result.slots.append(check.temp(), slot);
     };
+    // The names above are only the same if the same kind of name was found on each edge. So a slot also gets the name of
+    // each register that holds its low bytes on all edges, for as many bytes as that is so.
+    inline for (.{ "regs", "new_regs" }) |name| for (&@field(result, name), 0..) |*reg, id| {
+        if (reg.whole.kind == .unknown) continue;
+        next: for (states.items[0].slots.items) |first| {
+            var size: u8 = 8;
+            for (states.items) |s| {
+                var same: u8 = 0;
+                const start = std.sort.lowerBound(Slot, s.slots.items, first, Slot.comparePlace);
+                for (s.slots.items[start..]) |other| {
+                    if (other.frame != first.frame or other.off != first.off) break;
+                    same = @max(same, @min(other.end, other.toReg().common(@field(s, name)[id])));
+                }
+                if (same == 0) continue :next;
+                size = @min(size, same);
+            }
+            try result.slots.append(check.temp(), .{ .frame = first.frame, .off = first.off, .size = size, .end = size, .value = reg.whole, .is_whole = true });
+        }
+    };
     std.mem.sortUnstable(Slot, result.slots.items, {}, Slot.lessThan);
     var len: usize = 0;
     for (result.slots.items) |slot| {
@@ -2725,6 +2744,93 @@ test "a register that was loaded from a slot on one path and stored to it on the
             &(head ++ [_]Test.Line{ .{ .load = .{ .ecx, number } }, .{ .extend = .{ .movsx, .rcx, .ecx } } } ++ end),
             &(head ++ [_]Test.Line{ .dead, .{ .extend = .{ .movsx, .rcx, .eax } } } ++ end),
         );
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "a register of which one path knows fewer bytes than the other" {
+    const at = Test.at;
+    const rbx: bits.Memory.Base = .{ .reg = .rbx };
+    const number = at(.{ .frame = Test.slot }, 8, .word);
+    const Case = struct { []const u8, bool, Test.Line, Test.Line };
+    for ([_]Case{
+        .{ "the same bytes", true, .dead, .dead },
+        .{ "a register that changes after the store", false, .{ .number = .{ .mov, .dl, 1 } }, .dead },
+        .{ "a slot that changes after the store", false, .{ .fill = .{ number, 1 } }, .dead },
+        .{ "a byte of the slot that changes after the store", false, .{ .fill = .{ at(.{ .frame = Test.slot }, 9, .byte), 1 } }, .dead },
+        .{ "a register that changes after the load", false, .dead, .{ .number = .{ .mov, .dl, 1 } } },
+        .{ "a slot that changes after the load", false, .dead, .{ .fill = .{ number, 1 } } },
+    }) |case| {
+        const name, const is_right, const stored, const loaded = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const head = [_]Test.Line{
+            .{ .load = .{ .ax, at(rbx, 0, .word) } },
+            .{ .store = .{ number, .ax } },
+            .{ .jump = .{ ._z, 12 } },
+            // A word on one path and a byte on the other get one name at line 8.
+            .{ .jump = .{ ._z, 6 } },
+            .{ .load = .{ .dx, at(rbx, 8, .word) } },
+            .{ .jump = .{ ._mp, 8 } },
+            // 6
+            .{ .load = .{ .al, at(rbx, 16, .byte) } },
+            .{ .extend = .{ .movzx, .edx, .al } },
+            // 8
+            .{ .store = .{ number, .dx } },
+            stored,
+            .{ .jump = .{ ._mp, 14 } },
+            .dead,
+            // 12
+            .{ .load = .{ .dx, number } },
+            loaded,
+        };
+        // 14
+        const end = [_]Test.Line{ .{ .store = .{ at(.{ .reg = .rsi }, 0, .word), .cx } }, .{ .number = .{ .mov, .eax, 0 } }, .ret };
+        const result = Test.check(
+            &(head ++ [_]Test.Line{.{ .load = .{ .cx, number } }} ++ end),
+            &(head ++ [_]Test.Line{.{ .move = .{ .cx, .dx } }} ++ end),
+        );
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "a register that was loaded from a slot with two names on one path" {
+    const at = Test.at;
+    const rbx: bits.Memory.Base = .{ .reg = .rbx };
+    const number = at(.{ .frame = Test.slot }, 8, .dword);
+    const Case = struct { []const u8, bool, Test.Line, Test.Line };
+    for ([_]Case{
+        .{ "the same bytes", true, .dead, .dead },
+        .{ "a register that changes after the store", false, .dead, .{ .number = .{ .mov, .al, 1 } } },
+        .{ "a slot that changes after the store", false, .dead, .{ .fill = .{ number, 1 } } },
+        .{ "the last byte of the slot changes after the store", false, .dead, .{ .fill = .{ at(.{ .frame = Test.slot }, 11, .byte), 1 } } },
+        .{ "a register that changes after the load", false, .{ .number = .{ .mov, .al, 1 } }, .dead },
+        .{ "a slot that changes after the load", false, .{ .fill = .{ number, 1 } }, .dead },
+        .{ "the last byte of the slot changes after the load", false, .{ .fill = .{ at(.{ .frame = Test.slot }, 11, .byte), 1 } }, .dead },
+    }) |case| {
+        const name, const is_right, const loaded, const stored = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const head = [_]Test.Line{
+            .{ .load = .{ .dl, at(rbx, 0, .byte) } },
+            .{ .extend = .{ .movzx, .edx, .dl } },
+            .{ .store = .{ number, .edx } },
+            .{ .load = .{ .edx, at(rbx, 24, .dword) } },
+            .{ .jump = .{ ._z, 9 } },
+            .{ .load = .{ .dl, at(rbx, 8, .byte) } },
+            .{ .extend = .{ .movzx, .edx, .dl } },
+            .{ .store = .{ number, .edx } },
+            .{ .load = .{ .edx, at(rbx, 32, .dword) } },
+            // 9: the slot has a name for 1 byte with zeros above it, and one for all 4.
+            .{ .load = .{ .eax, number } },
+            loaded,
+            .{ .jump = .{ ._z, 16 } },
+            .{ .load = .{ .ax, at(rbx, 16, .word) } },
+            .{ .extend = .{ .movzx, .eax, .ax } },
+            .{ .store = .{ number, .eax } },
+            stored,
+        };
+        // 16
+        const end = [_]Test.Line{ .{ .store = .{ at(.{ .reg = .rsi }, 0, .dword), .eax } }, .{ .number = .{ .mov, .eax, 0 } }, .ret };
+        const result = Test.check(&(head ++ [_]Test.Line{.{ .load = .{ .eax, number } }} ++ end), &(head ++ [_]Test.Line{.dead} ++ end));
         if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
     }
 }

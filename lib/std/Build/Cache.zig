@@ -1415,12 +1415,15 @@ pub const Manifest = struct {
             return .{ .metadata_changed = file_off };
         }
 
+        // Hashing below overwrites the digest from the manifest.
+        const prev_digest: BinDigest = disk_file.digest;
+
         if (input_path.contents.get(m.all_input_content.items)) |file_or_dir_contents| {
             var hasher = hasher_init;
             hasher.update(file_or_dir_contents);
             hasher.final(&disk_file.digest);
 
-            if (mem.eql(u8, &disk_file.digest, &input_file.digest)) return .hit;
+            if (mem.eql(u8, &disk_file.digest, &prev_digest)) return .hit;
             return .{ .contents_changed = file_off };
         }
 
@@ -1471,7 +1474,7 @@ pub const Manifest = struct {
                 .populated => unreachable,
             };
 
-            if (mem.eql(u8, &disk_file.digest, &input_file.digest)) return .hit;
+            if (mem.eql(u8, &disk_file.digest, &prev_digest)) return .hit;
             return .{ .contents_changed = file_off };
         } else {
             const opened_file = if (input_path.have_handle)
@@ -1525,7 +1528,7 @@ pub const Manifest = struct {
                 .populated => unreachable,
             }
 
-            if (mem.eql(u8, &disk_file.digest, &input_file.digest)) return .hit;
+            if (mem.eql(u8, &disk_file.digest, &prev_digest)) return .hit;
             return .{ .contents_changed = file_off };
         }
     }
@@ -2655,6 +2658,194 @@ test "Manifest with files added after initial hash" {
         }
 
         try testing.expect(!mem.eql(u8, &digest1, &digest3));
+    }
+}
+
+const TestTouchedInputs = struct {
+    tmp: testing.TmpDir,
+    cwd: [:0]const u8,
+    cache: Cache,
+
+    fn init(t: *TestTouchedInputs) !void {
+        const io = testing.io;
+        t.tmp = testing.tmpDir(.{});
+        errdefer t.tmp.cleanup();
+        t.cwd = try std.process.currentPathAlloc(io, testing.allocator);
+        errdefer testing.allocator.free(t.cwd);
+        t.cache = .{
+            .io = io,
+            .gpa = testing.allocator,
+            .manifest_dir = try t.tmp.dir.createDirPathOpen(io, "manifests", .{}),
+            .cwd = t.cwd,
+        };
+        t.cache.addPrefix(.{ .path = null, .handle = Io.Dir.cwd() });
+        t.cache.addPrefix(.{ .path = testing.TmpDir.parent_dir_path, .handle = t.tmp.dir });
+    }
+
+    fn deinit(t: *TestTouchedInputs) void {
+        t.cache.manifest_dir.close(testing.io);
+        testing.allocator.free(t.cwd);
+        t.tmp.cleanup();
+    }
+
+    /// Replaces the file with a new one, so that inode and mtime change even if the bytes are the same.
+    fn replaceFile(t: *TestTouchedInputs, sub_path: []const u8, data: []const u8, mtime_s: i96) !void {
+        const io = testing.io;
+        const dir = t.tmp.dir;
+        try dir.writeFile(io, .{ .sub_path = "new", .data = data });
+        // Far enough in the past that the timestamp is reliable.
+        try dir.setTimestamps(io, "new", .{ .modify_timestamp = .{ .new = .fromNanoseconds(mtime_s * std.time.ns_per_s) } });
+        try dir.rename("new", dir, sub_path, io);
+    }
+
+    /// The old directory stays alive under another name until the new one exists, so that the inode is a new one.
+    fn replaceDir(t: *TestTouchedInputs, sub_path: []const u8, entries: []const []const u8) !void {
+        const io = testing.io;
+        const dir = t.tmp.dir;
+        {
+            var new = try dir.createDirPathOpen(io, "new", .{});
+            defer new.close(io);
+            for (entries) |name| try new.writeFile(io, .{ .sub_path = name, .data = "" });
+        }
+        dir.rename(sub_path, dir, "old", io) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |e| return e,
+        };
+        try dir.rename("new", dir, sub_path, io);
+        try dir.deleteTree(io, "old");
+    }
+
+    const Result = struct { tag: std.meta.Tag(Manifest.CheckResult), digest: HexDigest };
+
+    fn check(t: *TestTouchedInputs, sub_paths: []const []const u8, options: Manifest.AddInputPathOptions) !Result {
+        const io = testing.io;
+        const gpa = testing.allocator;
+        var man = t.cache.obtain();
+        defer man.deinit();
+        man.hash.add(options.request_contents);
+        for (sub_paths) |sub_path| _ = try man.addInputPath(.{
+            .root_dir = t.cache.prefixes()[1],
+            .sub_path = sub_path,
+        }, options);
+
+        var diag: Manifest.CheckDiagnostic = undefined;
+        const tag: std.meta.Tag(Manifest.CheckResult) = try man.check(&diag, .none);
+        if (tag == .hit) return .{ .tag = tag, .digest = man.hitDigestHex() };
+
+        if (options.request_contents) for (sub_paths, 0..) |sub_path, i| {
+            const expected = try t.tmp.dir.readFileAlloc(io, sub_path, gpa, .unlimited);
+            defer gpa.free(expected);
+            const index: Manifest.InputPath.Index = @fromBackingInt(@intCast(i));
+            try testing.expectEqualStrings(expected, index.contents(&man));
+        };
+        const digest = man.missDigestHex();
+        try man.finalize();
+        return .{ .tag = tag, .digest = digest };
+    }
+
+    /// The digest for the same inputs without any previous manifest.
+    fn freshDigest(t: *TestTouchedInputs, sub_paths: []const []const u8, options: Manifest.AddInputPathOptions) !HexDigest {
+        const io = testing.io;
+        const manifest_dir = t.cache.manifest_dir;
+        defer t.cache.manifest_dir = manifest_dir;
+        t.cache.manifest_dir = try t.tmp.dir.createDirPathOpen(io, "fresh", .{});
+        defer {
+            t.cache.manifest_dir.close(io);
+            t.tmp.dir.deleteTree(io, "fresh") catch {};
+        }
+        const result = try t.check(sub_paths, options);
+        try testing.expectEqual(.incomplete_manifest, result.tag);
+        return result.digest;
+    }
+};
+
+test "input file with new inode and mtime but same contents is a hit" {
+    var t: TestTouchedInputs = undefined;
+    try t.init();
+    defer t.deinit();
+
+    for ([_]Manifest.AddInputPathOptions{ .{}, .{ .request_contents = true } }) |options| {
+        try t.replaceFile("a", "same bytes", 1_000_000);
+        const first = try t.check(&.{"a"}, options);
+
+        try t.replaceFile("a", "same bytes", 2_000_000);
+        // The manifest is not written upon a hit, so the second check has to hash the file again.
+        for (0..2) |_| {
+            const touched = try t.check(&.{"a"}, options);
+            try testing.expectEqual(.hit, touched.tag);
+            try testing.expectEqual(first.digest, touched.digest);
+        }
+
+        try t.replaceFile("a", "SAME BYTES", 3_000_000);
+        const changed = try t.check(&.{"a"}, options);
+        try testing.expectEqual(.contents_changed, changed.tag);
+        try testing.expectEqual(try t.freshDigest(&.{"a"}, options), changed.digest);
+        try testing.expect(!mem.eql(u8, &first.digest, &changed.digest));
+    }
+}
+
+test "input directory with new inode and mtime but same entries is a hit" {
+    var t: TestTouchedInputs = undefined;
+    try t.init();
+    defer t.deinit();
+    const options: Manifest.AddInputPathOptions = .{ .handle = .{ .dir = null } };
+
+    try t.replaceDir("d", &.{ "x", "y" });
+    const first = try t.check(&.{"d"}, options);
+
+    try t.replaceDir("d", &.{ "y", "x" });
+    const touched = try t.check(&.{"d"}, options);
+    try testing.expectEqual(.hit, touched.tag);
+    try testing.expectEqual(first.digest, touched.digest);
+
+    try t.replaceDir("d", &.{ "x", "z" });
+    const changed = try t.check(&.{"d"}, options);
+    try testing.expectEqual(.contents_changed, changed.tag);
+    try testing.expectEqual(try t.freshDigest(&.{"d"}, options), changed.digest);
+}
+
+test "input file with same contents followed by a changed one is a miss" {
+    var t: TestTouchedInputs = undefined;
+    try t.init();
+    defer t.deinit();
+    const paths: []const []const u8 = &.{ "a", "b", "c" };
+
+    for ([_]Manifest.AddInputPathOptions{ .{}, .{ .request_contents = true } }) |options| {
+        for (paths) |path| try t.replaceFile(path, "one", 1_000_000);
+        const first = try t.check(paths, options);
+
+        try t.replaceFile("a", "one", 2_000_000);
+        try t.replaceFile("b", "two", 2_000_000);
+        const changed = try t.check(paths, options);
+        try testing.expectEqual(.contents_changed, changed.tag);
+        try testing.expectEqual(try t.freshDigest(paths, options), changed.digest);
+        try testing.expect(!mem.eql(u8, &first.digest, &changed.digest));
+
+        const again = try t.check(paths, options);
+        try testing.expectEqual(.hit, again.tag);
+        try testing.expectEqual(changed.digest, again.digest);
+    }
+}
+
+test "input contents that are already loaded are compared with the manifest" {
+    var t: TestTouchedInputs = undefined;
+    try t.init();
+    defer t.deinit();
+
+    try t.replaceFile("a", "one", 1_000_000);
+    _ = try t.check(&.{"a"}, .{});
+
+    // This is the state after a miss with the shared lock, when the check is repeated with the exclusive lock.
+    for ([_][]const u8{ "one", "two" }, [_]std.meta.Tag(Manifest.CheckResult){ .hit, .contents_changed }) |bytes, expected| {
+        try t.replaceFile("a", bytes, 2_000_000);
+        var man = t.cache.obtain();
+        defer man.deinit();
+        man.hash.add(false);
+        _ = try man.addInputPath(.{ .root_dir = t.cache.prefixes()[1], .sub_path = "a" }, .{});
+        try man.all_input_content.appendSlice(testing.allocator, bytes);
+        man.input_paths.items[0].contents = .populated(.{ .off = 0, .len = @intCast(bytes.len) });
+        var diag: Manifest.CheckDiagnostic = undefined;
+        try testing.expectEqual(expected, std.meta.activeTag(try man.check(&diag, .none)));
     }
 }
 

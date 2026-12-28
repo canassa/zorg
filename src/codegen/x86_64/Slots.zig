@@ -711,8 +711,13 @@ pub fn effectOf(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) Effect
         .mul => return switch (op) {
             .r => if (data.r.fixes == ._ or data.r.fixes == .i_) .first_ax_dx else .unknown,
             .m => if (data.x.fixes == ._ or data.x.fixes == .i_) .first_ax_dx else .unknown,
-            // `mulx` writes two registers, but has three operands.
             .rr, .rm, .rri_s, .rri_u, .rmi_s, .rmi_u => .first,
+            .rmi => if (data.rix.fixes == .i_ or data.rix.fixes == .pcl_qdq) .first else .unknown,
+            // `mulx` writes two registers, but has three operands like the ones of AVX.
+            .rrr => if (isAvxMul(data.rrr.fixes)) .first else .unknown,
+            .rrm => if (isAvxMul(data.rrx.fixes)) .first else .unknown,
+            .rrri => if (data.rrri.fixes == .vpcl_qdq) .first else .unknown,
+            .rrmi => if (data.rrix.fixes == .vpcl_qdq) .first else .unknown,
             else => .unknown,
         },
         .div => return switch (op) {
@@ -744,10 +749,18 @@ pub fn effectOf(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) Effect
         .unpcklwd, .unpckhqdq, .unpcklqdq, .extr, .insr, .extract, .insert, .blend, .blendv, .broadcast, .permil, .perm,
         .perm2, .cmpeq, .cmpgt, .mull, .mulh, .sll, .srl, .sra, .sllv, .srlv, .srav, .fmadd132, .fmadd213, .fmadd231,
         .cvtsi2, .cvtss2si, .cvtsd2si, .cvttss2si, .cvttsd2si, .cvtss2, .cvtsd2, .cvtdq2, .cvtps2, .cvtpd2,
-        .cvttps2dq, .cvttpd2dq, .cvtps2dq, .cvtpd2dq,
+        .cvttps2dq, .cvttpd2dq, .cvtps2dq, .cvtpd2dq, .cvtph2, .cvtps2ph, .movh, .movl,
         // zig fmt: on
         => .first,
         else => .unknown,
+    };
+}
+
+/// Whether a `mul` with these fixes writes only its first operand, if it has three.
+fn isAvxMul(fixes: Mir.Inst.Fixes) bool {
+    return switch (fixes) {
+        .v_ss, .v_sd, .v_ps, .v_pd, .vp_dq, .vp_udq => true,
+        else => false,
     };
 }
 

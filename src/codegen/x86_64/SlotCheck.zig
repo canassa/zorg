@@ -1096,7 +1096,7 @@ pub fn kindOf(inst: Instruction) Kind {
     } else inst.ops.len;
     switch (inst.encoding.mnemonic) {
         .call => return .call,
-        .cmp, .@"test", .bt, .ucomiss, .ucomisd, .vucomiss, .vucomisd, .comiss, .comisd, .vcomiss, .vcomisd, .ptest, .vptest => return .reads,
+        .cmp, .@"test", .bt, .ucomiss, .ucomisd, .vucomiss, .vucomisd, .comiss, .comisd, .vcomiss, .vcomisd, .ptest, .vptest, .vtestps, .vtestpd => return .reads,
         .push => return .reads,
         .pop => return .writes_first,
         // Their source is a vector register or memory.
@@ -1114,7 +1114,7 @@ pub fn kindOf(inst: Instruction) Kind {
         .mov,   .movzx, .movsx, .movsxd, .lea,   .add,   .adc,    .sub,  .sbb,   .@"and", .@"or", .xor,    .not,  .neg,  .inc,  .dec,
         .shl,   .shr,   .sal,   .sar,    .rol,   .ror,   .rcl,    .rcr,  .shld,  .shrd,   .shlx,  .shrx,   .sarx, .rorx, .bsf,  .bsr,
         .bswap, .btc,   .btr,   .bts,    .lzcnt, .tzcnt, .popcnt, .andn, .bextr, .blsi,   .blsr,  .blsmsk, .bzhi, .pdep, .pext, .movd,
-        .movq,  .vmovd, .vmovq, .movbe,
+        .movq,  .vmovd, .vmovq, .movbe,  .adcx,  .adox,
     };
     if (std.mem.findScalar(Instruction.Mnemonic, &exact, inst.encoding.mnemonic) != null) return .writes_first;
     if (std.mem.startsWith(u8, name, "cmov") or std.mem.startsWith(u8, name, "set")) return .writes_first;
@@ -1531,7 +1531,7 @@ pub fn flagsOf(inst: Instruction) Flags {
         .mov, .movzx, .movsx, .movsxd, .lea, .not, .bswap, .push, .pop, .jmp, .nop => .{ .reads = false, .writes = .none },
         .add, .sub, .cmp, .@"test", .@"and", .@"or", .xor, .neg, .ucomiss, .ucomisd, .vucomiss, .vucomisd => .{ .reads = false, .writes = .all },
         .adc, .sbb => .{ .reads = true, .writes = .all },
-        .rcl, .rcr => .{ .reads = true, .writes = .some },
+        .rcl, .rcr, .adcx, .adox => .{ .reads = true, .writes = .some },
         .call, .ret => .{ .reads = false, .writes = .all },
         else => if (std.mem.startsWith(u8, name, "cmov") or std.mem.startsWith(u8, name, "set") or name[0] == 'j')
             .{ .reads = true, .writes = .none }
@@ -1958,6 +1958,14 @@ pub const Test = struct {
         multiply: bits.Memory,
         vector_store: struct { Mir.Inst.Tag, Mir.Inst.Fixes, bits.Memory, Register },
         vector_two: struct { Mir.Inst.Tag, Mir.Inst.Fixes, Register, Register },
+        vector_three: struct { Mir.Inst.Tag, Mir.Inst.Fixes, Register, Register, Register },
+        vector_three_load: struct { Mir.Inst.Tag, Mir.Inst.Fixes, Register, Register, bits.Memory },
+        /// Multiplies polynomials.
+        vector_product_load: struct { Register, Register, bits.Memory },
+        /// Stores two or four `f32` as `f16`.
+        store_halves: struct { bits.Memory, Register },
+        /// Multiplies the memory with a number.
+        multiply_number: struct { Register, bits.Memory, u8 },
         /// Copies one number of the second register, and clears those in the mask.
         insert: struct { Register, Register, u8 },
         move: struct { Register, Register },
@@ -2023,6 +2031,11 @@ pub const Test = struct {
             .multiply => |mem| .{ .tag = .mul, .ops = .m, .data = .{ .x = .{ .payload = try code.add(mem) } } },
             .vector_store => |x| .{ .tag = x[0], .ops = .mr, .data = .{ .rx = .{ .fixes = x[1], .r1 = x[3], .payload = try code.add(x[2]) } } },
             .vector_two => |x| .{ .tag = x[0], .ops = .rr, .data = .{ .rr = .{ .fixes = x[1], .r1 = x[2], .r2 = x[3] } } },
+            .vector_three => |x| .{ .tag = x[0], .ops = .rrr, .data = .{ .rrr = .{ .fixes = x[1], .r1 = x[2], .r2 = x[3], .r3 = x[4] } } },
+            .vector_three_load => |x| .{ .tag = x[0], .ops = .rrm, .data = .{ .rrx = .{ .fixes = x[1], .r1 = x[2], .r2 = x[3], .payload = try code.add(x[4]) } } },
+            .vector_product_load => |x| .{ .tag = .mul, .ops = .rrmi, .data = .{ .rrix = .{ .fixes = .vpcl_qdq, .r1 = x[0], .r2 = x[1], .i = 1, .payload = try code.add(x[2]) } } },
+            .store_halves => |x| .{ .tag = .cvtps2ph, .ops = .mri, .data = .{ .rix = .{ .fixes = .v_, .r1 = x[1], .i = 0, .payload = try code.add(x[0]) } } },
+            .multiply_number => |x| .{ .tag = .mul, .ops = .rmi, .data = .{ .rix = .{ .fixes = .i_, .r1 = x[0], .i = x[2], .payload = try code.add(x[1]) } } },
             .insert => |x| .{ .tag = .insert, .ops = .rri_u, .data = .{ .rri = .{ .fixes = ._ps, .r1 = x[0], .r2 = x[1], .i = x[2] } } },
             .move => |x| .{ .tag = .mov, .ops = .rr, .data = .{ .rr = .{ .r1 = x[0], .r2 = x[1] } } },
             .number => |x| .{ .tag = x[0], .ops = .ri_u, .data = .{ .ri = .{ .r1 = x[1], .i = x[2] } } },
@@ -2353,6 +2366,133 @@ test "the passes remove a load from a constant if nothing reads it" {
         try Slots.runVerified(Test.gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = &.{}, .ret = DeadMoves.bitOf(.rax), .cc = .auto, .symbols = .absolute }, null, &encoder.test_target);
         try std.testing.expectEqual(is_removed, insts.items(.ops)[index] == .pseudo_dead_none);
     }
+}
+
+/// All combinations of operands that the encoder accepts, with the forms of MIR for them.
+const Forms = struct {
+    const regs = [_]Register{ .xmm0, .xmm1, .ymm1, .mm1, .cl, .cx, .ecx, .rcx, .al, .ax, .eax, .rax, .ds, .cr0, .dr0 };
+    /// Only vector instructions have more than three operands.
+    const vectors_len = 4;
+    const sizes = [_]bits.Memory.Size{ .byte, .word, .dword, .qword, .xword, .yword, .none };
+    const Kind = enum { r, m, i };
+    const all = [_]struct { Mir.Inst.Ops, []const Forms.Kind }{
+        .{ .none, &.{} },
+        .{ .r, &.{.r} },
+        .{ .rr, &.{ .r, .r } },
+        .{ .rrr, &.{ .r, .r, .r } },
+        .{ .rrrr, &.{ .r, .r, .r, .r } },
+        .{ .rrri, &.{ .r, .r, .r, .i } },
+        .{ .rri_u, &.{ .r, .r, .i } },
+        .{ .ri_u, &.{ .r, .i } },
+        .{ .rm, &.{ .r, .m } },
+        .{ .rmi, &.{ .r, .m, .i } },
+        .{ .rmi_u, &.{ .r, .m, .i } },
+        .{ .rmr, &.{ .r, .m, .r } },
+        .{ .rrm, &.{ .r, .r, .m } },
+        .{ .rrmr, &.{ .r, .r, .m, .r } },
+        .{ .rrmi, &.{ .r, .r, .m, .i } },
+        .{ .m, &.{.m} },
+        .{ .mi_u, &.{ .m, .i } },
+        .{ .mr, &.{ .m, .r } },
+        .{ .mrr, &.{ .m, .r, .r } },
+        .{ .mri, &.{ .m, .r, .i } },
+    };
+
+    /// `r` has the register of each operand that is one.
+    fn dataOf(op: Mir.Inst.Ops, fixes: Mir.Inst.Fixes, r: [4]Register) Mir.Inst.Data {
+        return switch (op) {
+            .none => .{ .none = .{ .fixes = fixes } },
+            .r => .{ .r = .{ .fixes = fixes, .r1 = r[0] } },
+            .rr => .{ .rr = .{ .fixes = fixes, .r1 = r[0], .r2 = r[1] } },
+            .rrr => .{ .rrr = .{ .fixes = fixes, .r1 = r[0], .r2 = r[1], .r3 = r[2] } },
+            .rrrr => .{ .rrrr = .{ .fixes = fixes, .r1 = r[0], .r2 = r[1], .r3 = r[2], .r4 = r[3] } },
+            .rrri => .{ .rrri = .{ .fixes = fixes, .r1 = r[0], .r2 = r[1], .r3 = r[2], .i = 1 } },
+            .rri_u => .{ .rri = .{ .fixes = fixes, .r1 = r[0], .r2 = r[1], .i = 1 } },
+            .ri_u => .{ .ri = .{ .fixes = fixes, .r1 = r[0], .i = 1 } },
+            .rm, .rmi_u => .{ .rx = .{ .fixes = fixes, .r1 = r[0], .payload = 0 } },
+            .mr => .{ .rx = .{ .fixes = fixes, .r1 = r[1], .payload = 0 } },
+            .rmi => .{ .rix = .{ .fixes = fixes, .r1 = r[0], .i = 1, .payload = 0 } },
+            .mri => .{ .rix = .{ .fixes = fixes, .r1 = r[1], .i = 1, .payload = 0 } },
+            .rmr => .{ .rrx = .{ .fixes = fixes, .r1 = r[0], .r2 = r[2], .payload = 0 } },
+            .rrm => .{ .rrx = .{ .fixes = fixes, .r1 = r[0], .r2 = r[1], .payload = 0 } },
+            .mrr => .{ .rrx = .{ .fixes = fixes, .r1 = r[1], .r2 = r[2], .payload = 0 } },
+            .rrmr => .{ .rrrx = .{ .fixes = fixes, .r1 = r[0], .r2 = r[1], .r3 = r[3], .payload = 0 } },
+            .rrmi => .{ .rrix = .{ .fixes = fixes, .r1 = r[0], .r2 = r[1], .i = 1, .payload = 0 } },
+            .m, .mi_u => .{ .x = .{ .fixes = fixes, .payload = 0 } },
+            else => unreachable,
+        };
+    }
+};
+
+test "what the passes know about each instruction" {
+    var target = encoder.test_target;
+    for (std.Target.x86.all_features, 0..) |_, i| target.cpu.features.addFeature(@intCast(i));
+    var count: usize = 0;
+    for (std.enums.values(Mir.Inst.Tag)) |tag| {
+        // An instruction that the passes know in some forms and not in others is probably an oversight.
+        var is_known = false;
+        var unknown: ?Instruction = null;
+        for (std.enums.values(Mir.Inst.Fixes)) |fixes| {
+            const mnemonic = Lower.mnemonicOf(fixes, tag) orelse continue;
+            // Those of the x87 only have registers of their own.
+            if (@tagName(mnemonic)[0] == 'f') continue;
+            const prefix: Instruction.Prefix = if (std.mem.findScalar(u8, @tagName(fixes), ' ')) |space|
+                std.meta.stringToEnum(Instruction.Prefix, @tagName(fixes)[0..space]).?
+            else
+                .none;
+            for (Forms.all) |form| {
+                const op, const kinds = form;
+                // Only string instructions can be repeated.
+                if (prefix != .none and prefix != .lock and op != .none) continue;
+                var choice: [4]usize = @splat(0);
+                next: while (true) {
+                    var ops: [4]Operand = @splat(.none);
+                    var regs: [4]Register = @splat(.none);
+                    for (kinds, choice[0..kinds.len], 0..) |kind, c, i| switch (kind) {
+                        .r => {
+                            regs[i] = Forms.regs[c];
+                            ops[i] = .{ .reg = regs[i] };
+                        },
+                        .m => ops[i] = .{ .mem = .initSib(Forms.sizes[c], .{ .base = .{ .reg = .rbx } }) },
+                        .i => ops[i] = .{ .imm = .u(1) },
+                    };
+                    if (Instruction.new(prefix, mnemonic, ops[0..kinds.len], &target)) |inst| {
+                        count += 1;
+                        const kind = kindOf(inst);
+                        const effect = Slots.effectOf(tag, op, Forms.dataOf(op, fixes, regs));
+                        errdefer std.debug.print("{t} {t} {t}: {t}, but {t}\n", .{ fixes, tag, op, effect, kind });
+                        try std.testing.expect(switch (effect) {
+                            .none => kind == .nothing or kind == .reads,
+                            .first => kind == .nothing or kind == .reads or kind == .writes_first,
+                            .first_ax_dx => kind != .call and kind != .anything,
+                            .both => false,
+                            // `DeadMoves` has a list of what each call writes.
+                            .call => kind == .call or mnemonic == .syscall,
+                            // Nothing gets behind it.
+                            .end, .unknown => true,
+                        });
+                        if (effect == .first or effect == .first_ax_dx) is_known = true;
+                        if (effect == .unknown and kind == .writes_first and prefix == .none) unknown = inst;
+                    } else |_| {}
+                    for (kinds, choice[0..kinds.len]) |kind, *c| {
+                        c.* += 1;
+                        if (c.* < @as(usize, switch (kind) {
+                            .r => if (kinds.len > 3) Forms.vectors_len else Forms.regs.len,
+                            .m => Forms.sizes.len,
+                            .i => 1,
+                        })) continue :next;
+                        c.* = 0;
+                    }
+                    break;
+                }
+            }
+        }
+        if (is_known) if (unknown) |inst| {
+            std.debug.print("{t}: {f} is not known\n", .{ tag, inst });
+            return error.TestUnexpectedResult;
+        };
+    }
+    try std.testing.expect(count > 5000);
 }
 
 test "a call that is not in the list" {

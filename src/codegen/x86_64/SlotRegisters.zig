@@ -1051,6 +1051,18 @@ test "slots move to free registers" {
         .{ "4 bytes of a float with AVX", 0, all_avx, &.{ .{ .vector_store = .{ .mov, .v_ss, single, .xmm1 } }, .{ .load_fixed = .{ .mov, .v_ss, .xmm0, single } }, .ret } },
         // It would be in xmm0 otherwise, which the caller reads.
         .{ "with a value in another vector register", 0, sse2, &.{ .{ .vector_store = .{ .mova, ._ps, whole, .xmm1 } }, .{ .vector_two = .{ .mova, ._ps, .xmm1, .xmm2 } }, .{ .load_fixed = .{ .mova, ._ps, .xmm1, whole } }, .ret } },
+        // All of these write only their first operand, so the slot can be in a register that they do not name.
+        .{ "two floats around multiplications with AVX", 0, all_avx, &.{ .{ .vector_store = .{ .mov, .v_ss, single, .xmm1 } }, .{ .vector_three = .{ .mul, .v_ss, .xmm1, .xmm0, .xmm2 } }, .{ .vector_three = .{ .mul, .v_sd, .xmm1, .xmm1, .xmm2 } }, .{ .vector_three = .{ .mul, .v_ps, .xmm0, .xmm1, .xmm2 } }, .{ .vector_three_load = .{ .add, .v_ss, .xmm0, .xmm0, single } }, .ret } },
+        .{ "a slot that a multiplication with AVX reads", 0, all_avx, &.{ .{ .vector_store = .{ .mov, .v_ss, single, .xmm1 } }, .{ .vector_three = .{ .add, .v_ss, .xmm1, .xmm0, .xmm2 } }, .{ .vector_three_load = .{ .mul, .v_ss, .xmm0, .xmm1, single } }, .ret } },
+        // The slot can be in xmm0 until then, and the result does not depend on it.
+        .{ "a product of integers in the register of the slot", 0, all_avx, &.{ .{ .vector_store = .{ .mova, .v_ps, whole, .xmm1 } }, .{ .vector_two = .{ .mova, .v_ps, .xmm1, .xmm2 } }, .{ .vector_three_load = .{ .add, .v_ps, .xmm1, .xmm1, whole } }, .{ .vector_three = .{ .mul, .vp_udq, .xmm0, .xmm1, .xmm2 } }, .{ .vector_two = .{ .mova, .v_ps, .xmm0, .xmm0 } }, .ret } },
+        .{ "a product of polynomials with a slot", 2, all_avx, &.{ .{ .vector_store = .{ .mova, .v_ps, whole, .xmm1 } }, .{ .vector_product_load = .{ .xmm0, .xmm1, whole } }, .ret } },
+        // The other half of xmm0 stays as it was, so the slot can not be there before.
+        .{ "a load of half a register behind it", 1, all_avx, &.{ .{ .vector_store = .{ .mova, .v_ps, whole, .xmm1 } }, .{ .vector_two = .{ .mova, .v_ps, .xmm1, .xmm2 } }, .{ .load_fixed = .{ .mova, .v_ps, .xmm1, whole } }, .{ .load_fixed = .{ .movh, ._ps, .xmm0, Test.qword(.{ .frame = Test.other_slot }, 0) } }, .ret } },
+        // It writes 8 bytes of the slot, and only a load can find them.
+        .{ "a store of halves", 3, all_avx, &.{ store, .{ .store_halves = .{ cell, .xmm1 } }, load, sum, .ret } },
+        .{ "a store of halves next to it", 2, all_avx, &.{ store, .{ .store_halves = .{ Test.qword(.{ .frame = Test.slot }, 8), .xmm1 } }, load, .{ .add_load = .{ .rax, Test.qword(.{ .frame = Test.slot }, 8) } }, .ret } },
+        .{ "a product with a number", 1, sse2, &.{ store, .{ .multiply_number = .{ .rsi, Test.qword(.{ .frame = Test.other_slot }, 0), 5 } }, change, .{ .two = .{ .add, .rdi, .rsi } }, load, sum, .ret } },
         .{ "a vector over a call", 2, sse2, &.{ .{ .vector_store = .{ .mova, ._ps, whole, .xmm1 } }, .call, .{ .load_fixed = .{ .mova, ._ps, .xmm0, whole } }, .ret } },
     }) |case| {
         const name, const left, const target, const lines = case;

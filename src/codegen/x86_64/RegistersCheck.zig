@@ -745,7 +745,7 @@ fn overwritesFirst(inst: Instruction) bool {
         .movss, .movsd, .vmovss, .vmovsd => inst.ops[1] == .mem,
         // With AVX, their operands name everything that they read.
         .vaddss, .vaddsd, .vaddps, .vaddpd, .vsubss, .vsubsd, .vsubps, .vsubpd => true,
-        .vmulss, .vmulsd, .vmulps, .vmulpd, .vdivss, .vdivsd, .vdivps, .vdivpd => true,
+        .vmulss, .vmulsd, .vmulps, .vmulpd, .vpmuldq, .vpmuludq, .vdivss, .vdivsd, .vdivps, .vdivpd => true,
         .vsqrtss, .vsqrtsd, .vsqrtps, .vsqrtpd => true,
         .vmaxss, .vmaxsd, .vmaxps, .vmaxpd, .vminss, .vminsd, .vminps, .vminpd => true,
         .vxorps, .vxorpd, .vpxor, .vandps, .vandpd, .vpand, .vorps, .vorpd, .vpor, .vandnps, .vandnpd, .vpandn => true,

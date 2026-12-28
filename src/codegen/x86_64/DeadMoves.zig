@@ -513,6 +513,7 @@ pub fn add(dead: *DeadMoves, index: Mir.Inst.Index, effect: Slots.Effect) void {
         .mul => switch (op) {
             .rri_s, .rri_u => data.rri.fixes == .i_,
             .rmi_s, .rmi_u => data.rx.fixes == .i_,
+            .rmi => data.rix.fixes == .i_,
             else => false,
         },
         else => false,

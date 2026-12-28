@@ -66,7 +66,7 @@ result_duration_ns: ?u64 = null,
 /// 0 means unavailable or not reported.
 result_peak_rss: usize = 0,
 /// If the step is failed and this field is populated, this is the command which failed.
-/// This field may be populated even if the step succeeded.
+/// Cleared by `make` if the step succeeds.
 /// Memory owned by `Maker.gpa`.
 result_failed_command: ?[]const u8 = null,
 test_results: TestResults = .{},
@@ -299,6 +299,9 @@ pub fn make(
     if (!s.test_results.isSuccess()) {
         return error.MakeFailed;
     }
+
+    // Some steps set the command before they know whether it fails.
+    s.clearFailedCommand(maker.gpa);
 
     const max_rss = conf_step.max_rss.toBytes();
     if (max_rss != 0 and s.result_peak_rss > max_rss) {

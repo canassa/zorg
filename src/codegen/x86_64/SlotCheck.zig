@@ -1931,6 +1931,7 @@ pub const Test = struct {
         scan: struct { Register, Register },
         add_load: struct { Register, bits.Memory },
         set: Register,
+        set_store: bits.Memory,
         /// Makes an integer from the `f32` in memory.
         convert: struct { Register, bits.Memory },
         push: Register,
@@ -1981,6 +1982,7 @@ pub const Test = struct {
             .scan => |x| .{ .tag = .bs, .ops = .rr, .data = .{ .rr = .{ .fixes = ._r, .r1 = x[0], .r2 = x[1] } } },
             .add_load => |x| .{ .tag = .add, .ops = .rm, .data = .{ .rx = .{ .r1 = x[0], .payload = try code.add(x[1]) } } },
             .set => |reg| .{ .tag = .set, .ops = .r, .data = .{ .r = .{ .fixes = ._z, .r1 = reg } } },
+            .set_store => |mem| .{ .tag = .set, .ops = .m, .data = .{ .x = .{ .fixes = ._z, .payload = try code.add(mem) } } },
             .convert => |x| .{ .tag = .cvttss2si, .ops = .rm, .data = .{ .rx = .{ .r1 = x[0], .payload = try code.add(x[1]) } } },
             .push => |reg| .{ .tag = .push, .ops = .r, .data = .{ .r = .{ .r1 = reg } } },
             .pop => |reg| .{ .tag = .pop, .ops = .r, .data = .{ .r = .{ .r1 = reg } } },

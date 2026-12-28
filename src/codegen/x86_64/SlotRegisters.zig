@@ -543,7 +543,12 @@ pub fn apply(pass: *SlotRegisters, dead: *DeadMoves, saved: u16, target: Target)
     slots.accesses.shrinkRetainingCapacity(len);
     for (pass.labels, pass.infos) |known, *info| {
         var it: Bits = .{ .mask = known.cells & moved };
-        while (it.next()) |id| info.live = info.live.merge(.whole(DeadMoves.bitOf(cells[id].reg)));
+        while (it.next()) |id| {
+            const cell = &cells[id];
+            if (!cell.general) continue;
+            // Not more than that. A write does not have to change the bytes above, and they would be needed before it.
+            info.live = info.live.merge(.of(cell.reg.toBitSize(8 * @as(u64, cell.max_read))));
+        }
     }
     return true;
 }
@@ -928,6 +933,33 @@ test "slots move to free registers" {
         errdefer std.debug.print("{s}\n", .{name});
         try std.testing.expectEqual(left, try accessesAfterPass(lines, target));
     }
+}
+
+test "a label needs only the bytes that something reads of a slot" {
+    const gpa = std.testing.allocator;
+    const low = Test.at(.{ .frame = Test.slot }, 0, .byte);
+    const lines = [_]Test.Line{
+        .{ .number = .{ .mov, .eax, 0 } },
+        // The slot gets ecx. `sete` leaves the bytes above as they were, but nothing reads them.
+        .{ .number = .{ .mov, .ecx, 7 } },
+        .{ .number = .{ .cmp, .edi, 7 } },
+        .{ .set_store = low },
+        .{ .load_extended = .{ .movzx, .edx, low } },
+        .{ .two = .{ .add, .rax, .rdx } },
+        .{ .number = .{ .sub, .esi, 1 } },
+        .{ .jump = .{ ._nz, 4 } },
+        .ret,
+    };
+    var code: Test = try .init(&lines);
+    defer code.deinit();
+    const sizes: [bits.FrameIndex.named_count + 2]u31 = @splat(64);
+    const insts = code.insts.slice();
+    const sse2: Target = .{ .has_avx = false, .has_insertps = false, .has_sse2 = true };
+    const interface: DeadMoves.Interface = .{ .calls = &.{}, .ret = DeadMoves.bitOf(.rax), .cc = .auto };
+    try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, interface, sse2, &@import("encoder.zig").test_target);
+    try std.testing.expectEqual(.r, insts.items(.ops)[3]);
+    try std.testing.expectEqual(.cl, insts.items(.data)[3].r.r1);
+    try std.testing.expectEqual(.pseudo_dead_none, insts.items(.ops)[1]);
 }
 
 test "every CPU that has an instruction has the one with a register too" {

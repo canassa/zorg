@@ -46,6 +46,8 @@ pub const Interface = struct {
     symbols: Addresses.Symbols = .none,
 };
 
+/// Every call has to be in the list of these, no matter how it was generated. The passes only know from here what a
+/// call reads and writes. `Slots` does nothing in a function where one is missing.
 pub const Call = struct {
     inst: Mir.Inst.Index,
     /// The general purpose registers with arguments, by `Slots.gpId`.
@@ -173,9 +175,19 @@ pub fn init(slots: *const Slots, table: []const Mir.Inst.Index, interface: Inter
     };
     for (abi.getCalleePreservedRegs(interface.cc)) |reg| dead.returned |= bitOf(reg);
     @memset(infos, .{});
-    for (interface.calls) |call| infos[call.inst].ends = !call.returns;
+    for (interface.calls) |call| {
+        infos[call.inst].ends = !call.returns;
+        infos[call.inst].effect = .call;
+    }
     infos[dead.tags.len].live = .all;
     return dead;
+}
+
+/// Returns the first call that is not in the list, before `add` runs for it.
+pub fn unknownCall(dead: *const DeadMoves) ?Mir.Inst.Index {
+    return for (dead.tags, dead.infos[0..dead.tags.len], 0..) |tag, *info, index| {
+        if (tag == .call and info.effect != .call) break @intCast(index);
+    } else null;
 }
 
 /// `add` ran for all instructions.

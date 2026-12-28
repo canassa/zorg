@@ -177726,7 +177726,10 @@ fn recordCall(cg: *CodeGen, fn_info: InternPool.Key.FuncType, call_info: *const 
     var reads = DeadMoves.bitOf(call_info.err_ret_trace_reg);
     for (arg_locks) |arg_lock| {
         // Something else had locked it, and this does not say which one it is.
-        const lock = arg_lock orelse return;
+        const lock = arg_lock orelse {
+            for (abi.getCallerPreservedRegs(fn_info.cc)) |reg| reads |= DeadMoves.bitOf(reg);
+            continue;
+        };
         reads |= DeadMoves.bitOf(RegisterManager.regAtTrackedIndex(lock.tracked_index));
     }
     // The number of vector registers with variable arguments.
@@ -178031,9 +178034,9 @@ fn genSimplePanic(cg: *CodeGen, panic_id: Zcu.SimplePanicId) !void {
         else => unreachable,
         inline .func, .@"extern" => |func| func.owner_nav,
     } } });
-    // Without this, all registers would be needed for the panic and for the cold path behind it. In Debug, more
-    // values are still in registers when a debugger stops in the panic.
-    if (cg.mod.optimize_mode != .debug) try cg.recordCall(panic_fn_info, &call_info, &.{});
+    try cg.recordCall(panic_fn_info, &call_info, &.{});
+    // More values are still in registers then when a debugger stops in the panic.
+    if (cg.mod.optimize_mode == .debug) cg.mir_calls.items[cg.mir_calls.items.len - 1].reads = std.math.maxInt(u16);
 }
 
 fn airCondBr(self: *CodeGen, inst: Air.Inst.Index) !void {
@@ -193184,6 +193187,8 @@ const Select = struct {
         forward: [3]?Mir.Inst.Index,
     },
     top: u3,
+    /// What the calls in the body read and write, see `recordCall`.
+    call_regs: ?struct { reads: u16, writes: u16 } = null,
 
     const Error = InnerError || error{SelectFailed};
 
@@ -193223,6 +193228,12 @@ const Select = struct {
                 },
                 else => |e| return e,
             };
+            if (mir_tag[1] == .call) try s.cg.mir_calls.append(s.cg.gpa, .{
+                .inst = @intCast(s.cg.mir_instructions.len - 1),
+                .reads = s.call_regs.?.reads,
+                .writes = s.call_regs.?.writes,
+                .returns = true,
+            });
         }
         switch (mir_tag[0]) {
             .f_ => switch (mir_tag[1]) {
@@ -195781,6 +195792,7 @@ fn select(
                     .zigcc => .auto,
                 };
                 assert(case.clobbers.eflags);
+                s.call_regs = .{ .reads = 0, .writes = 0 };
                 const err_ret_trace_reg = if (cc == .auto and cg.pt.zcu.comp.config.any_error_tracing) err_ret_trace_reg: {
                     const param_gpr = abi.getCAbiIntParamRegs(.auto);
                     break :err_ret_trace_reg param_gpr[param_gpr.len - 1];
@@ -195788,7 +195800,11 @@ fn select(
                 switch (cc) {
                     else => unreachable,
                     inline .x86_64_sysv, .x86_64_win, .auto => |_, tag| inline for (comptime abi.getCallerPreservedRegs(tag)) |reg| skip: {
+                        // All arguments are in some of these.
+                        s.call_regs.?.reads |= DeadMoves.bitOf(reg);
+                        // This one still has its value after the call.
                         if (reg == err_ret_trace_reg) break :skip;
+                        s.call_regs.?.writes |= DeadMoves.bitOf(reg);
                         const tracked_index = RegisterManager.indexOfKnownRegIntoTracked(reg) orelse break :skip;
                         try cg.register_manager.getRegIndex(tracked_index, null);
                         assert(cg.register_manager.lockRegIndexAssumeUnused(tracked_index).tracked_index == tracked_index);

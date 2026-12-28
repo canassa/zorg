@@ -226,6 +226,36 @@ const Register = bits.Register;
 const Set = DeadMoves.Set;
 const Slots = @import("Slots.zig");
 const std = @import("std");
+const Test = @import("SlotCheck.zig").Test;
+
+test "an address does not move over a call that changes its register" {
+    const gpa = std.testing.allocator;
+    const lines = [_]Test.Line{
+        .{ .push = .r13 },
+        .{ .lea = .{ .r13, Test.qword(.{ .reg = .rdi }, 8) } },
+        .call,
+        .{ .load = .{ .rax, Test.qword(.{ .reg = .r13 }, 8) } },
+        .{ .pop = .r13 },
+        .ret,
+    };
+    // Whether the call changes rdi, which is where its argument is.
+    for ([_]bool{ false, true }) |is_changed| {
+        var code: Test = try .init(&lines);
+        defer code.deinit();
+        const insts = code.insts.slice();
+        const calls = [_]DeadMoves.Call{.{
+            .inst = 2,
+            .reads = Slots.bit(.rdi),
+            .writes = Slots.bit(.rax) | if (is_changed) Slots.bit(.rdi) else 0,
+            .returns = true,
+        }};
+        const sizes: [bits.FrameIndex.named_count]u31 = @splat(64);
+        const interface: DeadMoves.Interface = .{ .calls = &calls, .ret = Slots.bit(.rax), .cc = .auto };
+        try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, interface, null, &@import("encoder.zig").test_target);
+        const mem = Slots.memory(code.extra.items, insts.items(.data)[3].rx.payload);
+        try std.testing.expectEqual(if (is_changed) Register.r13 else .rdi, @as(Register, @fromBackingInt(@intCast(mem.base))));
+    }
+}
 
 test "an address goes into its uses if that does not take many more bytes" {
     const mem = struct {

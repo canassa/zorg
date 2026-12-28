@@ -148,6 +148,7 @@ pub fn runVerified(
     defer arena_state.deinit();
     var stages: Stages = .{ .arena = arena_state.allocator(), .insts = insts, .extra = extra, .table = table };
     const before = try stages.copy();
+    try SlotCheck.checkCalls(before, interface.calls);
     runStages(gpa, ip, insts, extra, table, frame_sizes, interface, registers, &stages) catch |err| switch (err) {
         error.LoopNeedsMore => {
             std.debug.print("stack slot check: a loop needs more registers than its jumps back knew\n", .{});
@@ -238,6 +239,7 @@ fn runStages(
     const infos = try gpa.alloc(DeadMoves.Info, insts.len + 1);
     defer gpa.free(infos);
     var dead: DeadMoves = .init(&slots, table, interface, infos);
+    if (dead.unknownCall() != null) return;
     try slots.reuse(&dead);
     slots.findAccesses();
     if (registers) |target| {

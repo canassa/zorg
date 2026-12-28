@@ -228,8 +228,8 @@ fn walk(check: *RegistersCheck, verify: bool) SlotCheck.Error!bool {
         if (SlotCheck.jumpTarget(tag, op, data)) |label| any = try check.setEdge(.{ .from = index, .to = label }, &state) or any;
         switch (tag) {
             .ret, .ud => is_reachable = false,
-            .call => if (check.code.calls.get(index)) |call| {
-                if (!call.returns) is_reachable = false;
+            .call => if (!check.code.calls.get(index).?.returns) {
+                is_reachable = false;
             },
             .j => if (op != .inst or data.inst.fixes == ._mp) {
                 is_reachable = false;
@@ -349,10 +349,10 @@ fn stepSame(check: *RegistersCheck, index: Index, state: *State, inst: Instructi
     switch (kind) {
         .nothing, .reads => {},
         .call => {
-            const call = check.code.calls.get(index);
+            const call = check.code.calls.get(index).?;
             for (0..16) |i| {
                 const bit = @as(u16, 1) << @intCast(i);
-                if (call == null or call.?.reads & bit != 0) try check.needSame(index, state, @intCast(i), 8, verify);
+                if (call.reads & bit != 0) try check.needSame(index, state, @intCast(i), 8, verify);
                 // Codegen does not say which of these have arguments, but no others can.
                 if (i < 8) try check.needSame(index, state, @intCast(16 + i), whole, verify);
             }

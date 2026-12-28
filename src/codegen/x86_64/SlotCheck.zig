@@ -41,7 +41,7 @@ uses: std.ArrayList(Use) = .empty,
 first_uses: []u32 = &.{},
 /// All loads of each slot.
 reads: std.array_hash_map.Auto(u32, std.ArrayList(Mem)) = .empty,
-/// What codegen knows about the registers of calls.
+/// What codegen knows about the registers of calls. All of them are in here, see `checkCalls`.
 calls: std.array_hash_map.Auto(Index, DeadMoves.Call) = .empty,
 /// A return reads these.
 returned: u16,
@@ -882,8 +882,8 @@ fn walk(check: *SlotCheck, verify: bool) Error!bool {
         if (jumpTarget(tag, op, data)) |label| changed = try check.setEdge(.{ .from = index, .to = label }, state.?) or changed;
         switch (tag) {
             .ret, .ud => state = null,
-            .call => if (check.calls.get(index)) |call| {
-                if (!call.returns) state = null;
+            .call => if (!check.calls.get(index).?.returns) {
+                state = null;
             },
             .j => if (op != .inst or data.inst.fixes == ._mp) {
                 state = null;
@@ -892,6 +892,18 @@ fn walk(check: *SlotCheck, verify: bool) Error!bool {
         }
     }
     return changed;
+}
+
+/// Nothing can be said about code with a call that codegen did not record.
+pub fn checkCalls(mir: Mir, calls: []const DeadMoves.Call) Error!void {
+    for (mir.instructions.items(.tag), 0..) |tag, index| if (tag == .call) {
+        for (calls) |call| {
+            if (call.inst == index) break;
+        } else {
+            print("stack slot check: a call without a list of its registers at MIR instruction {d}\n", .{index});
+            return error.SlotCheckFailed;
+        }
+    };
 }
 
 fn setEdge(check: *SlotCheck, edge: Edge, state: State) Error!bool {
@@ -1290,8 +1302,8 @@ fn step(check: *SlotCheck, index: Index, state: *State, inst: Instruction, symbo
 
 /// Without r12 to r15, which every callee preserves, and the registers of the frame.
 pub fn writtenByCall(check: *const SlotCheck, index: Index) u16 {
-    const call = check.calls.get(index) orelse return 0xfff & ~(DeadMoves.bitOf(.rsp) | DeadMoves.bitOf(.rbp));
-    return call.writes;
+    // Only the new code could have a call where there was none, and then nothing is left of the registers.
+    return if (check.calls.get(index)) |call| call.writes else all_regs;
 }
 
 /// Goes over an instruction in the old and in the new code, with the state in front of it.
@@ -1622,7 +1634,7 @@ fn verifyReads(check: *SlotCheck, index: Index, state: *const State, old: Instru
             .ud2 => 0,
             else => all_regs,
         },
-        .call => if (check.calls.get(index)) |call| call.reads else all_regs,
+        .call => check.calls.get(index).?.reads,
         else => if (mnemonic == .ret) check.returned else 0,
     };
     for (0..16) |id| if (reads & @as(u16, 1) << @intCast(id) != 0) {
@@ -2310,6 +2322,73 @@ test "the passes remove a load from a constant if nothing reads it" {
         } else unreachable;
         try Slots.runVerified(Test.gpa, undefined, insts, code.extra.items, &.{}, &sizes, .{ .calls = &.{}, .ret = DeadMoves.bitOf(.rax), .cc = .auto, .symbols = .absolute }, null, &encoder.test_target);
         try std.testing.expectEqual(is_removed, insts.items(.ops)[index] == .pseudo_dead_none);
+    }
+}
+
+test "a call that is not in the list" {
+    const lines = [_]Test.Line{
+        .{ .move = .{ .r13, .rdi } },
+        .call,
+        .{ .move = .{ .rax, .r13 } },
+        // Nothing reads this one.
+        .{ .number = .{ .mov, .edx, 5 } },
+        .ret,
+    };
+    var code: Test = try .init(&lines);
+    defer code.deinit();
+    const calls = try Test.callsOf(&lines);
+    defer Test.gpa.free(calls);
+    const sizes: [bits.FrameIndex.named_count + 2]u31 = @splat(64);
+    const insts = code.insts.slice();
+    var interface: DeadMoves.Interface = .{ .calls = &.{}, .ret = DeadMoves.bitOf(.rax), .cc = .auto };
+    try std.testing.expectError(error.SlotCheckFailed, Slots.runVerified(Test.gpa, undefined, insts, code.extra.items, &.{}, &sizes, interface, null, &encoder.test_target));
+    // Without the check, the function stays as it is.
+    const old = try insts.toMultiArrayList().clone(Test.gpa);
+    defer @constCast(&old).deinit(Test.gpa);
+    try Slots.run(Test.gpa, undefined, insts, code.extra.items, &.{}, &sizes, interface, null);
+    for (old.items(.tag), insts.items(.tag), old.items(.ops), insts.items(.ops)) |old_tag, tag, old_op, op| {
+        try std.testing.expectEqual(old_tag, tag);
+        try std.testing.expectEqual(old_op, op);
+    }
+    interface.calls = calls;
+    try Slots.runVerified(Test.gpa, undefined, insts, code.extra.items, &.{}, &sizes, interface, null, &encoder.test_target);
+    try std.testing.expectEqual(.pseudo_dead_none, insts.items(.ops)[3]);
+}
+
+test "a value that is still read from an argument register after the call" {
+    // The code in front of a `memmove` once lost the copy that a register kept over the call.
+    const push: Test.Line = .{ .push = .r13 };
+    const pop: Test.Line = .{ .pop = .r13 };
+    const load = Test.qword(.{ .reg = .rdx }, 0);
+    const from: Test.Line = .{ .move = .{ .rsi, .rcx } };
+    const before = [_]Test.Line{
+        push, .{ .load = .{ .rsi, load } }, .{ .move = .{ .r13, .rsi } }, .{ .move = .{ .rdi, .rsi } }, from, .call, .{ .move = .{ .rax, .r13 } }, pop, .ret,
+    };
+    const without_copy = [_]Test.Line{
+        push, .{ .load = .{ .rdi, load } }, .dead, .dead, from, .call, .{ .move = .{ .rax, .rdi } }, pop, .ret,
+    };
+    const with_copy = [_]Test.Line{
+        push, .{ .load = .{ .rdi, load } }, .{ .move = .{ .r13, .rdi } }, .dead, from, .call, .{ .move = .{ .rax, .r13 } }, pop, .ret,
+    };
+    for ([_]struct { []const u8, bool, []const Test.Line, bool }{
+        .{ "the call changes it", true, &without_copy, false },
+        .{ "the call keeps it", false, &without_copy, true },
+        .{ "with the copy", true, &with_copy, true },
+    }) |case| {
+        const name, const changes_rdi, const after, const is_right = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        var old: Test = try .init(&before);
+        defer old.deinit();
+        var new: Test = try .init(after);
+        defer new.deinit();
+        const calls = [_]DeadMoves.Call{.{
+            .inst = 5,
+            .reads = DeadMoves.bitOf(.rdi) | DeadMoves.bitOf(.rsi) | DeadMoves.bitOf(.rdx),
+            .writes = DeadMoves.bitOf(.rax) | DeadMoves.bitOf(.rsi) | if (changes_rdi) DeadMoves.bitOf(.rdi) else 0,
+            .returns = true,
+        }};
+        const result = run(Test.gpa, undefined, &encoder.test_target, .{ .calls = &calls, .ret = DeadMoves.bitOf(.rax), .cc = .auto }, old.mir(&.{}), new.mir(&.{}));
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
     }
 }
 

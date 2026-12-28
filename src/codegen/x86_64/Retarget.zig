@@ -248,3 +248,34 @@ const Mir = @import("Mir.zig");
 const Register = bits.Register;
 const Set = DeadMoves.Set;
 const Slots = @import("Slots.zig");
+const std = @import("std");
+const Test = @import("SlotCheck.zig").Test;
+
+test "a value does not stay in a register that a call changes" {
+    const gpa = std.testing.allocator;
+    const lines = [_]Test.Line{
+        .{ .push = .r13 },
+        .{ .load = .{ .r13, Test.qword(.{ .reg = .rdx }, 0) } },
+        .{ .move = .{ .rdi, .r13 } },
+        .call,
+        .{ .move = .{ .rax, .r13 } },
+        .{ .pop = .r13 },
+        .ret,
+    };
+    // Whether the call changes rdi, which is where its argument is.
+    for ([_]bool{ false, true }) |is_changed| {
+        var code: Test = try .init(&lines);
+        defer code.deinit();
+        const insts = code.insts.slice();
+        const calls = [_]DeadMoves.Call{.{
+            .inst = 3,
+            .reads = Slots.bit(.rdi),
+            .writes = Slots.bit(.rax) | if (is_changed) Slots.bit(.rdi) else 0,
+            .returns = true,
+        }};
+        const sizes: [bits.FrameIndex.named_count]u31 = @splat(64);
+        const interface: DeadMoves.Interface = .{ .calls = &calls, .ret = Slots.bit(.rax), .cc = .auto };
+        try Slots.runVerified(gpa, undefined, insts, code.extra.items, &.{}, &sizes, interface, null, &@import("encoder.zig").test_target);
+        try std.testing.expectEqual(if (is_changed) bits.Register.r13 else .rdi, insts.items(.data)[4].rr.r2);
+    }
+}

@@ -275,7 +275,7 @@ test "an address goes into its uses if that does not take many more bytes" {
         slots.labels = labels[0 .. len + 3];
         var dead: DeadMoves = .init(&slots, &.{}, .{ .calls = &.{}, .ret = Slots.bit(.rdx), .cc = .auto, .symbols = case.symbols }, infos[0 .. len + 3]);
         for (slots.tags, slots.ops, slots.datas, 0..) |t, o, d, i| dead.add(@intCast(i), Slots.effectOf(t, o, d));
-        dead.run(&.{});
+        try dead.run(&.{});
         errdefer std.debug.print("case {d}\n", .{number});
         try std.testing.expectEqual(case.is_folded, tags[0] != .lea);
     }

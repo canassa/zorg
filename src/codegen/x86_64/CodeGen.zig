@@ -1019,14 +1019,25 @@ pub fn generate(
     air: *const Air,
     liveness: *const ?Air.Liveness,
 ) codegen.Error!Mir {
-    return generateInner(bin_file, pt, func_index, air, liveness, true) catch |err| switch (err) {
-        error.RetryWithoutPromotion => generateInner(bin_file, pt, func_index, air, liveness, false) catch |retry_err| switch (retry_err) {
-            error.RetryWithoutPromotion => unreachable,
-            else => |e| e,
+    var passes: Passes = .{};
+    while (true) return generateInner(bin_file, pt, func_index, air, liveness, passes) catch |err| switch (err) {
+        error.RetryWithoutPromotion => {
+            passes.promotion = false;
+            continue;
+        },
+        error.RetryWithoutSlots => {
+            passes.slots = false;
+            continue;
         },
         else => |e| e,
     };
 }
+
+/// What a second try can leave out.
+const Passes = struct {
+    promotion: bool = true,
+    slots: bool = true,
+};
 
 fn generateInner(
     bin_file: *link.File,
@@ -1034,8 +1045,8 @@ fn generateInner(
     func_index: InternPool.Index,
     air: *const Air,
     liveness: *const ?Air.Liveness,
-    promote: bool,
-) (codegen.Error || error{RetryWithoutPromotion})!Mir {
+    passes: Passes,
+) (codegen.Error || error{ RetryWithoutPromotion, RetryWithoutSlots })!Mir {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
@@ -1147,7 +1158,7 @@ fn generateInner(
         );
     }
 
-    if (promote and fn_info.cc != .naked) {
+    if (passes.promotion and fn_info.cc != .naked) {
         try function.promotion.analyze(&function);
         for (function.promotion.locals.values()) |local| function.register_manager.reserveReg(local.reg);
     }
@@ -1178,7 +1189,7 @@ fn generateInner(
         Jumps.simplify(function.mir_instructions.slice(), function.mir_table.items);
     }
 
-    if (zcu.comp.debug_slots != .off and fn_info.cc != .naked and Slots.isSupported(&function.air, zcu)) {
+    if (passes.slots and zcu.comp.debug_slots != .off and fn_info.cc != .naked and Slots.isSupported(&function.air, zcu)) {
         const insts = function.mir_instructions.slice();
         const extra = function.mir_extra.items;
         const table = function.mir_table.items;
@@ -1200,7 +1211,10 @@ fn generateInner(
         if (zcu.comp.debug_slots == .verify) Slots.runVerified(gpa, ip, insts, extra, table, frame_sizes, interface, registers, function.target) catch |err| switch (err) {
             error.SlotCheckFailed => return function.fail("wrong use of a stack slot in '{f}' (Zig compiler bug)", .{fmtNav(func.owner_nav, ip)}),
             else => |e| return e,
-        } else try Slots.run(gpa, ip, insts, extra, table, frame_sizes, interface, registers);
+        } else Slots.run(gpa, ip, insts, extra, table, frame_sizes, interface, registers) catch |err| switch (err) {
+            error.LoopNeedsMore => return error.RetryWithoutSlots,
+            else => |e| return e,
+        };
     }
 
     const loop_blocks: []const LoopHeads.Block = if (alignsLoops(bin_file, mod) and

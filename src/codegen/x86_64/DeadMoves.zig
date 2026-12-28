@@ -95,6 +95,16 @@ pub const Set = packed struct(u64) {
         break :table table;
     };
 
+    /// The bytes of the register `from` are the same ones of `to` now.
+    fn move(set: Set, from: u16, to: u16) Set {
+        const moved: Set = .{
+            .first = if (set.first & from != 0) to else 0,
+            .second = if (set.second & from != 0) to else 0,
+            .upper = if (set.upper & from != 0) to else 0,
+        };
+        return set.without(.whole(from)).merge(moved);
+    }
+
     /// The registers with any bytes in this.
     pub fn regs(set: Set) u16 {
         return set.first | set.second | set.upper;
@@ -169,9 +179,9 @@ pub fn init(slots: *const Slots, table: []const Mir.Inst.Index, interface: Inter
 }
 
 /// `add` ran for all instructions.
-pub fn run(dead: *DeadMoves, calls: []const Call) void {
+pub fn run(dead: *DeadMoves, calls: []const Call) error{LoopNeedsMore}!void {
     dead.findNeeded(calls, null);
-    dead.remove();
+    try dead.remove();
 }
 
 /// Finds out what is needed at each label, and with it where the slots in `registers` are.
@@ -193,8 +203,11 @@ pub fn findNeeded(dead: *DeadMoves, calls: []const Call, registers: ?*SlotRegist
 }
 
 /// Removes what is not read any more after other instructions went away.
-pub fn remove(dead: *DeadMoves) void {
-    _ = dead.walk(.last, {});
+///
+/// A jump back only knows what its loop needed when this started. If the loop needs more in the end, something that it
+/// needs can be gone already. That would be a mistake in one of the passes, and the function can not be used then.
+pub fn remove(dead: *DeadMoves) error{LoopNeedsMore}!void {
+    if (dead.walk(.last, {})) return error.LoopNeedsMore;
 }
 
 /// Returns whether a label that comes before a jump to it needs more registers than was known at the jump.
@@ -248,10 +261,20 @@ fn walk(dead: *DeadMoves, comptime kind: enum { registers, slots, last }, pass: 
                 live = live.without(info.writes).merge(.whole(regs));
             };
             if (kind == .slots) pass.step(@intCast(index), info, live);
-            const is_needed = info.result.overlaps(live.merge(dead.kept));
-            if (is_needed and !(is_last and (Extensions.merge(dead, @intCast(index), live) or
-                tag == .mov and op == .rr and Retarget.merge(dead, @intCast(index), live, leaving))))
-            {
+            var is_needed = info.result.overlaps(live.merge(dead.kept));
+            if (is_last and is_needed) {
+                if (Extensions.merge(dead, @intCast(index), live)) {
+                    is_needed = false;
+                } else if (tag == .mov and op == .rr and Retarget.merge(dead, @intCast(index), live, leaving)) {
+                    is_needed = false;
+                    // What read the source behind the copy reads the target now, and can need more bytes than what read the
+                    // target before. With the source still in `live`, an older instruction that writes it would stay,
+                    // although what that one reads is already gone.
+                    const copy = dead.datas[index].rr;
+                    live = live.move(bitOf(copy.r2), bitOf(copy.r1));
+                }
+            }
+            if (is_needed) {
                 live = live.without(info.writes).merge(info.reads);
                 if (is_last) leaving &= ~info.writes.wholeRegs();
             } else if (is_last) {
@@ -610,7 +633,7 @@ test "a write of only some bytes of a register needs the others" {
         slots.labels = &labels;
         var dead: DeadMoves = .init(&slots, &.{}, .{ .calls = &.{}, .ret = bitOf(.rdx), .cc = .auto }, &infos);
         for (tags, ops, datas, 0..) |t, o, d, i| dead.add(@intCast(i), Slots.effectOf(t, o, d));
-        dead.run(&.{});
+        try dead.run(&.{});
         errdefer std.debug.print("{t} {t}\n", .{ tag, op });
         try std.testing.expectEqual(is_needed, tags[0] == .mov);
     }
@@ -650,10 +673,155 @@ test "an instruction needs only the bytes that it reads" {
         slots.labels = &labels;
         var dead: DeadMoves = .init(&slots, &.{}, .{ .calls = &.{}, .ret = bitOf(.rax), .cc = .auto }, &infos);
         for (tags, ops, datas, 0..) |t, o, d, i| dead.add(@intCast(i), Slots.effectOf(t, o, d));
-        dead.run(&.{});
+        try dead.run(&.{});
         errdefer std.debug.print("{t} {t}\n", .{ written, read });
         try std.testing.expectEqual(is_needed, tags[0] == .mov);
         try std.testing.expect(tags[1] == .mov or written.id() != read.id() or written.class() != read.class());
+    }
+}
+
+test "nothing keeps the source of a copy after its value is computed in the target" {
+    const none: Mir.Inst.Data = .{ .none = .{} };
+    const Step = struct { Mir.Inst.Tag, Mir.Inst.Ops, Mir.Inst.Data };
+    const copy = struct {
+        fn of(to: Register, from: Register) Step {
+            return .{ .mov, .rr, .{ .rr = .{ .r1 = to, .r2 = from } } };
+        }
+    }.of;
+    const number = struct {
+        fn of(tag: Mir.Inst.Tag, reg: Register) Step {
+            return .{ tag, .ri_u, .{ .ri = .{ .r1 = reg, .i = 1 } } };
+        }
+    }.of;
+    const Case = struct {
+        /// These are between `mov edx, 1; mov eax, edx` and the return.
+        steps: [4]Step,
+        returned: u16 = bitOf(.r14),
+        /// What the copy to r14d becomes.
+        is_merged: bool,
+        /// Whether something reads what eax holds from before.
+        is_older_needed: bool = false,
+    };
+    for ([_]Case{
+        .{ .steps = .{ copy(.eax, .r14d), number(.sub, .eax), copy(.r14d, .eax), number(.cmp, .eax) }, .is_merged = true },
+        .{ .steps = .{ copy(.eax, .r14d), number(.sub, .eax), copy(.r14d, .eax), number(.cmp, .al) }, .is_merged = true },
+        .{ .steps = .{ copy(.eax, .r14d), number(.sub, .al), copy(.r14d, .eax), number(.cmp, .eax) }, .is_merged = true },
+        .{ .steps = .{ copy(.eax, .r14d), number(.sub, .eax), copy(.r14d, .eax), number(.mov, .eax) }, .is_merged = true },
+        // Something reads it before the copy.
+        .{ .steps = .{ copy(.eax, .r14d), number(.cmp, .eax), copy(.r14d, .eax), number(.cmp, .eax) }, .is_merged = true },
+        .{ .steps = .{ copy(.eax, .r14d), number(.cmp, .al), copy(.r14d, .eax), number(.cmp, .eax) }, .is_merged = true },
+        // The return reads eax too.
+        .{ .steps = .{ copy(.eax, .r14d), number(.sub, .eax), copy(.r14d, .eax), number(.cmp, .eax) }, .returned = bitOf(.r14) | bitOf(.rax), .is_merged = false },
+        // Behind the copy, eax changes, or only a part of it.
+        .{ .steps = .{ copy(.eax, .r14d), number(.sub, .eax), copy(.r14d, .eax), number(.add, .eax) }, .returned = bitOf(.r14) | bitOf(.rax), .is_merged = false },
+        .{ .steps = .{ copy(.eax, .r14d), number(.sub, .eax), copy(.r14d, .eax), number(.mov, .al) }, .returned = bitOf(.r14) | bitOf(.rax), .is_merged = false },
+        // The value has some bytes, or its start, from before.
+        .{ .steps = .{ copy(.al, .r14b), number(.sub, .eax), copy(.r14d, .eax), number(.cmp, .eax) }, .is_merged = false, .is_older_needed = true },
+        .{ .steps = .{ number(.mov, .al), number(.sub, .eax), copy(.r14d, .eax), number(.cmp, .eax) }, .is_merged = true, .is_older_needed = true },
+        .{ .steps = .{ number(.@"and", .eax), number(.sub, .eax), copy(.r14d, .eax), number(.cmp, .eax) }, .is_merged = true, .is_older_needed = true },
+        .{ .steps = .{ .{ .movzx, .rr, .{ .rr = .{ .r1 = .eax, .r2 = .al } } }, number(.sub, .eax), copy(.r14d, .eax), number(.cmp, .eax) }, .is_merged = true, .is_older_needed = true },
+        // The product is always in eax.
+        .{ .steps = .{ copy(.eax, .r14d), .{ .mul, .r, .{ .r = .{ .r1 = .ecx } } }, copy(.r14d, .eax), number(.cmp, .eax) }, .is_merged = false },
+        // The number of bits is always in cl.
+        .{ .steps = .{ copy(.ecx, .r14d), .{ .sh, .r, .{ .r = .{ .fixes = ._l, .r1 = .ecx } } }, copy(.r14d, .ecx), number(.cmp, .ecx) }, .is_merged = false },
+    }, 0..) |case, i| {
+        const steps = [_]Step{ number(.mov, .edx), copy(.eax, .edx) } ++ case.steps ++ [_]Step{.{ .ret, .none, none }};
+        var tags: [steps.len]Mir.Inst.Tag = undefined;
+        var ops: [steps.len]Mir.Inst.Ops = undefined;
+        var datas: [steps.len]Mir.Inst.Data = undefined;
+        for (steps, &tags, &ops, &datas) |step, *tag, *op, *data| tag.*, op.*, data.* = step;
+        var labels: [steps.len + 1]u32 = @splat(Slots.no_label);
+        var infos: [steps.len + 1]Info = undefined;
+        var slots: Slots = undefined;
+        slots.tags = &tags;
+        slots.ops = &ops;
+        slots.datas = &datas;
+        slots.extra = &.{};
+        slots.labels = &labels;
+        var dead: DeadMoves = .init(&slots, &.{}, .{ .calls = &.{}, .ret = case.returned, .cc = .auto }, &infos);
+        // A function has to preserve r14.
+        dead.returned = case.returned;
+        for (tags, ops, datas, 0..) |t, o, d, index| dead.add(@intCast(index), Slots.effectOf(t, o, d));
+        try dead.run(&.{});
+        errdefer std.debug.print("case {d}: {any} {any}\n", .{ i, tags, ops });
+        try std.testing.expectEqual(case.is_merged, tags[4] == .pseudo);
+        try std.testing.expectEqual(case.is_older_needed, tags[0] == .mov);
+    }
+}
+
+test "the target of a copy is needed as far as its source was" {
+    const none: Mir.Inst.Data = .{ .none = .{} };
+    const Step = struct { Mir.Inst.Tag, Mir.Inst.Ops, Mir.Inst.Data };
+    const number = struct {
+        fn of(tag: Mir.Inst.Tag, reg: Register) Step {
+            return .{ tag, .ri_u, .{ .ri = .{ .r1 = reg, .i = 1 } } };
+        }
+    }.of;
+    // `mov eax, 1; mov al, 1; mov r14d, eax`, then a read of eax and one of r14. Only `mov eax, 1` has the other bytes.
+    const Case = struct { source: Register, target: Register, change: Register = .al, is_start_needed: bool };
+    for ([_]Case{
+        .{ .source = .eax, .target = .r14b, .is_start_needed = true },
+        .{ .source = .ax, .target = .r14b, .is_start_needed = true },
+        .{ .source = .rax, .target = .r14b, .is_start_needed = true },
+        .{ .source = .eax, .target = .r14w, .change = .ax, .is_start_needed = true },
+        .{ .source = .al, .target = .r14d, .is_start_needed = true },
+        .{ .source = .al, .target = .r14w, .is_start_needed = true },
+        .{ .source = .al, .target = .r14b, .is_start_needed = false },
+        .{ .source = .ax, .target = .r14b, .change = .ax, .is_start_needed = false },
+        .{ .source = .al, .target = .r14w, .change = .ax, .is_start_needed = false },
+    }) |case| {
+        const steps = [_]Step{
+            number(.mov, .eax),
+            number(.mov, case.change),
+            .{ .mov, .rr, .{ .rr = .{ .r1 = .r14d, .r2 = .eax } } },
+            number(.cmp, case.source),
+            number(.cmp, case.target),
+            .{ .ret, .none, none },
+        };
+        var tags: [steps.len]Mir.Inst.Tag = undefined;
+        var ops: [steps.len]Mir.Inst.Ops = undefined;
+        var datas: [steps.len]Mir.Inst.Data = undefined;
+        for (steps, &tags, &ops, &datas) |step, *tag, *op, *data| tag.*, op.*, data.* = step;
+        var labels: [steps.len + 1]u32 = @splat(Slots.no_label);
+        var infos: [steps.len + 1]Info = undefined;
+        var slots: Slots = undefined;
+        slots.tags = &tags;
+        slots.ops = &ops;
+        slots.datas = &datas;
+        slots.extra = &.{};
+        slots.labels = &labels;
+        var dead: DeadMoves = .init(&slots, &.{}, .{ .calls = &.{}, .ret = 0, .cc = .auto }, &infos);
+        dead.returned = 0;
+        for (tags, ops, datas, 0..) |t, o, d, index| dead.add(@intCast(index), Slots.effectOf(t, o, d));
+        try dead.run(&.{});
+        errdefer std.debug.print("{any}: {any} {any}\n", .{ case, tags, ops });
+        try std.testing.expectEqual(.pseudo, tags[2]);
+        try std.testing.expectEqual(case.is_start_needed, tags[0] == .mov);
+    }
+}
+
+test "a loop that needs more than its jumps back knew" {
+    for ([_]bool{ true, false }) |is_known| {
+        var tags = [_]Mir.Inst.Tag{ .mov, .cmp, .j, .ret };
+        var ops = [_]Mir.Inst.Ops{ .ri_u, .ri_u, .inst, .none };
+        const number: Mir.Inst.Data = .{ .ri = .{ .r1 = .edx, .i = 1 } };
+        var datas = [_]Mir.Inst.Data{ number, number, .{ .inst = .{ .fixes = ._nz, .inst = 1 } }, .{ .none = .{} } };
+        var labels: [5]u32 = @splat(Slots.no_label);
+        labels[1] = Slots.opaque_label;
+        var infos: [5]Info = undefined;
+        var slots: Slots = undefined;
+        slots.tags = &tags;
+        slots.ops = &ops;
+        slots.datas = &datas;
+        slots.extra = &.{};
+        slots.labels = &labels;
+        var dead: DeadMoves = .init(&slots, &.{}, .{ .calls = &.{}, .ret = 0, .cc = .auto }, &infos);
+        for (tags, ops, datas, 0..) |t, o, d, i| dead.add(@intCast(i), Slots.effectOf(t, o, d));
+        dead.findNeeded(&.{}, null);
+        if (is_known) try dead.remove() else {
+            infos[1].live = .none;
+            try std.testing.expectError(error.LoopNeedsMore, dead.remove());
+        }
     }
 }
 
@@ -673,7 +841,7 @@ test "nothing runs behind a call that does not return" {
         const calls = [_]Call{.{ .inst = 1, .reads = 0, .writes = bitOf(.rax), .returns = returns }};
         var dead: DeadMoves = .init(&slots, &.{}, .{ .calls = &calls, .ret = bitOf(.rax), .cc = .auto }, &infos);
         for (tags, ops, datas, 0..) |t, o, d, i| dead.add(@intCast(i), Slots.effectOf(t, o, d));
-        dead.run(&calls);
+        try dead.run(&calls);
         try std.testing.expectEqual(returns, tags[0] == .mov);
     }
 }
@@ -736,7 +904,7 @@ test "a load from a constant whose result is not read goes away" {
         slots.labels = &labels;
         var dead: DeadMoves = .init(&slots, &.{}, .{ .calls = &.{}, .ret = bitOf(.r9), .cc = .auto }, &infos);
         for (tags, ops, datas, 0..) |t, o, d, i| dead.add(@intCast(i), Slots.effectOf(t, o, d));
-        dead.run(&.{});
+        try dead.run(&.{});
         errdefer std.debug.print("case {d}\n", .{number});
         try std.testing.expectEqual(case.is_needed, tags[3] != .pseudo);
     }

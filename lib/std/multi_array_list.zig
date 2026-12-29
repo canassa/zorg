@@ -241,7 +241,14 @@ pub fn MultiArrayList(comptime T: type) type {
                 .capacity = self.capacity,
             };
             var ptr: [*]u8 = self.bytes;
-            for (sizes.bytes, sizes.fields) |field_size, i| {
+            // Not every backend unrolls a loop. A few fields then need no counter and no bounds checks. In Debug
+            // the loop stays, it is less code to compile.
+            if (builtin.mode != .debug and sizes.fields.len <= 8) {
+                inline for (sizes.bytes, sizes.fields) |field_size, i| {
+                    result.ptrs[i] = ptr;
+                    ptr += field_size * self.capacity;
+                }
+            } else for (sizes.bytes, sizes.fields) |field_size, i| {
                 result.ptrs[i] = ptr;
                 ptr += field_size * self.capacity;
             }
@@ -1149,4 +1156,27 @@ test "orderedRemoveMany" {
 
     list.orderedRemoveMany(&.{0});
     try testing.expectEqualSlices(usize, &.{}, list.items(.x));
+}
+
+test "slice with 1 to 9 fields" {
+    const gpa = testing.allocator;
+    inline for (1..10) |count| {
+        // Different sizes, so that the order in memory is not the one of the fields.
+        const types: [9]type = .{ u8, u64, u16, u32, u8, u64, u32, u16, u64 };
+        const names: [9][]const u8 = .{ "a", "b", "c", "d", "e", "f", "g", "h", "i" };
+        const T = @Struct(.auto, null, names[0..count], types[0..count], &@splat(.{}));
+        var list: MultiArrayList(T) = .empty;
+        defer list.deinit(gpa);
+        for (0..20) |n| {
+            var elem: T = undefined;
+            inline for (names[0..count], 0..) |name, i| @field(elem, name) = @intCast(10 * n + i);
+            try list.append(gpa, elem);
+        }
+        const slice = list.slice();
+        inline for (names[0..count], 0..) |name, i| {
+            const items = slice.items(@field(meta.FieldEnum(T), name));
+            try testing.expectEqual(20, items.len);
+            for (items, 0..) |item, n| try testing.expectEqual(10 * n + i, item);
+        }
+    }
 }

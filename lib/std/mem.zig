@@ -4003,7 +4003,16 @@ pub fn swap(comptime T: type, noalias a: *T, noalias b: *T) void {
     inline while (remaining > 0) {
         const n = remaining / copy_size;
         const Chunk = *align(@min(@alignOf(T), copy_size)) [copy_size]u8;
-        for (0..n) |i| {
+        // Not every backend unrolls a loop. With constant offsets, a few chunks need no counter and no bounds
+        // checks. In Debug the loop stays, it is less code to compile.
+        if (builtin.mode != .debug and n <= 8) {
+            inline for (0..n) |i| {
+                const at = @sizeOf(T) - remaining + i * copy_size;
+                const tmp = a_bytes[at..][0..copy_size].*;
+                a_bytes[at..][0..copy_size].* = b_bytes[at..][0..copy_size].*;
+                b_bytes[at..][0..copy_size].* = tmp;
+            }
+        } else for (0..n) |i| {
             const at = @sizeOf(T) - remaining + i * copy_size;
             const ab: Chunk = @alignCast(a_bytes[at..][0..copy_size]);
             const bb: Chunk = @alignCast(b_bytes[at..][0..copy_size]);
@@ -4015,6 +4024,26 @@ pub fn swap(comptime T: type, noalias a: *T, noalias b: *T) void {
 
         remaining -= n * copy_size;
         copy_size /= 2;
+    }
+}
+
+test "swap of every size up to more than 8 chunks" {
+    inline for (0..81) |size| {
+        inline for (.{ 1, 8 }) |alignment| {
+            const T = struct { bytes: [size]u8 align(alignment) };
+            // The byte in front and the ones behind must stay.
+            var both: [2]struct { before: u8 = 1, value: T, after: [9]u8 = @splat(2) } = undefined;
+            for (&both, 0..) |*side, k| {
+                side.* = .{ .value = undefined };
+                for (&side.value.bytes, 0..) |*byte, i| byte.* = @intCast(100 * k + i);
+            }
+            swap(T, &both[0].value, &both[1].value);
+            for (&both, 0..) |side, k| {
+                for (side.value.bytes, 0..) |byte, i| try testing.expectEqual(100 * (1 - k) + i, byte);
+                try testing.expectEqual(1, side.before);
+                for (side.after) |byte| try testing.expectEqual(2, byte);
+            }
+        }
     }
 }
 

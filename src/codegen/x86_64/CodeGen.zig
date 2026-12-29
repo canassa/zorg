@@ -13,6 +13,7 @@ const Allocator = std.mem.Allocator;
 const DeadMoves = @import("DeadMoves.zig");
 const Emit = @import("Emit.zig");
 const Flags = @import("Flags.zig");
+const FrameOrder = @import("FrameOrder.zig");
 const ColdPaths = @import("ColdPaths.zig");
 const Jumps = @import("Jumps.zig");
 const JumpTable = @import("JumpTable.zig");
@@ -1214,6 +1215,14 @@ fn generateInner(
             error.LoopNeedsMore => return error.RetryWithoutSlots,
             else => |e| return e,
         };
+        if (mod.optimize_mode != .debug) try FrameOrder.run(
+            gpa,
+            function.mir_instructions.slice(),
+            function.mir_extra.items,
+            function.frame_allocs.items(.abi_size),
+            function.frame_allocs.items(.abi_align),
+            function.frame_locs.items(.disp),
+        );
     }
 
     // Both need all jumps. `loops` never got any memory if there was no loop.

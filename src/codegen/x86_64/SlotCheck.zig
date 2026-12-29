@@ -229,6 +229,8 @@ const Slot = struct {
     /// `value` is `Reg.whole` of the register that was stored, and the low bytes have another name too.
     is_whole: bool = false,
 
+    /// `Reg.common` with it is never more than `end`, which `isInSlot` needs. A slot without zeros above its bytes has
+    /// `size == end`, and with a `zero_from` of 8 `common` adds nothing to them.
     fn toReg(slot: Slot) Reg {
         return .{ .value = slot.value, .size = slot.size, .zero_from = if (slot.end > slot.size) slot.size else 8, .zero_to = if (slot.end > slot.size) slot.end else 8 };
     }

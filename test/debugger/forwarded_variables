@@ -1,0 +1,51 @@
+#exe {
+-Osafe
+--name forwarded_variables
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const Point = struct { x: u64, y: u64 };
+const Shape = struct {
+    from: Point,
+    to: Point,
+    rest: [20]u64,
+    inline fn width(shape: Shape) u64 {
+        return shape.to.x - shape.from.x;
+    }
+};
+var total: u64 = 0;
+var source: Shape = .{ .from = .{ .x = 1, .y = 2 }, .to = .{ .x = 30, .y = 40 }, .rest = @splat(5) };
+noinline fn use(x: u64) void {
+    total = total *% 31 +% x;
+}
+noinline fn change(shape: *Shape) void {
+    shape.rest[3] += shape.from.y;
+}
+noinline fn work(shapes: *const Shape) u64 {
+    const copied = shapes.*;
+    const middle: u32 = 1234;
+    var kept = shapes.*;
+    use(copied.width());
+    change(&kept);
+    use(copied.to.y);
+    return copied.from.y + kept.rest[3] + middle;
+}
+pub fn main() void {
+    use(work(&source));
+    if (total == 0) unreachable;
+}
+#}
+#update
+#check gdb {
+(gdb) break main.zig:25
+Breakpoint 1 at 0x#...: file main.zig, line 25.
+(gdb) run
+#...
+Breakpoint 1, main.work (shapes=<optimized out>) at main.zig:25
+25	    return copied.from.y + kept.rest[3] + middle;
+(gdb) info locals
+copied = <optimized out>
+middle = 1234
+kept = {from = {x = 1, y = 2}, to = {x = 30, y = 40}, rest = {5, 5, 5, 7, 5 <repeats 16 times>}}
+#}

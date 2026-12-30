@@ -12,8 +12,10 @@
 //!
 //! `try` on the address of such a local, as in `(try f())[0..n]`, becomes `try` on the value.
 //!
-//! No access of any other memory moves, so it does not matter what is written in between. A local
-//! with a name for the debugger stays as it is.
+//! No access of any other memory moves, so it does not matter what is written in between.
+//!
+//! In Debug, a local with a name for the debugger stays as it is. In the other modes, a name is no
+//! use of a value. It stays for the debugger, but without the value if that is no longer in one place.
 //!
 //! On the way, it loads only the needed parts of structs and unions. If all uses of a load read one
 //! field or the tag, also through a forwarded local, only these are loaded:
@@ -41,6 +43,8 @@ part_values: std.ArrayList(Air.Inst.Ref) = .empty,
 next_scope_id: u32 = 0,
 /// There are reads of fields inside of the fields of a load.
 has_nested: bool = false,
+/// Each name for the debugger is a use of its value.
+keeps_variables: bool,
 
 const no_root = std.math.maxInt(u32);
 const load_bit = 1 << 31;
@@ -99,12 +103,12 @@ const Error = Allocator.Error || error{Unsupported};
 /// How many levels of fields inside of fields `run` follows.
 const max_depth = 4;
 
-pub fn run(pt: Zcu.PerThread, air: *Air) Allocator.Error!void {
-    for (0..max_depth) |_| if (!try runOnce(pt, air)) return;
+pub fn run(pt: Zcu.PerThread, air: *Air, keeps_variables: bool) Allocator.Error!void {
+    for (0..max_depth) |_| if (!try runOnce(pt, air, keeps_variables)) return;
 }
 
 /// Returns whether it left loads of fields of which only parts can be needed.
-fn runOnce(pt: Zcu.PerThread, air: *Air) Allocator.Error!bool {
+fn runOnce(pt: Zcu.PerThread, air: *Air, keeps_variables: bool) Allocator.Error!bool {
     for (air.instructions.items(.tag)) |tag| switch (tag) {
         .alloc, .agg_field_val, .get_union_tag => break,
         else => {},
@@ -115,7 +119,7 @@ fn runOnce(pt: Zcu.PerThread, air: *Air) Allocator.Error!bool {
     const roots = try gpa.alloc(u32, air.instructions.len);
     defer gpa.free(roots);
     @memset(roots, no_root);
-    var forward: Forward = .{ .pt = pt, .zcu = zcu, .air = air, .roots = roots };
+    var forward: Forward = .{ .pt = pt, .zcu = zcu, .air = air, .roots = roots, .keeps_variables = keeps_variables };
     defer forward.locals.deinit(gpa);
     defer forward.loads.deinit(gpa);
     defer forward.part_values.deinit(gpa);
@@ -618,7 +622,8 @@ fn analyzeOther(f: *Forward, inst: Air.Inst.Index, scope: *const Scope) Error!vo
             f.escape(data.pl_op.operand);
             try f.analyzeBody(air.unwrapTry(inst).else_body, scope, depth);
         },
-        .pl_op_name, .pl_op_immediate => f.escape(data.pl_op.operand),
+        .pl_op_name => if (f.keeps_variables) f.escape(data.pl_op.operand),
+        .pl_op_immediate => f.escape(data.pl_op.operand),
     }
 }
 
@@ -678,6 +683,7 @@ pub fn replace(f: *Forward, c: *Copier, inst: Air.Inst.Index) Copier.CopyError!b
             .is_err_ptr => .{ data.un_op, .{ .un_op = .is_err } },
             .is_non_err_ptr => .{ data.un_op, .{ .un_op = .is_non_err } },
             .try_ptr, .try_ptr_cold => return f.replaceTryPtr(c, inst),
+            .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => return f.replaceName(c, inst),
             else => {
                 const local = f.rootOf(inst.toRef()) orelse return false;
                 return local.canForward();
@@ -691,6 +697,30 @@ pub fn replace(f: *Forward, c: *Copier, inst: Air.Inst.Index) Copier.CopyError!b
         .un_op => |tag| try add(c, .{ .tag = tag, .data = .{ .un_op = value } }),
         .ty_op => |tag| try add(c, .{ .tag = tag, .data = .{ .ty_op = .{ .ty = data.ty_op.ty, .operand = value } } }),
     };
+    return true;
+}
+
+/// Keeps the name and the type of a variable whose value is no longer in one place.
+fn replaceName(f: *Forward, c: *Copier, inst: Air.Inst.Index) Copier.CopyError!bool {
+    const pl_op = f.air.instructions.items(.data)[@backingInt(inst)].pl_op;
+    if (f.rootOf(pl_op.operand)) |local| {
+        if (!local.canForward()) return false;
+    } else if (f.splitLoadOf(pl_op.operand) == null) return false;
+    const ty = f.air.typeOf(pl_op.operand, &f.zcu.intern_pool);
+    const tag = f.air.instructions.items(.tag)[@backingInt(inst)];
+    const old_name: Air.NullTerminatedString = @fromBackingInt(pl_op.payload);
+    const payload = if (old_name == .none) pl_op.payload else payload: {
+        const name = old_name.toSlice(f.air.*);
+        const start = c.extra.items.len;
+        // With a zero after it, and no undefined bytes.
+        try c.extra.appendNTimes(c.gpa, 0, name.len / 4 + 1);
+        @memcpy(std.mem.sliceAsBytes(c.extra.items[start..])[0..name.len], name);
+        break :payload @as(u32, @intCast(start));
+    };
+    _ = try add(c, .{ .tag = if (tag == .dbg_var_ptr) .dbg_var_val else tag, .data = .{ .pl_op = .{
+        .operand = try f.pt.undefRef(if (tag == .dbg_var_ptr) ty.childType(f.zcu) else ty),
+        .payload = payload,
+    } } });
     return true;
 }
 

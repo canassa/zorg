@@ -4823,7 +4823,8 @@ fn runCodegenInner(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) e
     Air.Verify.run(pt, func_index, air);
 
     if (codegen.wantsForwarding(pt, nav)) {
-        try Air.Forward.run(pt, air);
+        const mod = zcu.navFileScope(nav).mod.?;
+        try Air.Forward.run(pt, air, !mod.strip and mod.optimize_mode == .debug);
         Air.Verify.run(pt, func_index, air);
     }
 

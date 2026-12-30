@@ -93,6 +93,7 @@ fn legalizeFeaturesBase() *const Air.Legalize.Features {
         .expand_int_from_float_optimized_safe,
         .expand_mul_safe_constant,
         .remove_proven_checks,
+        .expand_div_constant,
 
         .expand_div_ceil,
         .expand_div_ceil_optimized,

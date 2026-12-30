@@ -190,6 +190,10 @@ pub const Feature = enum {
     expand_mul_safe_constant,
     /// Remove safety checks whose condition was checked before on every path to them.
     remove_proven_checks,
+    /// Replace `div_trunc`, `div_floor`, `div_exact`, `rem` and `mod` of an integer of at most 64 bits and a constant with
+    /// multiplications and shifts, when optimizing for speed. This makes a `mul_wrap` of two integers of 128 bits that
+    /// were extended from 64 bits, so it is only useful for backends with one instruction for that.
+    expand_div_constant,
 
     /// Replace `div_ceil` with truncating division followed by a remainder based adjustment for integers,
     /// or division followed by ceil for floats.
@@ -500,7 +504,7 @@ fn getTmpAir(l: *const Legalize) Air {
     };
 }
 
-fn typeOf(l: *const Legalize, ref: Air.Inst.Ref) Type {
+pub fn typeOf(l: *const Legalize, ref: Air.Inst.Ref) Type {
     return l.getTmpAir().typeOf(ref, &l.pt.zcu.intern_pool);
 }
 
@@ -552,7 +556,11 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             => |air_tag| {
                 const bin_op = l.air_instructions.items(.data)[@backingInt(inst)].bin_op;
                 const ty = l.typeOf(bin_op.lhs);
-                if (air_tag == .mul) if (try l.multiplyByPowerOfTwo(inst)) |tag| continue :inst tag;
+                switch (air_tag) {
+                    else => {},
+                    .mul => if (try l.multiplyByPowerOfTwo(inst)) |tag| continue :inst tag,
+                    .div_exact, .rem => if (try l.divideByConstant(inst)) |tag| continue :inst tag,
+                }
                 switch (air_tag) {
                     else => {},
                     .mul => if (l.wantSoftBigInt(ty, 128)) continue :inst l.replaceInst(
@@ -589,6 +597,10 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 const ty = l.typeOf(bin_op.lhs);
                 switch (air_tag) {
                     else => {},
+                    .div_trunc, .div_floor => if (try l.divideByConstant(inst)) |tag| continue :inst tag,
+                }
+                switch (air_tag) {
+                    else => {},
                     .div_trunc => if (l.wantSoftBigInt(ty, 128)) {
                         continue :inst l.replaceInst(inst, .block, try l.softBigIntDivBlockPayload(inst, .div));
                     },
@@ -610,6 +622,7 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             inline .mod, .mod_optimized => |air_tag| {
                 const bin_op = l.air_instructions.items(.data)[@backingInt(inst)].bin_op;
                 const ty = l.typeOf(bin_op.lhs);
+                if (air_tag == .mod) if (try l.divideByConstant(inst)) |tag| continue :inst tag;
                 if (air_tag == .mod and l.wantSoftBigInt(ty, 128)) {
                     continue :inst l.replaceInst(inst, .block, try l.softBigIntFloorModBlockPayload(inst));
                 }
@@ -3010,6 +3023,18 @@ fn multiplyByPowerOfTwo(l: *Legalize, inst: Air.Inst.Index) Error!?Air.Inst.Tag 
     return l.replaceInst(inst, .shl, .{ .bin_op = .{ .lhs = operand, .rhs = Air.internedToRef(amount.toIntern()) } });
 }
 
+/// Returns the new tag of `inst`, or `null` if it stays as it is.
+fn divideByConstant(l: *Legalize, inst: Air.Inst.Index) Error!?Air.Inst.Tag {
+    if (!l.features.has(.expand_div_constant)) return null;
+    switch (l.pt.zcu.comp.root_mod.optimize_mode) {
+        .safe, .fast => {},
+        .debug, .small => return null,
+    }
+    return switch (try DivConstant.replacement(l, inst) orelse return null) {
+        inline else => |data, tag| l.replaceInst(inst, @field(Air.Inst.Tag, @tagName(tag)), data),
+    };
+}
+
 fn divCeilBlockPayload(
     l: *Legalize,
     orig_inst: Air.Inst.Index,
@@ -3593,14 +3618,14 @@ fn floatFromBigIntVal(
     }
 }
 
-const Block = struct {
+pub const Block = struct {
     instructions: []Air.Inst.Index,
     len: usize,
 
     /// There are two common usages of the API:
     /// * `buf.len` is exactly the number of instructions which will be in this block
     /// * `buf.len` is no smaller than necessary, and `b.stealRemainingCapacity` will be used
-    fn init(buf: []Air.Inst.Index) Block {
+    pub fn init(buf: []Air.Inst.Index) Block {
         return .{
             .instructions = buf,
             .len = 0,
@@ -3614,7 +3639,7 @@ const Block = struct {
         b.len += 1;
         return inst;
     }
-    fn addBr(b: *Block, l: *Legalize, target: Air.Inst.Index, operand: Air.Inst.Ref) void {
+    pub fn addBr(b: *Block, l: *Legalize, target: Air.Inst.Index, operand: Air.Inst.Ref) void {
         _ = b.add(l, .{
             .tag = .br,
             .data = .{ .br = .{ .block_inst = target, .operand = operand } },
@@ -3623,7 +3648,7 @@ const Block = struct {
     fn addTy(b: *Block, l: *Legalize, tag: Air.Inst.Tag, ty: Type) Air.Inst.Index {
         return b.add(l, .{ .tag = tag, .data = .{ .ty = ty } });
     }
-    fn addBinOp(b: *Block, l: *Legalize, tag: Air.Inst.Tag, lhs: Air.Inst.Ref, rhs: Air.Inst.Ref) Air.Inst.Index {
+    pub fn addBinOp(b: *Block, l: *Legalize, tag: Air.Inst.Tag, lhs: Air.Inst.Ref, rhs: Air.Inst.Ref) Air.Inst.Index {
         return b.add(l, .{
             .tag = tag,
             .data = .{ .bin_op = .{ .lhs = lhs, .rhs = rhs } },
@@ -3635,7 +3660,7 @@ const Block = struct {
             .data = .{ .un_op = operand },
         });
     }
-    fn addTyOp(b: *Block, l: *Legalize, tag: Air.Inst.Tag, ty: Type, operand: Air.Inst.Ref) Air.Inst.Index {
+    pub fn addTyOp(b: *Block, l: *Legalize, tag: Air.Inst.Tag, ty: Type, operand: Air.Inst.Ref) Air.Inst.Index {
         return b.add(l, .{
             .tag = tag,
             .data = .{ .ty_op = .{
@@ -3738,7 +3763,7 @@ const Block = struct {
 
     /// Adds a `bit_cast` instruction to `b`. This is a thin wrapper that omits the instruction for
     /// no-op casts.
-    fn addBitCast(
+    pub fn addBitCast(
         b: *Block,
         l: *Legalize,
         result_ty: Type,
@@ -3867,7 +3892,7 @@ const Block = struct {
     /// Returns the unused capacity of `b.instructions`, and shrinks `b.instructions` down to `b.len`.
     /// This is useful when you've provided a buffer big enough for all your instructions, but you are
     /// now starting a new block and some of them need to live there instead.
-    fn stealRemainingCapacity(b: *Block) []Air.Inst.Index {
+    pub fn stealRemainingCapacity(b: *Block) []Air.Inst.Index {
         return b.stealFrom(b.len);
     }
 
@@ -3885,7 +3910,7 @@ const Block = struct {
         return b.instructions[start..];
     }
 
-    fn body(b: *const Block) []const Air.Inst.Index {
+    pub fn body(b: *const Block) []const Air.Inst.Index {
         assert(b.len == b.instructions.len);
         return b.instructions;
     }
@@ -3972,7 +3997,7 @@ fn addExtra(l: *Legalize, comptime Extra: type, extra: Extra) Error!u32 {
     return @intCast(l.air_extra.items.len);
 }
 
-fn addBlockBody(l: *Legalize, body: []const Air.Inst.Index) Error!u32 {
+pub fn addBlockBody(l: *Legalize, body: []const Air.Inst.Index) Error!u32 {
     try l.air_extra.ensureUnusedCapacity(l.pt.zcu.gpa, 1 + body.len);
     defer {
         l.air_extra.appendAssumeCapacity(@intCast(body.len));
@@ -4976,5 +5001,6 @@ const Legalize = @This();
 const std = @import("std");
 const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
+const DivConstant = @import("DivConstant.zig");
 const ProvenChecks = @import("ProvenChecks.zig");
 const Zcu = @import("../Zcu.zig");

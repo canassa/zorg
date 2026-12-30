@@ -31,6 +31,7 @@ test {
     _ = @import("behavior/comptime_memory.zig");
     _ = @import("behavior/condition_blocks.zig");
     _ = @import("behavior/const_slice_child.zig");
+    _ = @import("behavior/constant_division.zig");
     _ = @import("behavior/decl_literals.zig");
     _ = @import("behavior/decltest.zig");
     _ = @import("behavior/duplicated_test_names.zig");

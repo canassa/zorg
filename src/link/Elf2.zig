@@ -9008,11 +9008,13 @@ pub fn zcuFilesReady(elf: *Elf, zcu: *Zcu) link.Error!void {
 fn zcuFilesReadyInner(elf: *Elf, zcu: *Zcu) Error!void {
     const gpa = zcu.gpa;
     const units_len = zcu.module_roots.count();
-    if (elf.dwarf_units.len == 0) {
+    if (elf.dwarf_units.len < units_len) {
+        // An update adds a module for each new set of options that a file asks `@import("builtin")` for.
         @branchHint(.unlikely);
-        try elf.dwarf.initUnits(gpa, units_len);
-        elf.dwarf_units = try gpa.alloc(dwarf_relocs.Unit, zcu.module_roots.count());
-        @memset(elf.dwarf_units, .{
+        try elf.dwarf.growUnits(gpa, units_len);
+        const old_len = elf.dwarf_units.len;
+        elf.dwarf_units = try gpa.realloc(elf.dwarf_units, units_len);
+        @memset(elf.dwarf_units[old_len..], .{
             .frame_cie_first_target_reloc = .none,
             .debug_info_header_first_target_reloc = .none,
             .debug_info_header_first_node_reloc = .none,

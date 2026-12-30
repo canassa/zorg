@@ -1485,10 +1485,11 @@ pub fn deinit(dwarf: *Dwarf) void {
     dwarf.* = undefined;
 }
 
-pub fn initUnits(dwarf: *Dwarf, gpa: std.mem.Allocator, units_len: usize) std.mem.Allocator.Error!void {
-    assert(dwarf.units.len == 0);
-    dwarf.units = try gpa.alloc(Unit, units_len);
-    @memset(dwarf.units, .{
+/// Modules keep their index, so new ones only add units at the end.
+pub fn growUnits(dwarf: *Dwarf, gpa: std.mem.Allocator, units_len: usize) std.mem.Allocator.Error!void {
+    const old_len = dwarf.units.len;
+    dwarf.units = try gpa.realloc(dwarf.units, units_len);
+    @memset(dwarf.units[old_len..], .{
         .alive = false,
         .dirs = .empty,
         .files = .empty,

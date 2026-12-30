@@ -118,6 +118,9 @@ fn testLengths(comptime T: type) !void {
         // LLVM crashes when a function returns a vector of one u1 with AVX-512, or on aarch64 a vector of
         // pointers with an even length that is not a power of two.
         if (builtin.zig_backend == .stage2_llvm and len == 1 and T == u1) continue; // TODO
+        // Without optimization it also crashes for 2, 4, 8 and 16 of them.
+        if (builtin.zig_backend == .stage2_llvm and builtin.mode == .debug and builtin.cpu.arch.isX86() and
+            comptime (builtin.cpu.has(.x86, .avx512f) and T == u1 and std.math.isPowerOfTwo(len))) continue; // TODO
         if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .aarch64 and (T == *u8 or T == ?*u8) and
             len % 2 == 0 and !comptime std.math.isPowerOfTwo(len)) continue; // TODO
         // LLVM merges the functions for vectors of pointers and of u32, and then the call with the other type
@@ -186,4 +189,66 @@ test "array of only some elements, or in another order" {
     try expect(std.mem.eql(u32, &S.reversed(v), &.{ 4, 3, 2, 1 }));
     try expect(std.mem.eql(u32, &S.first(v), &.{ 1, 2, 3 }));
     try expect(std.mem.eql(u32, &S.mixed(v, w), &.{ 1, 2, 7, 4 }));
+}
+
+test "array is changed between its load and the conversion" {
+    const S = struct {
+        noinline fn after(comptime T: type, comptime len: usize, p: *[len]T) [2]@Vector(len, T) {
+            const old = p.*;
+            p[len - 1] = 77;
+            const first: @Vector(len, T) = old;
+            const both: @Vector(len, T) = p.*;
+            return .{ first, both };
+        }
+        noinline fn swap(comptime T: type, comptime len: usize, p: *[len]T, q: *[len]T) void {
+            const x: @Vector(len, T) = p.*;
+            const y: @Vector(len, T) = q.*;
+            p.* = y;
+            q.* = x;
+        }
+        /// The second array starts inside of the first one.
+        noinline fn overlap(comptime T: type, comptime len: usize, memory: *[2 * len]T) void {
+            const x: @Vector(len, T) = memory[0..len].*;
+            memory[1..][0..len].* = x;
+            const y: @Vector(len, T) = memory[2..][0..len].*;
+            memory[0..len].* = y +% x;
+        }
+        noinline fn twice(comptime T: type, comptime len: usize, p: *volatile [len]T) [len]T {
+            const x: @Vector(len, T) = p.*;
+            p.* = x +% x;
+            return p.*;
+        }
+    };
+    inline for (.{ u8, i16, u32, u64 }) |T| inline for (.{ 2, 3, 4, 8, 16, 32 }) |len| {
+        var a: [len]T = undefined;
+        for (&a, 1..) |*x, i| x.* = @intCast(i);
+        const vectors = S.after(T, len, &a);
+        const old: [len]T = vectors[0];
+        const new: [len]T = vectors[1];
+        for (old, new, 1..) |x, y, i| {
+            try expect(x == i);
+            try expect(y == if (i == len) 77 else i);
+        }
+
+        var b: [len]T = @splat(5);
+        S.swap(T, len, &a, &b);
+        for (a, b, new) |x, y, z| {
+            try expect(x == 5);
+            try expect(y == z);
+        }
+        S.swap(T, len, &b, &b);
+        for (b, new) |y, z| try expect(y == z);
+
+        var memory: [2 * len]T = undefined;
+        for (&memory, 1..) |*x, i| x.* = @intCast(i);
+        var expected = memory;
+        for (0..len) |i| expected[1 + i] = @intCast(i + 1);
+        const shifted = expected;
+        for (0..len) |i| expected[i] = shifted[2 + i] + @as(T, @intCast(i + 1));
+        S.overlap(T, len, &memory);
+        for (memory, expected) |x, y| try expect(x == y);
+
+        const doubled = S.twice(T, len, &b);
+        for (doubled, new) |x, y| try expect(x == y *% 2);
+    };
 }

@@ -1154,6 +1154,8 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                     continue :inst l.replaceInst(inst, .block, try l.packedStoreBlockPayload(inst));
                 }
                 l.proven.store(bin_op.lhs);
+                if (l.features.has(.array_vector_to_bit_cast)) if (try l.storeVectorBlockPayload(inst)) |payload|
+                    continue :inst l.replaceInst(inst, .block, payload);
             },
             .unreach,
             .optional_payload,
@@ -1198,6 +1200,8 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             },
             .array_to_vector => if (l.features.has(.array_vector_to_bit_cast) and l.arrayToVectorIsBitCast(inst)) {
                 const ty_op = l.air_instructions.items(.data)[@backingInt(inst)].ty_op;
+                if (try l.loadVectorBlockPayload(inst, body_start, body_index)) |payload|
+                    continue :inst l.replaceInst(inst, .block, payload);
                 continue :inst l.replaceInst(inst, .bit_cast, .{ .ty_op = ty_op });
             } else if (l.features.has(.expand_array_to_vector)) {
                 continue :inst l.replaceInst(inst, .block, try l.arrayToVectorBlockPayload(inst));
@@ -3512,6 +3516,88 @@ fn vectorWithElemsOf(l: *const Legalize, inst: Air.Inst.Index) ?Air.Inst.Ref {
     if (!vector_ty.isVector(zcu) or vector_ty.vectorLen(zcu) != len or
         vector_ty.childType(zcu).toIntern() != ty_pl.ty.childType(zcu).toIntern()) return null;
     return vector;
+}
+
+/// The type to move an array with that has the same bytes as the vector `vector_ty`, if one move can do it. The size
+/// of the type is that of the array, so nothing behind the array is accessed.
+fn arrayAsVectorType(l: *Legalize, array_ty: Type, vector_ty: Type) Error!?Type {
+    const pt = l.pt;
+    const size = array_ty.abiSize(pt.zcu);
+    if (size == vector_ty.abiSize(pt.zcu)) return vector_ty;
+    return switch (size) {
+        2, 4, 8 => try pt.intType(.unsigned, @intCast(8 * size)),
+        else => null,
+    };
+}
+
+/// The type of `ptr`, a pointer to an array, for an access as `child`, or `null` if the access has to stay as it is.
+fn ptrToArrayAs(l: *Legalize, ptr: Air.Inst.Ref, child: Type) Error!?Type {
+    const zcu = l.pt.zcu;
+    var info = l.typeOf(ptr).ptrInfo(zcu);
+    if (info.flags.is_volatile or info.flags.size != .one or info.packed_offset.host_size != 0) return null;
+    if (info.flags.alignment == .none) info.flags.alignment = Type.fromInterned(info.child).abiAlignment(zcu);
+    info.child = child.toIntern();
+    return try l.pt.ptrType(info);
+}
+
+/// If the operand of the `array_to_vector` `inst` was loaded right before it, loads the vector instead. The load of an
+/// array is split at the borders of the elements, and a load of the whole vector would wait for all the pieces.
+fn loadVectorBlockPayload(l: *Legalize, inst: Air.Inst.Index, body_start: usize, body_index: usize) Error!?Air.Inst.Data {
+    const ty_op = l.air_instructions.items(.data)[@backingInt(inst)].ty_op;
+    const load = ty_op.operand.toIndex() orelse return null;
+    var index = body_index;
+    while (true) {
+        if (index == 0) return null;
+        index -= 1;
+        const before: Air.Inst.Index = @fromBackingInt(@intCast(l.air_extra.items[body_start + index]));
+        const tag = l.air_instructions.items(.tag)[@backingInt(before)];
+        if (before == load) if (tag == .load) break else return null;
+        switch (tag) {
+            .load, .dbg_stmt, .dbg_empty_stmt => {},
+            else => return null, // It could write to the memory.
+        }
+    }
+    const ptr = l.air_instructions.items(.data)[@backingInt(load)].ty_op.operand;
+    const load_ty = try l.arrayAsVectorType(l.typeOf(ty_op.operand), ty_op.ty) orelse return null;
+    const ptr_ty = try l.ptrToArrayAs(ptr, load_ty) orelse return null;
+
+    var inst_buf: [4]Air.Inst.Index = undefined;
+    var main_block: Block = .init(&inst_buf);
+    try l.air_instructions.ensureUnusedCapacity(l.pt.zcu.gpa, inst_buf.len);
+    var result = main_block.addTyOp(l, .load, load_ty, main_block.addPtrCast(l, ptr_ty, ptr)).toRef();
+    if (load_ty.toIntern() != ty_op.ty.toIntern())
+        result = main_block.addTyOp(l, .bit_cast, ty_op.ty, result).toRef()
+    else
+        _ = main_block.stealCapacity(1);
+    main_block.addBr(l, inst, result);
+    return .{ .ty_pl = .{ .ty = ty_op.ty, .payload = try l.addBlockBody(main_block.body()) } };
+}
+
+/// If the `store` `inst` stores an array that was made from a vector, stores the vector instead.
+fn storeVectorBlockPayload(l: *Legalize, inst: Air.Inst.Index) Error!?Air.Inst.Data {
+    const zcu = l.pt.zcu;
+    const bin_op = l.air_instructions.items(.data)[@backingInt(inst)].bin_op;
+    const cast = bin_op.rhs.toIndex() orelse return null;
+    if (l.air_instructions.items(.tag)[@backingInt(cast)] != .bit_cast) return null;
+    const array_ty = l.typeOf(bin_op.rhs);
+    const vector = l.air_instructions.items(.data)[@backingInt(cast)].ty_op.operand;
+    const vector_ty = l.typeOf(vector);
+    if (array_ty.zigTypeTag(zcu) != .array or !vector_ty.isVector(zcu)) return null;
+    if (array_ty.sentinel(zcu) != null or !elemHasNoPadding(array_ty.childType(zcu), zcu)) return null;
+    const store_ty = try l.arrayAsVectorType(array_ty, vector_ty) orelse return null;
+    const ptr_ty = try l.ptrToArrayAs(bin_op.lhs, store_ty) orelse return null;
+
+    var inst_buf: [4]Air.Inst.Index = undefined;
+    var main_block: Block = .init(&inst_buf);
+    try l.air_instructions.ensureUnusedCapacity(zcu.gpa, inst_buf.len);
+    var value = vector;
+    if (store_ty.toIntern() != vector_ty.toIntern())
+        value = main_block.addTyOp(l, .bit_cast, store_ty, vector).toRef()
+    else
+        _ = main_block.stealCapacity(1);
+    _ = main_block.addBinOp(l, .store, main_block.addPtrCast(l, ptr_ty, bin_op.lhs), value);
+    main_block.addBr(l, inst, .void_value);
+    return .{ .ty_pl = .{ .ty = .void, .payload = try l.addBlockBody(main_block.body()) } };
 }
 
 fn arrayToVectorBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst.Data {

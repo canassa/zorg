@@ -10,6 +10,7 @@ test {
     _ = @import("behavior/array.zig");
     _ = @import("behavior/array_vector.zig");
     _ = @import("behavior/atomics.zig");
+    _ = @import("behavior/atomics_16_bytes.zig");
     _ = @import("behavior/auto_inline.zig");
     _ = @import("behavior/backing_int.zig");
     _ = @import("behavior/basic.zig");

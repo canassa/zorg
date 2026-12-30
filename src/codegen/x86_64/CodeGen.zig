@@ -182907,6 +182907,7 @@ fn atomicRmw(
 
 fn airAtomicLoad(self: *CodeGen, inst: Air.Inst.Index) !void {
     const atomic_load = self.air.instructions.items(.data)[@backingInt(inst)].atomic_load;
+    if (self.typeOfIndex(inst).abiSize(self.pt.zcu) > 8) return self.atomicLoad16(inst, atomic_load.ptr);
     const result: MCValue = result: {
         const ptr_ty = self.typeOf(atomic_load.ptr);
         const ptr_mcv = try self.resolveInst(atomic_load.ptr);
@@ -182918,10 +182919,7 @@ fn airAtomicLoad(self: *CodeGen, inst: Air.Inst.Index) !void {
 
         const unused = self.liveness.isUnused(inst);
 
-        const dst_mcv: MCValue = if (ptr_ty.childType(self.pt.zcu).abiSize(self.pt.zcu) > 8)
-            // It does not fit where the pointer is.
-            try self.allocRegOrMem(inst, false)
-        else if (unused)
+        const dst_mcv: MCValue = if (unused)
             .{ .register = try self.register_manager.allocReg(null, self.regSetForType(ptr_ty.childType(self.pt.zcu))) }
         else if (self.reuseOperand(inst, atomic_load.ptr, 0, ptr_mcv))
             ptr_mcv
@@ -182933,6 +182931,41 @@ fn airAtomicLoad(self: *CodeGen, inst: Air.Inst.Index) !void {
         break :result if (unused) .unreach else dst_mcv;
     };
     return self.finishAir(inst, result, .{ atomic_load.ptr, .none, .none });
+}
+
+/// Copies can go in halves, this must not. As in LLVM, that takes a vector load if there is AVX, because such CPUs do
+/// aligned ones in one piece, and otherwise an exchange of zero with zero. `Sema` makes sure that there is `cx16`.
+fn atomicLoad16(self: *CodeGen, inst: Air.Inst.Index, ptr: Air.Inst.Ref) !void {
+    const unused = self.liveness.isUnused(inst);
+    const has_avx = self.hasFeature(.avx);
+    const maybe_locks: ?[4]RegisterLock = if (has_avx) null else locks: {
+        try self.spillEflagsIfOccupied();
+        try self.spillRegisters(&.{ .rax, .rdx, .rbx, .rcx });
+        break :locks self.register_manager.lockRegsAssumeUnused(4, .{ .rax, .rdx, .rbx, .rcx });
+    };
+    defer if (maybe_locks) |locks| for (locks) |lock| self.register_manager.unlockReg(lock);
+
+    const ptr_mcv = try self.resolveInst(ptr);
+    const ptr_mem: Memory = switch (ptr_mcv) {
+        .immediate, .register, .register_offset, .lea_frame => try ptr_mcv.deref().mem(self, .{ .size = .xword }),
+        else => .{
+            .base = .{ .reg = try self.copyToTmpRegister(self.typeOf(ptr), ptr_mcv) },
+            .mod = .{ .rm = .{ .size = .xword } },
+        },
+    };
+    // Nothing below allocates a general purpose register, so the one with the pointer keeps it.
+    const dst_mcv: MCValue = if (unused) .unreach else try self.allocRegOrMem(inst, false);
+    if (has_avx) {
+        const reg = (try self.register_manager.allocReg(null, abi.RegisterClass.sse)).to128();
+        try self.asmRegisterMemory(.{ .v_dqa, .mov }, reg, ptr_mem);
+        if (!unused) try self.asmMemoryRegister(.{ .v_dqu, .mov }, try dst_mcv.mem(self, .{ .size = .xword }), reg);
+    } else {
+        for ([_]Register{ .eax, .edx, .ebx, .ecx }) |reg| try self.asmRegisterRegister(.{ ._, .xor }, reg, reg);
+        try self.asmMemory(.{ .@"lock _16b", .cmpxchg }, ptr_mem);
+        if (!unused) for ([_]Register{ .rax, .rdx }, [_]i32{ 0, 8 }) |reg, disp|
+            try self.asmMemoryRegister(.{ ._, .mov }, try dst_mcv.mem(self, .{ .size = .qword, .disp = disp }), reg);
+    }
+    return self.finishAir(inst, dst_mcv, .{ ptr, .none, .none });
 }
 
 fn airAtomicStore(self: *CodeGen, inst: Air.Inst.Index, order: std.lang.AtomicOrder) !void {

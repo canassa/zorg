@@ -2093,8 +2093,11 @@ pub fn genDebugLineHeader(
     for (unit.files.keys()) |zfi| {
         const zf = zcu.fileByIndex(zfi);
         try dwarf.strp(&dwarf.debug_line_str, dlh_nw, zf.sub_file_path);
-        const di =
-            if (zcu.alive_files.contains(zfi)) unit.dirs.getIndex(dwarf.getUnit(zf.mod.?)).? else 0;
+        // A file that is gone or that moved to another module stays in the list, but nothing refers to it.
+        const di: usize = if (zcu.alive_files.contains(zfi))
+            unit.dirs.getIndex(dwarf.getUnit(zf.mod.?)) orelse 0
+        else
+            0;
         switch (directory_index_form) {
             else => unreachable,
             .data1 => try dlh_w.writeByte(@intCast(di)),

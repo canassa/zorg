@@ -16,6 +16,8 @@ records: std.ArrayList(Record) = .empty,
 /// Set once all code is at its place. From then on, `Emit` goes through the instructions of `records`.
 is_final: bool = false,
 next_record: usize = 0,
+/// Set if there is debug info for code that `ColdPaths` moved.
+moved: ?MovedScopes = null,
 /// Null if nothing moves.
 relax: ?Relax = null,
 /// For `records`.
@@ -54,6 +56,7 @@ pub fn init(mode: Relax.Mode, optimize_mode: std.lang.Optimize) ?LateOffsets {
 pub fn deinit(late: *LateOffsets, gpa: Allocator) void {
     late.relocs.deinit(gpa);
     late.records.deinit(gpa);
+    if (late.moved) |*moved| moved.deinit(gpa);
     if (late.relax) |*relax| relax.deinit(gpa);
     late.jumps.deinit(gpa);
     late.blocks.deinit(gpa);
@@ -72,7 +75,8 @@ pub fn at(late: *const LateOffsets, offset: u32) u32 {
 /// The next instruction to go through a second time, after all code is emitted.
 pub fn nextInst(late: *LateOffsets, emit: *Emit) Emit.Error!?Mir.Inst.Index {
     if (!late.is_final) try late.finish(emit);
-    if (late.next_record == late.records.items.len) return null;
+    if (late.next_record == late.records.items.len)
+        return if (late.moved) |*moved| try moved.nextInst(emit, late.records.items) else null;
     return late.records.items[late.next_record].inst;
 }
 
@@ -88,17 +92,27 @@ pub fn postpone(late: *LateOffsets, emit: *Emit, inst: Mir.Inst.Index, kind: Rec
         emit.debug_offset = try late.nextOffset(gpa);
         return false;
     }
+    if (emit.lower.mir.instructions.items(.ops)[inst] == .pseudo_dbg_moved_from_i and late.moved == null) late.moved = .{};
     try late.records.append(gpa, .{ .inst = inst, .offset = @intCast(emit.w.end) });
     return true;
 }
 
 /// The final offset of the next record.
 fn nextOffset(late: *LateOffsets, gpa: Allocator) Allocator.Error!u32 {
-    const record = late.records.items[late.next_record];
+    if (late.next_record == late.records.items.len) return late.records.items[late.moved.?.currentRecord()].offset;
+    const record = &late.records.items[late.next_record];
     late.next_record += 1;
     const offset = if (late.relax != null) late.cursor.at(record.offset) else record.offset;
     try late.addPlace(gpa, .debug_info, record.offset, offset);
+    record.offset = offset;
     return offset;
+}
+
+/// Goes through debug info that `postpone` returned false for, if the order matters. See `MovedScopes.handle`.
+pub fn handleMoved(late: *LateOffsets, emit: *Emit, inst: Mir.Inst) Emit.Error!bool {
+    const moved = if (late.moved) |*moved| moved else return false;
+    const is_first_pass = moved.order == null;
+    return moved.handle(emit, if (is_first_pass) late.next_record - 1 else moved.currentRecord(), inst);
 }
 
 /// Moves the code, and passes on what was waiting for that.
@@ -219,6 +233,7 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const Emit = @import("Emit.zig");
 const Mir = @import("Mir.zig");
+const MovedScopes = @import("MovedScopes.zig");
 const Relax = @import("Relax.zig");
 const RelaxCheck = @import("RelaxCheck.zig");
 const std = @import("std");

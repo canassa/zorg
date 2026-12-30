@@ -829,6 +829,8 @@ const compile_usage =
     \\                               verify to check each function
     \\  --debug-proven-checks=[mode] Remove safety checks that are proven: on, off, count to print how many, or
     \\                               verify to keep them as an illegal instruction instead of a panic
+    \\  --debug-cold-paths=[on]      Move code that is not expected to run behind the end of the function also
+    \\                               with debug info in the x86_64 backend: on or off
     \\  --debug-registers=[g,v,s,r]  Leave the register allocator of the x86_64 backend [g] general
     \\                               purpose and [v] vector registers (0 for all), chosen with the
     \\                               seed [s], in functions with a hash in the range [r] (0-ffff)
@@ -965,6 +967,7 @@ fn buildOutputType(
     var debug_inline_stats = false;
     var debug_slots: @FieldType(Compilation.CreateOptions, "debug_slots") = .on;
     var debug_slot_registers = true;
+    var debug_cold_paths = false;
     var debug_rotation: u32 = 4;
     var debug_relax: @FieldType(Compilation.CreateOptions, "debug_relax") = .on;
     var debug_proven_checks: @FieldType(Compilation.CreateOptions, "debug_proven_checks") = .on;
@@ -1544,6 +1547,14 @@ fn buildOutputType(
                         } else if (mem.eql(u8, rest, "off")) {
                             debug_slot_registers = false;
                         } else fatal("expected 'on' or 'off' after --debug-slot-registers=, found '{s}'", .{rest});
+                    } else if (mem.cutPrefix(u8, arg, "--debug-cold-paths=")) |rest| {
+                        if (!build_options.enable_debug_extensions) {
+                            warn("Zig was compiled without debug extensions. --debug-cold-paths has no effect.", .{});
+                        } else if (mem.eql(u8, rest, "on")) {
+                            debug_cold_paths = true;
+                        } else if (mem.eql(u8, rest, "off")) {
+                            debug_cold_paths = false;
+                        } else fatal("expected 'on' or 'off' after --debug-cold-paths=, found '{s}'", .{rest});
                     } else if (mem.cutPrefix(u8, arg, "--debug-rotation=")) |rest| {
                         if (build_options.enable_debug_extensions) {
                             debug_rotation = std.fmt.parseInt(u32, rest, 10) catch
@@ -3848,6 +3859,7 @@ fn buildOutputType(
         .debug_inline_stats = debug_inline_stats,
         .debug_slots = debug_slots,
         .debug_slot_registers = debug_slot_registers,
+        .debug_cold_paths = debug_cold_paths,
         .debug_rotation = debug_rotation,
         .debug_relax = debug_relax,
         .debug_proven_checks = debug_proven_checks,

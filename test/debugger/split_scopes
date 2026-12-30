@@ -1,0 +1,134 @@
+#exe {
+-Osafe
+--debug-cold-paths=on
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+var total: u64 = 0;
+
+noinline fn report(x: u64) void {
+    total +%= x;
+    trace();
+}
+/// The calls are not expected to run, so their code is behind the rest of the function. The two of `inner` are in more
+/// than one piece then, just like the call of `outer` around them.
+inline fn inner(x: u64) void {
+    total +%= x;
+    if (x > 2) {
+        @branchHint(.cold);
+        report(x);
+    }
+    total *%= 3;
+    if (x > 3) {
+        @branchHint(.cold);
+        report(x + 1);
+    }
+    total +%= 1;
+}
+inline fn outer(x: u64) void {
+    inner(x);
+    inner(x + 1);
+}
+noinline fn work(x: u64) void {
+    outer(x);
+    total ^= x;
+}
+pub fn main() void {
+    openable();
+    work(3);
+}
+
+noinline fn trace() void {
+    var addrs: [16]usize = undefined;
+    const st = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &addrs);
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    std.debug.writeStackTrace(&st, .{ .writer = &w, .mode = .no_color }) catch {};
+    var it = std.mem.splitScalar(u8, w.buffered(), '\n');
+    while (it.next()) |line| {
+        const start = std.mem.find(u8, line, "main.zig:") orelse continue;
+        const end = std.mem.find(u8, line, ": 0x") orelse continue;
+        const name = std.mem.find(u8, line, " in ") orelse continue;
+        print("{s}{s}\n", .{ line[start..end], line[name..] });
+    }
+    print("\n", .{});
+}
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+fn print(comptime fmt: []const u8, args: anytype) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    w.interface.print(fmt, args) catch {};
+}
+#}
+#update
+#check gdb {
+(gdb) break main.report
+Breakpoint 1 at 0x#...: file main.zig, line 5.
+(gdb) run
+#...
+Breakpoint 1, main.report (x=<optimized out>) at main.zig:5
+5	    total +%= x;
+(gdb) backtrace 5
+#0  main.report (x=<optimized out>) at main.zig:5
+#1  0x#... in inner (#...main.zig:14
+#2  outer (#...main.zig:24
+#3  main.work (x=<optimized out>) at main.zig:28
+#4  0x#... in main.main () at #...main.zig:33
+(gdb) up
+#1  0x#... in inner (#...main.zig:14
+14	        report(x);
+(gdb) continue
+main.zig:6:10 in report (main.zig)
+main.zig:14:15 in inner (main.zig)
+main.zig:24:10 in outer (main.zig)
+main.zig:28:10 in work (main.zig)
+main.zig:33:9 in main (std.zig)
+
+
+Breakpoint 1, main.report (x=<optimized out>) at main.zig:5
+5	    total +%= x;
+(gdb) backtrace 5
+#0  main.report (x=<optimized out>) at main.zig:5
+#1  0x#... in inner (#...main.zig:14
+#2  outer (#...main.zig:25
+#3  main.work (x=<optimized out>) at main.zig:28
+#4  0x#... in main.main () at #...main.zig:33
+(gdb) up
+#1  0x#... in inner (#...main.zig:14
+14	        report(x);
+(gdb) continue
+main.zig:6:10 in report (main.zig)
+main.zig:14:15 in inner (main.zig)
+main.zig:25:10 in outer (main.zig)
+main.zig:28:10 in work (main.zig)
+main.zig:33:9 in main (std.zig)
+
+
+Breakpoint 1, main.report (x=<optimized out>) at main.zig:5
+5	    total +%= x;
+(gdb) backtrace 5
+#0  main.report (x=<optimized out>) at main.zig:5
+#1  0x#... in inner (#...main.zig:19
+#2  outer (#...main.zig:25
+#3  main.work (x=<optimized out>) at main.zig:28
+#4  0x#... in main.main () at #...main.zig:33
+(gdb) up
+#1  0x#... in inner (#...main.zig:19
+19	        report(x + 1);
+(gdb) continue
+main.zig:6:10 in report (main.zig)
+main.zig:19:15 in inner (main.zig)
+main.zig:25:10 in outer (main.zig)
+main.zig:28:10 in work (main.zig)
+main.zig:33:9 in main (std.zig)
+
+#}

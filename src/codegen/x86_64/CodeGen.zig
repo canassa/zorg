@@ -1200,7 +1200,7 @@ fn generateInner(
             .tag = .pseudo,
             .ops = .pseudo_cfi_def_cfa_ri_s,
             .data = .{ .ri = .{ .r1 = .rbp, .i = 16 } },
-        });
+        }, !mod.strip);
         Jumps.simplify(function.mir_instructions.slice(), function.mir_table.items);
     }
 
@@ -1435,7 +1435,12 @@ fn formatWipMir(data: FormatWipMirData, w: *Writer) Writer.Error!void {
             .pseudo_dbg_arg_i_s, .pseudo_dbg_var_i_s => try w.print(" {d}", .{
                 @as(i32, @bitCast(mir_inst.data.i.i)),
             }),
-            .pseudo_dbg_arg_i_u, .pseudo_dbg_var_i_u => try w.print(" {d}", .{
+            .pseudo_dbg_arg_i_u,
+            .pseudo_dbg_var_i_u,
+            .pseudo_dbg_moved_from_i,
+            .pseudo_dbg_moved_start_i,
+            .pseudo_dbg_moved_end_i,
+            => try w.print(" {d}", .{
                 mir_inst.data.i.i,
             }),
             .pseudo_dbg_arg_i_64, .pseudo_dbg_var_i_64 => try w.print(" {d}", .{
@@ -2660,14 +2665,19 @@ fn genBranch(cg: *CodeGen, body: []const Air.Inst.Index, hint: std.lang.BranchHi
     });
 }
 
-/// Everything since `start` is not expected to run. Debug info does not allow to move it, the
-/// scopes and inlined calls that it is in must not be split.
+/// Everything since `start` is not expected to run.
 fn addColdPath(cg: *CodeGen, start: Mir.Inst.Index, diverges: bool) !void {
-    if (cg.mod.strip) try cg.cold_paths.append(cg.gpa, .{
+    if (cg.movesColdPaths()) try cg.cold_paths.append(cg.gpa, .{
         .start = start,
         .end = @intCast(cg.mir_instructions.len),
         .diverges = diverges,
     });
+}
+
+/// With debug info, `Emit` can only write scopes that are in more than one piece once all code is known.
+fn movesColdPaths(cg: *const CodeGen) bool {
+    const comp = cg.pt.zcu.comp;
+    return cg.mod.strip or comp.debug_cold_paths and cg.mod.optimize_mode != .debug and comp.debug_relax != .off;
 }
 
 fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {

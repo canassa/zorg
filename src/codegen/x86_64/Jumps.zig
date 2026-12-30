@@ -70,7 +70,7 @@ fn skipEmpty(insts: Slice, start: Mir.Inst.Index) Mir.Inst.Index {
     const ops = insts.items(.ops);
     var index = start;
     while (index < insts.len) : (index += 1) switch (ops[index]) {
-        .pseudo_dbg_enter_block_none, .pseudo_dbg_leave_block_none, .pseudo_dead_none => {},
+        .pseudo_dbg_enter_block_none, .pseudo_dbg_leave_block_none, .pseudo_dbg_moved_from_i, .pseudo_dead_none => {},
         else => break,
     };
     return index;
@@ -93,7 +93,7 @@ fn startsStatement(insts: Slice, index: Mir.Inst.Index) bool {
         prev -= 1;
         if (insts.items(.tag)[prev] != .pseudo) return false;
         switch (insts.items(.ops)[prev]) {
-            .pseudo_dbg_enter_block_none, .pseudo_dbg_leave_block_none, .pseudo_dead_none => {},
+            .pseudo_dbg_enter_block_none, .pseudo_dbg_leave_block_none, .pseudo_dbg_moved_from_i, .pseudo_dead_none => {},
             else => return true,
         }
     }

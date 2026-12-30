@@ -130,6 +130,9 @@ pub const Func = struct {
     debug_line_ni: link.MappedFile.Node.Index.Optional,
     /// The offset of this function's length in the range list of its unit, once it has a range.
     range_length_offset: ?u32,
+    /// The range lists of scopes that are in more than one piece, once there was one.
+    scope_lists_ni: link.MappedFile.Node.Index.Optional,
+    scope_lists_size: usize,
     /// Only populated for incremental compilation.
     line_refs: std.ArrayList(LineRefs.Ref),
 
@@ -729,7 +732,13 @@ pub const WipFunc = struct {
             abbrev_code_offset: usize,
             low_pc: usize,
             high_pc_offset: usize,
+            /// Only with `enterScope`.
+            abbrevs: ScopeAbbrevs = undefined,
         }),
+        /// The pieces of all scopes with more than one, and where those of each scope end.
+        split_pieces: std.ArrayList(link.DebugScope.Piece),
+        split_scopes: std.ArrayList(u32),
+        scope_lists_size: usize,
         info_writer: link.MappedFile.Node.Writer,
         info_func_length_offset: usize,
         line_writer: link.MappedFile.Node.Writer,
@@ -742,6 +751,9 @@ pub const WipFunc = struct {
             fi.get(debug.wip_func.dwarf).line_refs.clearRetainingCapacity();
             debug.is_empty = true;
             debug.blocks = .empty;
+            debug.split_pieces = .empty;
+            debug.split_scopes = .empty;
+            debug.scope_lists_size = 0;
         }
 
         pub fn deinit(debug: *Debug) void {
@@ -749,6 +761,8 @@ pub const WipFunc = struct {
             debug.line_writer.deinit();
             debug.info_writer.deinit();
             debug.blocks.deinit(gpa);
+            debug.split_pieces.deinit(gpa);
+            debug.split_scopes.deinit(gpa);
             debug.wip_func.deinit();
             debug.* = undefined;
         }
@@ -1167,14 +1181,34 @@ pub const WipFunc = struct {
             column: u32,
         ) link.EmitError!void {
             const dwarf = debug.wip_func.dwarf;
-            const pt = debug.pt;
-            const zcu = pt.zcu;
-            const block = try debug.blocks.addOne(zcu.gpa);
+            const block = try debug.blocks.addOne(debug.pt.zcu.gpa);
 
             const di_nw = &debug.info_writer;
             const di_w = &di_nw.interface;
             block.abbrev_code_offset = di_w.end;
-            try dwarf.abbrevCode(di_nw, .inlined_func);
+            try debug.genInlinedCall(.inlined_func, func, line, column);
+            block.low_pc = code_offset;
+            try dwarf.addrSym(di_nw, debug.wip_func.func_si, code_offset);
+            block.high_pc_offset = di_w.end;
+            try di_w.writeInt(u32, 0, dwarf.endian);
+            try debug.setInlineFunc(func);
+            debug.is_empty = true;
+        }
+
+        /// Writes the start of an entry for a call of `func` in the current function, all but its place.
+        fn genInlinedCall(
+            debug: *Debug,
+            abbrev_code: AbbrevCode,
+            func: InternPool.Index,
+            line: u32,
+            column: u32,
+        ) link.EmitError!void {
+            const dwarf = debug.wip_func.dwarf;
+            const pt = debug.pt;
+            const zcu = pt.zcu;
+            const di_nw = &debug.info_writer;
+            const di_w = &di_nw.interface;
+            try dwarf.abbrevCode(di_nw, abbrev_code);
             try dwarf.refConst(pt, di_nw, .fromInterned(func));
             const caller_nav = zcu.intern_pool.getNav(zcu.funcInfo(debug.wip_func.func).owner_nav);
             const caller_inst = caller_nav.srcInst(&zcu.intern_pool);
@@ -1192,12 +1226,102 @@ pub const WipFunc = struct {
                 .addend = line,
             }) else try di_w.writeInt(u32, caller_line + 1 + line, dwarf.endian);
             try di_w.writeUleb128(column + 1);
-            block.low_pc = code_offset;
-            try dwarf.addrSym(di_nw, debug.wip_func.func_si, code_offset);
-            block.high_pc_offset = di_w.end;
-            try di_w.writeInt(u32, 0, dwarf.endian);
-            try debug.setInlineFunc(func);
+        }
+
+        /// The function whose source is being compiled, an inlined one or the function itself.
+        pub fn currentFunc(debug: *const Debug) InternPool.Index {
+            return debug.wip_func.func;
+        }
+
+        /// Like `enterBlock` and `enterInlineFunc`, but for a scope with all of its places, after all lines.
+        pub fn enterScope(debug: *Debug, scope: link.DebugScope) link.Error!void {
+            return debug.enterScopeInner(scope) catch |err| switch (err) {
+                else => |e| e,
+                error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.info_writer),
+            };
+        }
+        fn enterScopeInner(debug: *Debug, scope: link.DebugScope) link.EmitError!void {
+            const dwarf = debug.wip_func.dwarf;
+            const gpa = debug.pt.zcu.gpa;
+            const di_nw = &debug.info_writer;
+            const di_w = &di_nw.interface;
+            const abbrevs: ScopeAbbrevs = .of(scope);
+            try debug.blocks.append(gpa, .{
+                .abbrev_code_offset = di_w.end,
+                .low_pc = undefined,
+                .high_pc_offset = undefined,
+                .abbrevs = abbrevs,
+            });
+            if (scope.call) |call| {
+                const func = debug.wip_func.func;
+                defer debug.wip_func.func = func;
+                debug.wip_func.func = call.caller;
+                try debug.genInlinedCall(abbrevs.withChildren(), call.func, call.line, call.column);
+            } else try dwarf.abbrevCode(di_nw, abbrevs.withChildren());
+            if (scope.pieces.len == 1) {
+                const piece = scope.pieces[0];
+                try dwarf.addrSym(di_nw, debug.wip_func.func_si, piece.start);
+                try di_w.writeInt(u32, piece.end - piece.start, dwarf.endian);
+            } else {
+                // The relocations of the lists have to stay together, so `genScopeLists` writes them later.
+                if (debug.scope_lists_size == 0) debug.scope_lists_size = Rnglists.tableOffset(dwarf);
+                const ni = if (dwarf.lf.cast(.elf2)) |elf| try elf.scopeListsNode(debug.fi) else unreachable;
+                try dwarf.secOffset(di_nw, ni, debug.scope_lists_size);
+                try debug.split_pieces.appendSlice(gpa, scope.pieces);
+                try debug.split_scopes.append(gpa, @intCast(debug.split_pieces.items.len));
+                debug.scope_lists_size += 1 + @backingInt(dwarf.address_size) + 1;
+                for (scope.pieces) |piece| debug.scope_lists_size += 1 + uleb128Size(piece.start) + uleb128Size(piece.end);
+            }
             debug.is_empty = true;
+        }
+
+        pub fn leaveScope(debug: *Debug) link.Error!void {
+            return debug.leaveScopeInner() catch |err| switch (err) {
+                else => |e| e,
+                error.WriteFailed => return debug.wip_func.dwarf.reportWriteError(&debug.info_writer),
+            };
+        }
+        fn leaveScopeInner(debug: *Debug) link.EmitError!void {
+            const block = debug.blocks.pop().?;
+            const di_nw = &debug.info_writer;
+            const di_w = &di_nw.interface;
+            if (debug.is_empty) switch (block.abbrevs) {
+                inline else => |abbrevs| {
+                    const size = comptime uleb128Size(@backingInt(abbrevs.withChildren()));
+                    std.leb.writeUnsignedFixed(
+                        size,
+                        di_w.buffered()[block.abbrev_code_offset..][0..size],
+                        @intCast(try debug.wip_func.dwarf.refAbbrevCode(di_nw.mf, abbrevs.withoutChildren())),
+                    );
+                },
+            } else try di_w.writeUleb128(@backingInt(AbbrevCode.null));
+            debug.is_empty = false;
+        }
+
+        /// Writes the lists that `enterScope` refers to, as a unit of `.debug_rnglists`. Their addresses are offsets in
+        /// the function. The readers of GNU binutils know this kind of list, but none with an index into `.debug_addr`.
+        pub fn genScopeLists(debug: *Debug, nw: *link.MappedFile.Node.Writer) link.EmitError!void {
+            const dwarf = debug.wip_func.dwarf;
+            const w = &nw.interface;
+            try dwarf.genUnitLength(w);
+            try w.writeInt(u16, 5, dwarf.endian);
+            try w.writeAll(&.{ @backingInt(dwarf.address_size), 0 });
+            try w.writeInt(u32, 0, dwarf.endian);
+            assert(w.end == Rnglists.tableOffset(dwarf));
+            var start: u32 = 0;
+            for (debug.split_scopes.items) |end| {
+                try w.writeByte(DW.RLE.base_address);
+                try dwarf.addrSym(nw, debug.wip_func.func_si, 0);
+                for (debug.split_pieces.items[start..end]) |piece| {
+                    try w.writeByte(DW.RLE.offset_pair);
+                    try w.writeUleb128(piece.start);
+                    try w.writeUleb128(piece.end);
+                }
+                try w.writeByte(DW.RLE.end_of_list);
+                start = end;
+            }
+            assert(start == 0 or w.end == debug.scope_lists_size);
+            debug.fi.get(dwarf).scope_lists_size = w.end;
         }
 
         pub fn leaveInlineFunc(
@@ -1581,6 +1705,8 @@ pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
         .debug_info_ni = .none,
         .debug_line_ni = .none,
         .range_length_offset = null,
+        .scope_lists_ni = .none,
+        .scope_lists_size = 0,
         .line_refs = .empty,
     };
     const fi: Func.Index = @fromBackingInt(@intCast(func_gop.index));
@@ -1596,6 +1722,8 @@ pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
             .debug_info_first_node_reloc = .none,
             .debug_line_first_symbol_reloc = .none,
             .debug_line_first_node_reloc = .none,
+            .scope_lists_first_target_reloc = .none,
+            .scope_lists_first_symbol_reloc = .none,
         });
         if (mod.strip) return fi;
         const unit = dwarf.getUnit(mod).get(dwarf);
@@ -4894,6 +5022,39 @@ fn DeclValEnum(comptime T: type) type {
     return @Enum(TagInt, .exhaustive, field_names[0..fields_len], &field_vals);
 }
 
+/// The entries for a scope with `enterScope`.
+pub const ScopeAbbrevs = enum {
+    block,
+    block_ranges,
+    call,
+    call_ranges,
+
+    pub fn of(scope: link.DebugScope) ScopeAbbrevs {
+        const is_split = scope.pieces.len > 1;
+        return if (scope.call == null)
+            if (is_split) .block_ranges else .block
+        else if (is_split) .call_ranges else .call;
+    }
+
+    pub fn withChildren(abbrevs: ScopeAbbrevs) AbbrevCode {
+        return switch (abbrevs) {
+            .block => .block,
+            .block_ranges => .block_ranges,
+            .call => .inlined_func,
+            .call_ranges => .inlined_func_ranges,
+        };
+    }
+
+    pub fn withoutChildren(abbrevs: ScopeAbbrevs) AbbrevCode {
+        return switch (abbrevs) {
+            .block => .empty_block,
+            .block_ranges => .empty_block_ranges,
+            .call => .empty_inlined_func,
+            .call_ranges => .empty_inlined_func_ranges,
+        };
+    }
+};
+
 pub const AbbrevCode = enum {
     null,
     // padding codes must be one byte uleb128 values to function
@@ -5084,6 +5245,10 @@ pub const AbbrevCode = enum {
     unused_unit,
     module,
     module_dependency,
+    empty_block_ranges,
+    block_ranges,
+    empty_inlined_func_ranges,
+    inlined_func_ranges,
 
     const decl_size = uleb128Size(@backingInt(AbbrevCode.decl_func_generic));
     comptime {
@@ -5137,6 +5302,40 @@ pub const AbbrevCode = enum {
         children: bool = false,
         attrs: []const Attr = &.{},
     }).init(.{
+        .empty_block_ranges = .{
+            .tag = .lexical_block,
+            .attrs = &.{
+                .{ .ranges, .sec_offset },
+            },
+        },
+        .block_ranges = .{
+            .tag = .lexical_block,
+            .children = true,
+            .attrs = &.{
+                .{ .ranges, .sec_offset },
+            },
+        },
+        .empty_inlined_func_ranges = .{
+            .tag = .inlined_subroutine,
+            .attrs = &.{
+                .{ .abstract_origin, .ref_addr },
+                .{ .call_file, .udata },
+                .{ .call_line, .data4 },
+                .{ .call_column, .udata },
+                .{ .ranges, .sec_offset },
+            },
+        },
+        .inlined_func_ranges = .{
+            .tag = .inlined_subroutine,
+            .children = true,
+            .attrs = &.{
+                .{ .abstract_origin, .ref_addr },
+                .{ .call_file, .udata },
+                .{ .call_line, .data4 },
+                .{ .call_column, .udata },
+                .{ .ranges, .sec_offset },
+            },
+        },
         .null = undefined,
         .pad_1 = .{
             .tag = .ZIG_padding,

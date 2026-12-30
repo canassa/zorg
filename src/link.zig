@@ -429,6 +429,24 @@ pub const Diags = struct {
     }
 };
 
+/// A block or an inlined call of a function in debug info, once all code of the function is known.
+pub const DebugScope = struct {
+    /// Where its code is, sorted, at least one. There are more if code that is not expected to run moved away.
+    pieces: []const Piece,
+    /// Null for a block.
+    call: ?Call,
+
+    /// Offsets in the function.
+    pub const Piece = struct { start: u32, end: u32 };
+
+    pub const Call = struct {
+        func: InternPool.Index,
+        caller: InternPool.Index,
+        line: u32,
+        column: u32,
+    };
+};
+
 pub const File = struct {
     tag: Tag,
 

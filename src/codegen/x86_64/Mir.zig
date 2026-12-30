@@ -1547,6 +1547,15 @@ pub const Inst = struct {
         /// End of inline function.
         /// Uses `ip_index` payload.
         pseudo_dbg_leave_inline_func,
+        /// The code between the next two is from here, see `ColdPaths`. It is still in the scopes of this place.
+        /// Uses `i` payload, the number of the path.
+        pseudo_dbg_moved_from_i,
+        /// Start of a path that is no longer at its place.
+        /// Uses `i` payload, the number of the path.
+        pseudo_dbg_moved_start_i,
+        /// End of a path that is no longer at its place.
+        /// Uses `i` payload, the number of the path.
+        pseudo_dbg_moved_end_i,
         /// End of function.
         /// Uses `none` payload.
         pseudo_dbg_end_none,

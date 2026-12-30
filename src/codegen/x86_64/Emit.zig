@@ -483,6 +483,7 @@ fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
                 else => {},
             }
             if (try emit.postpone(is_late, mir_index, .debug_info)) continue;
+            if (is_late and try emit.late.?.handleMoved(emit, mir_inst)) continue;
             switch (mir_inst.ops) {
                 else => unreachable,
                 .pseudo_dbg_prologue_end_none => switch (emit.debug_output) {
@@ -705,7 +706,11 @@ fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
                     inline .dwarf, .dwarf2 => |dwarf| try dwarf.genVarArgsDebugInfo(),
                     .eh_frame, .none => {},
                 },
-                .pseudo_dead_none => {},
+                .pseudo_dead_none,
+                .pseudo_dbg_moved_from_i,
+                .pseudo_dbg_moved_start_i,
+                .pseudo_dbg_moved_end_i,
+                => {},
             }
         }
     }
@@ -1210,14 +1215,14 @@ const TableReloc = struct {
     target_offset: i32,
 };
 
-const Loc = struct {
+pub const Loc = struct {
     line: u32,
     column: u32,
     is_stmt: ?bool = null,
     end: bool = false,
 };
 
-fn dbgAdvanceLineAndPc(emit: *Emit, loc: Loc) Error!void {
+pub fn dbgAdvanceLineAndPc(emit: *Emit, loc: Loc) Error!void {
     switch (emit.debug_output) {
         inline .dwarf, .dwarf2 => |dwarf| {
             const delta_line = @as(i33, loc.line) - @as(i33, emit.prev_di_loc.line);
@@ -1226,7 +1231,9 @@ fn dbgAdvanceLineAndPc(emit: *Emit, loc: Loc) Error!void {
             if (loc.is_stmt) |is_stmt| if (is_stmt != emit.prev_di_loc.is_stmt) try dwarf.negateStmt();
             if (loc.column != emit.prev_di_loc.column) try dwarf.setColumn(loc.column);
             try dwarf.advanceLineAndPc(delta_line, delta_pc, loc.end);
+            const is_stmt = loc.is_stmt orelse emit.prev_di_loc.is_stmt;
             emit.prev_di_loc = loc;
+            emit.prev_di_loc.is_stmt = is_stmt;
             emit.prev_di_pc = emit.debug_offset;
         },
         .eh_frame, .none => {},

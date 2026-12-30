@@ -51,7 +51,8 @@ pub fn rotate(
 
         const exit = loop.end - 1;
         if (loop.head_line) |line| new.appendAssumeCapacity(old.get(line));
-        for (loop.head..exit) |index| if (old.items(.ops)[index] != .pseudo_dead_none) {
+        // What moved away from the header is still there only once.
+        for (loop.head..exit) |index| if (old.items(.ops)[index] != .pseudo_dead_none and old.items(.ops)[index] != .pseudo_dbg_moved_from_i) {
             if (isJump(old.items(.tag)[index], old.items(.ops)[index]))
                 new_jumps.appendAssumeCapacity(.{ .from = @intCast(new.len), .to = old.items(.data)[index].inst.inst });
             new.appendAssumeCapacity(old.get(index));
@@ -198,7 +199,7 @@ fn headerEnd(insts: Slice, loop: Loop, max_len: u32, cold: usize) ?Mir.Inst.Inde
     for (loop.head..@min(loop.jump, loop.head + max_distance)) |index| {
         const op = insts.items(.ops)[index];
         const tag = insts.items(.tag)[index];
-        if (op == .pseudo_dead_none or isLine(op)) continue;
+        if (op == .pseudo_dead_none or op == .pseudo_dbg_moved_from_i or isLine(op)) continue;
         if (len == max_len) return null;
         len += 1;
         if (isJump(tag, op)) {

@@ -196,6 +196,8 @@ debug_rotation: u32,
 debug_relax: RelaxMode,
 /// `--debug-proven-checks`
 debug_proven_checks: ProvenChecks.Mode,
+/// `--debug-cold-paths`
+debug_cold_paths: bool,
 /// `--debug-registers`. Always `null` without debug extensions.
 debug_registers: ?RegisterStress,
 alloc_failure_occurred: bool = false,
@@ -1589,6 +1591,7 @@ pub const CreateOptions = struct {
     debug_inline_stats: bool = false,
     debug_slots: SlotsMode = .on,
     debug_slot_registers: bool = true,
+    debug_cold_paths: bool = false,
     debug_rotation: u32 = 4,
     debug_relax: RelaxMode = .on,
     debug_proven_checks: ProvenChecks.Mode = .on,
@@ -2170,6 +2173,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .auto_inline = options.auto_inline,
             .debug_slots = options.debug_slots,
             .debug_slot_registers = options.debug_slot_registers,
+            .debug_cold_paths = options.debug_cold_paths,
             .debug_rotation = options.debug_rotation,
             .debug_relax = options.debug_relax,
             .debug_proven_checks = options.debug_proven_checks,
@@ -2335,6 +2339,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 hash.add(Air.Inline.Override.cacheKey(options.auto_inline));
                 hash.add(options.debug_slots);
                 hash.add(options.debug_slot_registers);
+                hash.add(options.debug_cold_paths);
                 hash.add(options.debug_rotation);
                 hash.add(options.debug_relax);
                 hash.add(options.debug_proven_checks);
@@ -3428,6 +3433,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
         man.hash.add(Air.Inline.Override.cacheKey(comp.auto_inline));
         man.hash.add(comp.debug_slots);
         man.hash.add(comp.debug_slot_registers);
+        man.hash.add(comp.debug_cold_paths);
         man.hash.add(comp.debug_rotation);
         man.hash.add(comp.debug_relax);
         man.hash.add(comp.debug_proven_checks);
@@ -7537,6 +7543,7 @@ fn buildOutputFromZig(
         .auto_inline = if (optimize_mode == .debug) comp.auto_inline else null,
         .debug_slots = comp.debug_slots,
         .debug_slot_registers = comp.debug_slot_registers,
+        .debug_cold_paths = comp.debug_cold_paths,
         .debug_rotation = comp.debug_rotation,
         .debug_relax = comp.debug_relax,
         .debug_proven_checks = comp.debug_proven_checks,

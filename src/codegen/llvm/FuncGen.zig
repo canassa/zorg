@@ -4850,6 +4850,7 @@ fn airBitCast(fg: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!
     }
 
     const llvm_dest_ty = try o.lowerType(dest_ty, .as_value);
+    if (try bool_vector.fromBits(fg, operand, llvm_dest_ty)) |mask| return mask;
     const result = try fg.wip.cast(.bitcast, operand, llvm_dest_ty, "");
     if (safety and dest_ty.zigTypeTag(zcu) == .@"enum" and !dest_ty.isNonexhaustiveEnum(zcu)) {
         const llvm_fn = try o.getIsNamedEnumValueFunction(dest_ty);
@@ -6813,6 +6814,8 @@ fn load(
         }, loaded, llvm_value_ty, "");
     }
 
+    if (try bool_vector.load(fg, access_kind, llvm_value_ty, ptr, llvm_ptr_align)) |mask| return mask;
+
     // `load_ty` is a simple by-val type which requires no special handling.
     return fg.wip.load(access_kind, llvm_value_ty, ptr, llvm_ptr_align, "");
 }
@@ -8499,5 +8502,6 @@ const compilerRtIntAbbrev = target_util.compilerRtIntAbbrev;
 const compilerRtFloatAbbrev = target_util.compilerRtFloatAbbrev;
 
 const llvm = @import("../llvm.zig");
+const bool_vector = @import("bool_vector.zig");
 const Object = llvm.Object;
 const optional_layout_version = llvm.optional_layout_version;

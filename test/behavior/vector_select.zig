@@ -84,17 +84,8 @@ fn testSelect(comptime T: type, comptime len: usize) !void {
     }
 }
 
-/// LLVM gives elements the bit of another one, or stops the compiler, on x86_64 without AVX-512.
-fn isWrongWithLlvm(comptime len: usize) bool {
-    return builtin.zig_backend == .stage2_llvm and builtin.cpu.arch.isX86() and !builtin.cpu.has(.x86, .avx512f) and
-        len > 8 and len != 16 and len != 32 and len != 64;
-}
-
 fn testLengths(comptime T: type) !void {
-    inline for (.{ 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33 }) |len| {
-        if (comptime isWrongWithLlvm(len)) continue; // TODO
-        try testSelect(T, len);
-    }
+    inline for (.{ 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33 }) |len| try testSelect(T, len);
 }
 
 test "@select of integers with a runtime condition" {
@@ -162,10 +153,7 @@ test "@select with a condition of more than one register" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: "unsupported dynamic vector element"
     inline for (.{ u8, u16, f32, u64 }) |T| {
-        inline for (.{ 63, 64, 65, 100, 128, 130 }) |len| {
-            if (comptime isWrongWithLlvm(len)) continue; // TODO
-            try testLong(T, len);
-        }
+        inline for (.{ 63, 64, 65, 100, 128, 130 }) |len| try testLong(T, len);
     }
 }
 

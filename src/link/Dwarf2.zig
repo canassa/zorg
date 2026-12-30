@@ -1765,9 +1765,9 @@ pub fn genUnitPadding(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void
 }
 
 /// Unused space in `.debug_info`. Unlike the other sections, readers visit every unit of this one, so
-/// it must be a valid unit. Its only entry has no attributes and no children. Without an abbreviation table of our own the unit has no
-/// entry at all. The GNU reader takes such a unit for the end of the section, so it must not be in
-/// front of units with content.
+/// it must be a valid unit. Its only entry has no attributes and no children. Without an abbreviation
+/// table of our own the unit has no entry at all. The GNU reader takes such a unit for the end of the
+/// section, so it must not be in front of units with content.
 pub fn genDebugInfoUnitPadding(dwarf: *Dwarf, nw: *link.MappedFile.Node.Writer) link.EmitError!void {
     const w = &nw.interface;
     try dwarf.genUnitLength(w);

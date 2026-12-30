@@ -4274,6 +4274,8 @@ fn genCaptures(
         .nav_val => |capture_nav| {
             const gi = try dwarf.getGlobal(capture_nav);
             try dwarf.abbrevCode(di_nw, .nav_capture);
+            // DWARF wants a type here. The entry of the declaration has the right one, which can change without this type.
+            try dwarf.refType(pt, di_nw, .generic_poison);
             try dwarf.exprLoc(di_nw, .{ .implicit_pointer = .{
                 .node = gi.get(dwarf).debug_info_ni.unwrap().?,
             } });
@@ -4281,6 +4283,8 @@ fn genCaptures(
         .nav_ref => |capture_nav| {
             const gi = try dwarf.getGlobal(capture_nav);
             try dwarf.abbrevCode(di_nw, .nav_capture);
+            // DWARF wants a type here. The entry of the declaration has the right one, which can change without this type.
+            try dwarf.refType(pt, di_nw, .generic_poison);
             try dwarf.exprLoc(di_nw, .{ .stack_value = &.{ .implicit_pointer = .{
                 .node = gi.get(dwarf).debug_info_ni.unwrap().?,
             } } });
@@ -4524,6 +4528,8 @@ fn genDeclInner(
             }
             for (capture_names, captures.get(ip)) |capture_name, capture| {
                 try dwarf.abbrevCode(di_nw, .capture_specification);
+                // It differs between the types that share this declaration.
+                try dwarf.refType(pt, di_nw, .generic_poison);
                 switch (capture.unwrap()) {
                     .@"comptime",
                     .runtime,
@@ -6096,6 +6102,7 @@ pub const AbbrevCode = enum {
         .capture_specification = .{
             .tag = .template_value_parameter,
             .attrs = &.{
+                .{ .type, .ref_addr },
                 .{ .name, .strx },
             },
         },
@@ -6136,6 +6143,7 @@ pub const AbbrevCode = enum {
         .nav_capture = .{
             .tag = .template_value_parameter,
             .attrs = &.{
+                .{ .type, .ref_addr },
                 .{ .location, .exprloc },
             },
         },

@@ -1,0 +1,46 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+/// DWARF wants a type for each template parameter, and llvm-dwarfdump crashes without one. So no kind of entry for them
+/// may lack it.
+pub fn main() !void {
+    const gpa = std.heap.page_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    var elf: std.debug.ElfFile = try .load(gpa, io, file, null, &.none);
+    defer elf.deinit(gpa);
+    var r: std.Io.Reader = .fixed(elf.dwarf.?.section(.debug_abbrev).?);
+    var kinds: u32 = 0;
+    var without_type: u32 = 0;
+    while (r.bufferedLen() > 0) {
+        if (try r.takeLeb128(u64) == 0) continue;
+        const tag = try r.takeLeb128(u64);
+        try r.discardAll(1);
+        var has_type = false;
+        while (true) {
+            const attribute = try r.takeLeb128(u64);
+            const form = try r.takeLeb128(u64);
+            if (form == std.dwarf.FORM.implicit_const) _ = try r.takeLeb128(i64);
+            if (attribute == 0 and form == 0) break;
+            if (attribute == std.dwarf.AT.type) has_type = true;
+        }
+        kinds += 1;
+        switch (tag) {
+            std.dwarf.TAG.template_type_parameter, std.dwarf.TAG.template_value_parameter => if (!has_type) {
+                without_type += 1;
+            },
+            else => {},
+        }
+    }
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    try stdout.interface.print("entries: {}, template parameters without a type: {}\n", .{ kinds > 10, without_type });
+}
+#}
+#update
+#check stdout {
+entries: true, template parameters without a type: 0
+#}

@@ -9128,8 +9128,9 @@ fn zcuFilesReadyInner(elf: *Elf, zcu: *Zcu) Error!void {
 fn flushFiles(elf: *Elf) Error!void {
     const gpa = elf.base.comp.gpa;
     if (elf.shndx.debug_line != .UNDEF) for (elf.dwarf.units) |*unit| {
+        // An update with compile errors does not get here, and the next one may no longer reach the module.
+        if (!unit.alive) continue;
         if (!unit.cleanDebugLineHeaderChanged()) continue;
-        assert(unit.alive);
         const debug_line_header_ni = unit.debug_line_header_ni.unwrap().?;
         try debug_line_header_ni.parent(&elf.mf).unwrap().?.nextMoved(gpa, &elf.mf);
         try debug_line_header_ni.moved(gpa, &elf.mf);

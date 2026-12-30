@@ -458,6 +458,8 @@ const State = struct {
 
     /// Uses `name` for the whole register if nothing else can name it.
     fn copied(state: *State, source: Reg, size: u8, dest_size: u8, name: Value) Reg {
+        // All bytes are copied, with everything that is known about them.
+        if (size == 8 and dest_size == 8 and source.whole.kind != .unknown) return source;
         var from = source;
         if (!from.covers(size) and from.whole.kind != .unknown) {
             from.value = from.whole;
@@ -3045,6 +3047,33 @@ test "the low bytes of a slot whose upper bytes change" {
         const result = Test.check(
             &(head ++ [_]Test.Line{.{ .load = .{ dest, at(slot, 0, read) } }} ++ end),
             &(head ++ [_]Test.Line{.{ .move = .{ dest, source } }} ++ end),
+        );
+        if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
+    }
+}
+
+test "a copy of a whole register has the low byte that came from a slot" {
+    const byte = Test.at(.{ .frame = Test.slot }, 0, .byte);
+    for ([_]struct { []const u8, bool, Test.Line }{
+        .{ "nothing changes", true, .dead },
+        .{ "the slot changes", false, .{ .fill = .{ byte, 5 } } },
+        .{ "the low byte of the copy changes", false, .{ .number = .{ .mov, .al, 5 } } },
+        .{ "the copy changes", false, .{ .number = .{ .mov, .eax, 5 } } },
+    }) |case| {
+        const name, const is_right, const change = case;
+        errdefer std.debug.print("{s}\n", .{name});
+        const head = [_]Test.Line{
+            .{ .store = .{ byte, .dil } },
+            // The bytes above this one keep what they had.
+            .{ .load = .{ .dl, byte } },
+            .{ .move = .{ .rax, .rdx } },
+            .{ .number = .{ .mov, .edx, 7 } },
+            change,
+        };
+        const end = [_]Test.Line{ .{ .store = .{ Test.at(.{ .reg = .rsi }, 0, .byte), .dl } }, .{ .number = .{ .mov, .eax, 0 } }, .ret };
+        const result = Test.check(
+            &(head ++ [_]Test.Line{.{ .load = .{ .dl, byte } }} ++ end),
+            &(head ++ [_]Test.Line{.{ .move = .{ .dl, .al } }} ++ end),
         );
         if (is_right) try result else try std.testing.expectError(error.SlotCheckFailed, result);
     }

@@ -1,0 +1,281 @@
+#exe {
+--dep fast --dep stripped --dep single --dep safe --dep small --dep plain -Mroot=main.zig
+-Ofast -Mfast=fast.zig
+-fstrip -Mstripped=stripped.zig
+-fsingle-threaded -Msingle=single.zig
+-Osafe -Msafe=safe.zig
+-Osmall -Msmall=small.zig
+-fno-error-tracing -Mplain=plain.zig
+#}
+
+#write fast.zig {
+const builtin = @import("builtin");
+pub noinline fn options() []const u8 {
+    return if (builtin.single_threaded) "one thread" else @tagName(builtin.mode);
+}
+#}
+#write stripped.zig {
+const builtin = @import("builtin");
+pub noinline fn options() []const u8 {
+    return if (builtin.single_threaded) "one thread" else @tagName(builtin.mode);
+}
+#}
+#write single.zig {
+const builtin = @import("builtin");
+pub noinline fn options() []const u8 {
+    return if (builtin.single_threaded) "one thread" else @tagName(builtin.mode);
+}
+#}
+#write safe.zig {
+const builtin = @import("builtin");
+pub noinline fn options() []const u8 {
+    return if (builtin.single_threaded) "one thread" else @tagName(builtin.mode);
+}
+#}
+#write small.zig {
+const builtin = @import("builtin");
+pub noinline fn options() []const u8 {
+    return if (builtin.single_threaded) "one thread" else @tagName(builtin.mode);
+}
+#}
+#write plain.zig {
+pub noinline fn options() []const u8 {
+    return "unknown";
+}
+#}
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try w.writeAll("main\n");
+}
+#}
+#update
+#check stdout {
+main
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try w.writeAll("main\n");
+    try w.print("fast {s}\n", .{@import("fast").options()});
+}
+#}
+#update {
+the first import of fast
+#}
+#check stdout {
+main
+fast fast
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try w.writeAll("main\n");
+    try w.print("fast {s}\n", .{@import("fast").options()});
+    try w.print("stripped {s}\n", .{@import("stripped").options()});
+}
+#}
+#update {
+the first import of stripped
+#}
+#check stdout {
+main
+fast fast
+stripped debug
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try w.writeAll("main\n");
+    try w.print("fast {s}\n", .{@import("fast").options()});
+    try w.print("stripped {s}\n", .{@import("stripped").options()});
+    try w.print("single {s}\n", .{@import("single").options()});
+}
+#}
+#update {
+the first import of single
+#}
+#check stdout {
+main
+fast fast
+stripped debug
+single one thread
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try w.writeAll("main\n");
+    try w.print("fast {s}\n", .{@import("fast").options()});
+    try w.print("stripped {s}\n", .{@import("stripped").options()});
+    try w.print("single {s}\n", .{@import("single").options()});
+    try w.print("safe {s}\n", .{@import("safe").options()});
+    try w.print("small {s}\n", .{@import("small").options()});
+}
+#}
+#update {
+two at once
+#}
+#check stdout {
+main
+fast fast
+stripped debug
+single one thread
+safe safe
+small small
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try w.writeAll("main\n");
+    try w.print("fast {s}\n", .{@import("fast").options()});
+    try w.print("stripped {s}\n", .{@import("stripped").options()});
+    try w.print("single {s}\n", .{@import("single").options()});
+    try w.print("safe {s}\n", .{@import("safe").options()});
+    try w.print("small {s}\n", .{@import("small").options()});
+    try w.print("plain {s}\n", .{@import("plain").options()});
+}
+#}
+#update {
+a module without builtin
+#}
+#check stdout {
+main
+fast fast
+stripped debug
+single one thread
+safe safe
+small small
+plain unknown
+#}
+
+#write plain.zig {
+const builtin = @import("builtin");
+pub noinline fn options() []const u8 {
+    return if (builtin.single_threaded) "one thread" else @tagName(builtin.mode);
+}
+#}
+#update {
+it gets its first import of builtin
+#}
+#check stdout {
+main
+fast fast
+stripped debug
+single one thread
+safe safe
+small small
+plain debug
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try w.writeAll("main\n");
+    try w.print("small {s}\n", .{@import("small").options()});
+}
+#}
+#update {
+remove all but one
+#}
+#check stdout {
+main
+small small
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try w.writeAll("main\n");
+    try w.print("fast {s}\n", .{@import("fast").options()});
+    try w.print("stripped {s}\n", .{@import("stripped").options()});
+    try w.print("single {s}\n", .{@import("single").options()});
+    try w.print("safe {s}\n", .{@import("safe").options()});
+    try w.print("small {s}\n", .{@import("small").options()});
+    try w.print("plain {s}\n", .{@import("plain").options()});
+}
+#}
+#update {
+bring them back
+#}
+#check stdout {
+main
+fast fast
+stripped debug
+single one thread
+safe safe
+small small
+plain debug
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try w.writeAll("main\n");
+}
+#}
+#update {
+remove all
+#}
+#check stdout {
+main
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try w.writeAll("main\n");
+    try w.print("fast {s}\n", .{@import("fast").options()});
+    try w.print("stripped {s}\n", .{@import("stripped").options()});
+    try w.print("single {s}\n", .{@import("single").options()});
+    try w.print("safe {s}\n", .{@import("safe").options()});
+    try w.print("small {s}\n", .{@import("small").options()});
+    try w.print("plain {s}\n", .{@import("plain").options()});
+}
+#}
+#update {
+bring them back again
+#}
+#check stdout {
+main
+fast fast
+stripped debug
+single one thread
+safe safe
+small small
+plain debug
+#}

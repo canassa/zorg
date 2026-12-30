@@ -336,6 +336,7 @@ const Node = union(enum) {
     func_debug_info: Dwarf.Func.Index,
     func_debug_line: Dwarf.Func.Index,
     func_scope_lists: Dwarf.Func.Index,
+    func_inline_origin: Dwarf.Func.Index,
     decl_debug_info: Dwarf.Decl.Index,
 
     pub const InputIndex = enum(u32) {
@@ -957,6 +958,8 @@ const dwarf_relocs = struct {
         debug_line_first_node_reloc: NodeReloc.Index,
         scope_lists_first_target_reloc: NodeReloc.Index,
         scope_lists_first_symbol_reloc: SymbolReloc.Index,
+        inline_origin_first_target_reloc: NodeReloc.Index,
+        inline_origin_first_node_reloc: NodeReloc.Index,
     };
     const Decl = struct {
         debug_info_first_target_reloc: NodeReloc.Index,
@@ -2055,6 +2058,7 @@ const NodeReloc = struct {
                     .global_debug_info => |gi| &elf.dwarf_globals.items[@backingInt(gi)].debug_info_first_target_reloc,
                     .func_debug_info => |fi| &elf.dwarf_funcs.items[@backingInt(fi)].debug_info_first_target_reloc,
                     .func_scope_lists => |fi| &elf.dwarf_funcs.items[@backingInt(fi)].scope_lists_first_target_reloc,
+                    .func_inline_origin => |fi| &elf.dwarf_funcs.items[@backingInt(fi)].inline_origin_first_target_reloc,
                     .decl_debug_info => |di| &elf.dwarf_decls.getPtr(di).?.debug_info_first_target_reloc,
                 };
                 first_target_reloc.* = reloc.next;
@@ -4564,6 +4568,7 @@ pub fn symbolForAtom(elf: *Elf, atom: link.File.AtomId) link.File.SymbolId {
         .func_debug_info,
         .func_debug_line,
         .func_scope_lists,
+        .func_inline_origin,
         .decl_debug_info,
         => unreachable,
         inline .nav,
@@ -6588,6 +6593,7 @@ fn getNodeShndx(elf: *const Elf, ni: MappedFile.Node.Index) Section.Index {
         .func_frame_fde,
         .func_debug_info,
         .func_debug_line,
+        .func_inline_origin,
         .decl_debug_info,
         => switch (elf.getNode(ni.parent(&elf.mf).unwrap().?.parent(&elf.mf).unwrap().?)) {
             else => unreachable,
@@ -6634,6 +6640,7 @@ fn getNodeVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
         .func_debug_info,
         .func_debug_line,
         .func_scope_lists,
+        .func_inline_origin,
         .decl_debug_info,
         => elf.computeNodeVAddr(ni),
     };
@@ -6691,6 +6698,7 @@ fn computeNodeVAddr(elf: *Elf, ni: MappedFile.Node.Index) u64 {
         .func_debug_info,
         .func_debug_line,
         .func_scope_lists,
+        .func_inline_origin,
         .decl_debug_info,
         => unreachable,
     };
@@ -6729,6 +6737,7 @@ fn computeNodeSectionOffset(elf: *Elf, ni: MappedFile.Node.Index) u64 {
         .func_debug_info,
         .func_debug_line,
         .func_scope_lists,
+        .func_inline_origin,
         .decl_debug_info,
         => unreachable,
     };
@@ -6859,6 +6868,9 @@ pub fn resetNodeRelocs(elf: *Elf, ni: MappedFile.Node.Index) void {
         },
         .func_scope_lists => |fi| .{
             .first_symbol_reloc = &elf.dwarf_funcs.items[@backingInt(fi)].scope_lists_first_symbol_reloc,
+        },
+        .func_inline_origin => |fi| .{
+            .first_node_reloc = &elf.dwarf_funcs.items[@backingInt(fi)].inline_origin_first_node_reloc,
         },
         .decl_debug_info => |di| .{
             .first_node_reloc = &elf.dwarf_decls.getPtr(di).?.debug_info_first_node_reloc,
@@ -10257,6 +10269,7 @@ fn addNodeRelocAssumeCapacity(
         .global_debug_info => |gi| &elf.dwarf_globals.items[@backingInt(gi)].debug_info_first_target_reloc,
         .func_debug_info => |fi| &elf.dwarf_funcs.items[@backingInt(fi)].debug_info_first_target_reloc,
         .func_scope_lists => |fi| &elf.dwarf_funcs.items[@backingInt(fi)].scope_lists_first_target_reloc,
+        .func_inline_origin => |fi| &elf.dwarf_funcs.items[@backingInt(fi)].inline_origin_first_target_reloc,
         .decl_debug_info => |di| &elf.dwarf_decls.getPtr(di).?.debug_info_first_target_reloc,
     };
     const next = first_target_reloc.*;
@@ -10373,6 +10386,7 @@ fn addGotRelocAssumeCapacity(
         .func_debug_info,
         .func_debug_line,
         .func_scope_lists,
+        .func_inline_origin,
         .decl_debug_info,
         => unreachable, // cannot contain relocs,
         .section,
@@ -11074,6 +11088,20 @@ fn updateFuncInner(
                     // The unit has a new length, also if it is in the same place.
                     try lists_ni.nextMoved(gpa, &elf.mf);
                 }
+                const dwarf = debug.wip_func.dwarf;
+                while (dwarf.pending_inline_origins.pop()) |inlined_func| {
+                    const origin_ni = dwarf.getFuncIfExists(zcu.funcInfo(inlined_func).owner_nav).?.get(dwarf)
+                        .inline_origin_ni.unwrap().?;
+                    try origin_ni.moved(gpa, &elf.mf);
+                    elf.resetNodeRelocs(origin_ni);
+                    var origin_nw: MappedFile.Node.Writer = undefined;
+                    origin_ni.writer(gpa, &elf.mf, &origin_nw);
+                    defer origin_nw.deinit();
+                    dwarf.genInlineOrigin(pt, &origin_nw, inlined_func) catch |err| switch (err) {
+                        else => |e| return e,
+                        error.WriteFailed => return origin_nw.err.?,
+                    };
+                }
                 if (func.analysisUnordered(ip).inferred_error_set) {
                     const ies = ip.getIfExists(.{ .inferred_error_set_type = func_index }).?;
                     if (elf.dwarf.const_pool.getIfExists(ies)) |cpi|
@@ -11243,7 +11271,14 @@ fn isNodeUsed(
             if (ip.getNav(nav_index).getExtern(ip) == null) return false;
             return zcu.isReachable(.wrap(.{ .nav_val = nav_index }));
         },
-        .debug_addr, .const_debug_info, .func_debug_info, .func_debug_line, .func_scope_lists, .func_frame_fde => return false,
+        .debug_addr,
+        .const_debug_info,
+        .func_debug_info,
+        .func_debug_line,
+        .func_scope_lists,
+        .func_inline_origin,
+        .func_frame_fde,
+        => return false,
         else => return true,
     }
 }
@@ -11608,13 +11643,13 @@ fn startIdleProgress(
                 ip.getNav(gi.nav(&elf.dwarf)).fqn.fmt(ip),
             }) catch &name;
         },
-        .func_frame_fde, .func_debug_info, .func_debug_line, .func_scope_lists => |fi, tag| {
+        .func_frame_fde, .func_debug_info, .func_debug_line, .func_scope_lists, .func_inline_origin => |fi, tag| {
             const ip = &elf.base.comp.zcu.?.intern_pool;
             break :name std.mem.print(&name, "{s} info for {f}", .{
                 switch (tag) {
                     else => unreachable,
                     .func_frame_fde => "unwind",
-                    .func_debug_info, .func_scope_lists => "debug",
+                    .func_debug_info, .func_scope_lists, .func_inline_origin => "debug",
                     .func_debug_line => "line",
                 },
                 ip.getNav(fi.nav(&elf.dwarf)).fqn.fmt(ip),
@@ -12307,6 +12342,20 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
                 .first_symbol_reloc = dwarf_func.scope_lists_first_symbol_reloc,
             });
         },
+        .func_inline_origin => |fi| {
+            const dwarf_func = &elf.dwarf_funcs.items[@backingInt(fi)];
+            const target_section_offset = elf.computeNodeSectionOffset(ni);
+            var target_ri = dwarf_func.inline_origin_first_target_reloc;
+            while (target_ri != .none) {
+                const target_reloc = target_ri.get(elf);
+                assert(target_reloc.target == ni);
+                target_reloc.flushMovedTarget(elf, target_section_offset);
+                target_ri = target_reloc.next;
+            }
+            elf.flushMovedNodeRelocs(ni, elf.computeNodeVAddr(ni), .{
+                .first_node_reloc = dwarf_func.inline_origin_first_node_reloc,
+            });
+        },
         .decl_debug_info => |di| {
             const dwarf_decl = &elf.dwarf_decls.get(di).?;
             const target_section_offset = elf.computeNodeSectionOffset(ni);
@@ -12709,6 +12758,7 @@ fn flushResized(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
         .func_debug_info,
         .func_debug_line,
         .func_scope_lists,
+        .func_inline_origin,
         .decl_debug_info,
         => {},
     }
@@ -12780,6 +12830,7 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
         .func_debug_info,
         .func_debug_line,
         .func_scope_lists,
+        .func_inline_origin,
         .decl_debug_info,
         => {
             const offset, const size = location: {
@@ -12797,6 +12848,7 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                     .func_frame_fde,
                     .func_debug_info,
                     .func_debug_line,
+                    .func_inline_origin,
                     .decl_debug_info,
                     => size,
                     .unit_debug_rnglists => |ui| Dwarf.Rnglists.size(&elf.dwarf, ui),
@@ -12869,6 +12921,7 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                     .global_debug_info,
                     .func_debug_info,
                     .func_debug_line,
+                    .func_inline_origin,
                     .decl_debug_info,
                     => {
                         const parent_offset, _ = parent_ni.location(&elf.mf).resolve(&elf.mf);
@@ -12897,6 +12950,7 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                             .const_debug_info,
                             .global_debug_info,
                             .func_debug_info,
+                            .func_inline_origin,
                             .decl_debug_info,
                             => {
                                 // The space behind the unit belongs to it. A unit of its own there would
@@ -12956,6 +13010,7 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                 .const_debug_info,
                 .global_debug_info,
                 .func_debug_info,
+                .func_inline_origin,
                 .decl_debug_info,
                 => elf.dwarf.genDebugInfoPadding(&fw, fw.buffer.len) catch unreachable,
                 .unit_debug_line_header,
@@ -13641,7 +13696,7 @@ pub fn printNode(
             });
             try w.writeByte(')');
         },
-        .func_frame_fde, .func_debug_info, .func_debug_line, .func_scope_lists => |fi| {
+        .func_frame_fde, .func_debug_info, .func_debug_line, .func_scope_lists, .func_inline_origin => |fi| {
             const zcu = elf.base.comp.zcu.?;
             const ip = &zcu.intern_pool;
             const nav = ip.getNav(fi.nav(&elf.dwarf));

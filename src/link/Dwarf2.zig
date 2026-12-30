@@ -11,6 +11,9 @@ globals: std.array_hash_map.Auto(InternPool.Nav.Index, Global),
 funcs: std.array_hash_map.Auto(InternPool.Nav.Index, Func),
 decls: std.array_hash_map.Auto(InternPool.TrackedInst.Index, Decl),
 pending_decl: struct { di: Decl.Index, instance: Decl.Instance },
+/// Functions whose `Func.inline_origin_ni` has to be written. The relocations of a node are in one row, so that waits
+/// until the function with the inlined call is finished.
+pending_inline_origins: std.ArrayList(InternPool.Index),
 /// Only used for incremental compilation.
 line_refs: LineRefs,
 
@@ -133,6 +136,8 @@ pub const Func = struct {
     /// The range lists of scopes that are in more than one piece, once there was one.
     scope_lists_ni: link.MappedFile.Node.Index.Optional,
     scope_lists_size: usize,
+    /// See `getInlineOrigin`.
+    inline_origin_ni: link.MappedFile.Node.Index.Optional,
     /// Only populated for incremental compilation.
     line_refs: std.ArrayList(LineRefs.Ref),
 
@@ -1209,7 +1214,11 @@ pub const WipFunc = struct {
             const di_nw = &debug.info_writer;
             const di_w = &di_nw.interface;
             try dwarf.abbrevCode(di_nw, abbrev_code);
-            try dwarf.refConst(pt, di_nw, .fromInterned(func));
+            if (!zcu.comp.movesColdPaths(debug.wip_func.unit.mod(dwarf)) or
+                zcu.typeToFunc(.fromInterned(zcu.funcInfo(func).ty)).?.cc == .@"inline")
+                try dwarf.refConst(pt, di_nw, .fromInterned(func))
+            else
+                try dwarf.secOffset(di_nw, try dwarf.getInlineOrigin(func), 0);
             const caller_nav = zcu.intern_pool.getNav(zcu.funcInfo(debug.wip_func.func).owner_nav);
             const caller_inst = caller_nav.srcInst(&zcu.intern_pool);
             const caller_inst_info = caller_inst.resolveFull(&zcu.intern_pool).?;
@@ -1507,6 +1516,7 @@ pub fn init(lf: *link.File, format: DW.Format) Dwarf {
         .funcs = .empty,
         .decls = .empty,
         .pending_decl = .{ .di = undefined, .instance = .none },
+        .pending_inline_origins = .empty,
         .line_refs = .empty,
 
         .debug_abbrev = .{
@@ -1602,6 +1612,7 @@ pub fn deinit(dwarf: *Dwarf) void {
     dwarf.funcs.deinit(gpa);
     dwarf.decls.deinit(gpa);
     dwarf.line_refs.deinit(gpa);
+    dwarf.pending_inline_origins.deinit(gpa);
     dwarf.debug_addr.map.deinit(gpa);
     dwarf.debug_line_str.map.deinit(gpa);
     dwarf.debug_str.map.deinit(gpa);
@@ -1707,6 +1718,7 @@ pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
         .range_length_offset = null,
         .scope_lists_ni = .none,
         .scope_lists_size = 0,
+        .inline_origin_ni = .none,
         .line_refs = .empty,
     };
     const fi: Func.Index = @fromBackingInt(@intCast(func_gop.index));
@@ -1724,6 +1736,8 @@ pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
             .debug_line_first_node_reloc = .none,
             .scope_lists_first_target_reloc = .none,
             .scope_lists_first_symbol_reloc = .none,
+            .inline_origin_first_target_reloc = .none,
+            .inline_origin_first_node_reloc = .none,
         });
         if (mod.strip) return fi;
         const unit = dwarf.getUnit(mod).get(dwarf);
@@ -1743,6 +1757,60 @@ pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
 }
 pub fn getFuncIfExists(dwarf: *Dwarf, nav: InternPool.Nav.Index) ?Func.Index {
     return @fromBackingInt(@intCast(dwarf.funcs.getIndex(nav) orelse return null));
+}
+
+/// The abstract origin for calls of `func` that are inlined although the function also has code of its own, where cold
+/// paths move and calls may be in more than one piece.
+///
+/// GDB looks for the addresses of a call in its origin too, and prefers `DW.AT.high_pc` there to `DW.AT.ranges` in the
+/// call. It also adds the origin's children to those of the call. So such an entry has neither, and does not refer to the
+/// one of the function.
+fn getInlineOrigin(dwarf: *Dwarf, func: InternPool.Index) link.Error!link.MappedFile.Node.Index {
+    const comp = dwarf.lf.comp;
+    const gpa = comp.gpa;
+    const nav = comp.zcu.?.funcInfo(func).owner_nav;
+    const fi = try dwarf.getFunc(nav);
+    if (fi.get(dwarf).inline_origin_ni.unwrap()) |ni| {
+        // The return type may have changed since then.
+        if (comp.config.incremental) try dwarf.pending_inline_origins.append(gpa, func);
+        return ni;
+    }
+    try dwarf.pending_inline_origins.ensureUnusedCapacity(gpa, 1);
+    const ni = if (dwarf.lf.cast(.elf2)) |elf| ni: {
+        try elf.nodes.ensureUnusedCapacity(gpa, 1);
+        const unit = dwarf.getUnit(comp.zcu.?.navFileScope(nav).mod.?).get(dwarf);
+        break :ni elf.addNodeAssumeCapacity(
+            unit.debug_info_ni.unwrap().?.addFloatingChild(gpa, &elf.mf, .{
+                .enable_next_moved = true,
+            }) catch |err| switch (err) {
+                else => |e| return e,
+                error.MappedFileIo => return comp.link_diags.fail("failed to write output file: {t}", .{
+                    elf.mf.io_err.?,
+                }),
+            },
+            .{ .func_inline_origin = fi },
+        );
+    } else unreachable;
+    fi.get(dwarf).inline_origin_ni = .wrap(ni);
+    dwarf.pending_inline_origins.appendAssumeCapacity(func);
+    return ni;
+}
+pub fn genInlineOrigin(
+    dwarf: *Dwarf,
+    pt: Zcu.PerThread,
+    di_nw: *link.MappedFile.Node.Writer,
+    func: InternPool.Index,
+) link.EmitError!void {
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const di_w = &di_nw.interface;
+    const func_info = zcu.funcInfo(func);
+    const nav = ip.getNav(func_info.owner_nav);
+    try dwarf.abbrevCode(di_nw, .inline_origin);
+    try dwarf.strx(di_nw, nav.name.toSlice(ip));
+    try dwarf.strx(di_nw, nav.fqn.toSlice(ip));
+    try dwarf.refType(pt, di_nw, .fromInterned(zcu.typeToFunc(.fromInterned(func_info.ty)).?.return_type));
+    try dwarf.genDebugInfoPadding(di_w, di_w.unusedCapacityLen());
 }
 
 fn getConstDeclInst(dwarf: *Dwarf, @"const": InternPool.Index) union(enum) {
@@ -5249,6 +5317,7 @@ pub const AbbrevCode = enum {
     block_ranges,
     empty_inlined_func_ranges,
     inlined_func_ranges,
+    inline_origin,
 
     const decl_size = uleb128Size(@backingInt(AbbrevCode.decl_func_generic));
     comptime {
@@ -5334,6 +5403,14 @@ pub const AbbrevCode = enum {
                 .{ .call_line, .data4 },
                 .{ .call_column, .udata },
                 .{ .ranges, .sec_offset },
+            },
+        },
+        .inline_origin = .{
+            .tag = .subprogram,
+            .attrs = &.{
+                .{ .name, .strx },
+                .{ .linkage_name, .strx },
+                .{ .type, .ref_addr },
             },
         },
         .null = undefined,

@@ -37,7 +37,7 @@ mods: std.array_hash_map.Auto(*Module, ModInfo),
 values: std.ArrayList(struct { Unit.Index, Entry.Index }),
 navs: std.array_hash_map.Auto(InternPool.Nav.Index, Entry.Index),
 /// See `WipNav.refInlineOrigin`.
-inline_origins: std.array_hash_map.Auto(InternPool.Nav.Index, Entry.Index),
+inline_origins: std.array_hash_map.Auto(InlineOrigin, Entry.Index),
 decls: std.array_hash_map.Auto(InternPool.TrackedInst.Index, Entry.Index),
 
 debug_abbrev: DebugAbbrev,
@@ -94,6 +94,12 @@ const ModInfo = struct {
         mod_info.files.deinit(gpa);
         mod_info.* = undefined;
     }
+};
+
+const InlineOrigin = struct {
+    nav: InternPool.Nav.Index,
+    /// Whether the entry refers to the one of the function, which has the addresses of its own code.
+    refers_to_func: bool,
 };
 
 const DebugAbbrev = struct {
@@ -1937,19 +1943,36 @@ pub const WipNav = struct {
     /// children to the inlined call's own, so for a function that `Air.Inline` inlined it cannot be
     /// the function itself, whose parameters and locals are in the frame of the function's own code.
     /// Such a function gets an origin without children that refers to it.
+    ///
+    /// Where cold paths move, calls may be in more than one piece. GDB looks for the
+    /// addresses of a call in its origin too, and prefers `DW.AT.high_pc` there to `DW.AT.ranges` in
+    /// the call. So nothing in the chain of its origins may be code.
     fn refInlineOrigin(wip_nav: *WipNav, func: InternPool.Index) (UpdateError || Writer.Error)!void {
         const dwarf = wip_nav.dwarf;
         const zcu = wip_nav.pt.zcu;
         const ip = &zcu.intern_pool;
         const func_info = zcu.funcInfo(func);
         const mod = zcu.navFileScope(zcu.funcInfo(wip_nav.func).owner_nav).mod.?;
-        if (!Air.Inline.Mode.mayInline(zcu, mod, func)) return wip_nav.refNav(func_info.owner_nav);
+        const func_type = zcu.typeToFunc(.fromInterned(func_info.ty)).?;
+        const refers_to_func = !zcu.comp.movesColdPaths(dwarf.mods.keys()[@backingInt(wip_nav.unit)]);
+        if (if (refers_to_func) !Air.Inline.Mode.mayInline(zcu, mod, func) else func_type.cc == .@"inline")
+            return wip_nav.refNav(func_info.owner_nav);
 
         const unit, _ = try dwarf.getNavEntry(func_info.owner_nav);
-        const gop = try dwarf.inline_origins.getOrPut(dwarf.gpa, func_info.owner_nav);
-        if (!gop.found_existing) {
-            errdefer _ = dwarf.inline_origins.pop();
-            gop.value_ptr.* = try dwarf.addCommonEntry(unit);
+        const gop = try dwarf.inline_origins.getOrPut(dwarf.gpa, .{
+            .nav = func_info.owner_nav,
+            .refers_to_func = refers_to_func,
+        });
+        // The return type may have changed since then.
+        const is_stale = gop.found_existing and !refers_to_func and dwarf.incremental();
+        if (!gop.found_existing or is_stale) {
+            errdefer if (!is_stale) {
+                _ = dwarf.inline_origins.pop();
+            };
+            if (is_stale)
+                dwarf.debug_info.section.getUnit(unit).getEntry(gop.value_ptr.*).clear()
+            else
+                gop.value_ptr.* = try dwarf.addCommonEntry(unit);
             var origin: WipNav = .{
                 .dwarf = dwarf,
                 .pt = wip_nav.pt,
@@ -1968,8 +1991,13 @@ pub const WipNav = struct {
             };
             defer origin.deinit();
             const nav = ip.getNav(func_info.owner_nav);
-            try origin.abbrevCode(.inline_origin);
-            try origin.refNav(func_info.owner_nav);
+            if (refers_to_func) {
+                try origin.abbrevCode(.inline_origin);
+                try origin.refNav(func_info.owner_nav);
+            } else {
+                try origin.abbrevCode(.inline_origin_without_func);
+                try origin.refType(.fromInterned(func_type.return_type));
+            }
             try origin.strp(nav.name.toSlice(ip));
             try origin.strp(nav.fqn.toSlice(ip));
             try dwarf.debug_info.section.replaceEntry(unit, origin.entry, dwarf, origin.debug_info.written());
@@ -5517,6 +5545,7 @@ const AbbrevCode = enum {
     block_ranges,
     empty_inlined_func_ranges,
     inlined_func_ranges,
+    inline_origin_without_func,
 
     const decl_bytes = uleb128Bytes(@backingInt(AbbrevCode.decl_instance_extern_func));
     comptime {
@@ -6356,6 +6385,14 @@ const AbbrevCode = enum {
             .tag = .subprogram,
             .attrs = &.{
                 .{ .abstract_origin, .ref_addr },
+                .{ .name, .strp },
+                .{ .linkage_name, .strp },
+            },
+        },
+        .inline_origin_without_func = .{
+            .tag = .subprogram,
+            .attrs = &.{
+                .{ .type, .ref_addr },
                 .{ .name, .strp },
                 .{ .linkage_name, .strp },
             },

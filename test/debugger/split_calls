@@ -1,0 +1,53 @@
+#exe {
+-Osafe
+--debug-cold-paths=on
+-Mroot=main.zig
+#}
+
+#write main.zig {
+var total: u64 = 0;
+
+noinline fn report(x: u64) void {
+    total +%= x;
+}
+/// Its call in `work` is in two pieces. The function also exists on its own, with other addresses.
+fn shared(x: u64) u64 {
+    if (x > 2) {
+        @branchHint(.cold);
+        report(x);
+    }
+    total *%= 3;
+    return total;
+}
+noinline fn work(x: u64) void {
+    const result = @call(.always_inline, shared, .{x});
+    total ^= result +% x;
+}
+pub fn main() void {
+    total +%= @call(.never_inline, shared, .{1});
+    work(3);
+    total +%= @call(.never_inline, shared, .{4});
+}
+#}
+#update
+#check gdb {
+(gdb) break main.report
+Breakpoint 1 at 0x#...: file main.zig, line 4.
+(gdb) run
+#...
+Breakpoint 1, main.report (x=<optimized out>) at main.zig:4
+4	    total +%= x;
+(gdb) backtrace 4
+#0  main.report (x=<optimized out>) at main.zig:4
+#1  0x#... in main.shared (x=<optimized out>) at main.zig:10
+#2  main.work (x=<optimized out>) at main.zig:16
+#3  0x#... in main.main () at #...main.zig:21
+(gdb) continue
+
+Breakpoint 1, main.report (x=<optimized out>) at main.zig:4
+4	    total +%= x;
+(gdb) backtrace 3
+#0  main.report (x=<optimized out>) at main.zig:4
+#1  0x#... in main.shared (x=<optimized out>) at main.zig:10
+#2  0x#... in main.main () at #...main.zig:22
+#}

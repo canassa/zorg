@@ -2676,8 +2676,7 @@ fn addColdPath(cg: *CodeGen, start: Mir.Inst.Index, diverges: bool) !void {
 
 /// With debug info, `Emit` can only write scopes that are in more than one piece once all code is known.
 fn movesColdPaths(cg: *const CodeGen) bool {
-    const comp = cg.pt.zcu.comp;
-    return cg.mod.strip or comp.debug_cold_paths and cg.mod.optimize_mode != .debug and comp.debug_relax != .off;
+    return cg.mod.strip or cg.pt.zcu.comp.movesColdPaths(cg.mod);
 }
 
 fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {

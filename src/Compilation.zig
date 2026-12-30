@@ -2737,6 +2737,12 @@ pub fn getTarget(self: *const Compilation) *const Target {
     return &self.root_mod.resolved_target.result;
 }
 
+/// Whether the x86_64 backend moves code that is not expected to run in a module with debug info, where scopes and
+/// inlined calls may be in more than one piece then. The values of a panic in the debugger are worth more in `.debug` mode.
+pub fn movesColdPaths(comp: *const Compilation, mod: *const Module) bool {
+    return comp.debug_cold_paths and mod.optimize_mode != .debug and comp.debug_relax != .off;
+}
+
 /// Only legal to call when cache mode is incremental and a link file is present.
 pub fn hotCodeSwap(
     comp: *Compilation,

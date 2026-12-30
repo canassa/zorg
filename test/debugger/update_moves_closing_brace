@@ -1,0 +1,115 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+--name update_moves_closing_brace
+-Mroot=main.zig
+#}
+
+#write main.zig {
+var total: u32 = 0;
+noinline fn plain(x: u32) void {
+    total += x;
+}
+noinline fn fails(x: u32) !void {
+    if (x == 0) return error.Zero;
+    total += x;
+}
+noinline fn generic(comptime T: type, x: T) void {
+    total += x;
+}
+pub fn main() !void {
+    plain(1);
+    try fails(2);
+    generic(u32, 3);
+}
+#}
+#update
+#check gdb {
+(gdb) break main.zig:4
+Breakpoint 1 at 0x#...: file main.zig, line 4.
+(gdb) break main.zig:8
+Breakpoint 2 at 0x#...: file main.zig, line 8.
+(gdb) break main.zig:11
+Breakpoint 3 at 0x#...: file main.zig, line 11.
+(gdb) run
+#...
+Breakpoint 1, main.plain (x=1) at main.zig:4
+4	}
+#}
+
+#write main.zig {
+var total: u32 = 0;
+noinline fn plain(x: u32) void {
+    total += x;
+    total += 1;
+    total += 2;
+}
+noinline fn fails(x: u32) !void {
+    if (x == 0) return error.Zero;
+    total += x;
+    total += 1;
+    total += 2;
+}
+noinline fn generic(comptime T: type, x: T) void {
+    total += x;
+    total += 1;
+    total += 2;
+}
+pub fn main() !void {
+    plain(1);
+    try fails(2);
+    generic(u32, 3);
+}
+#}
+#update {
+add lines to each function
+#}
+#check gdb {
+(gdb) break main.zig:6
+Breakpoint 1 at 0x#...: file main.zig, line 6.
+(gdb) break main.zig:12
+Breakpoint 2 at 0x#...: file main.zig, line 12.
+(gdb) break main.zig:17
+Breakpoint 3 at 0x#...: file main.zig, line 17.
+(gdb) run
+#...
+Breakpoint 1, main.plain (x=1) at main.zig:6
+6	}
+#}
+
+#write main.zig {
+var total: u32 = 0;
+noinline fn plain(x: u32) void {
+    total += x;
+}
+noinline fn fails(x: u32) !void {
+    total += x;
+    if (x == 0) return error.Zero;
+}
+noinline fn generic(comptime T: type, x: T) void {
+    total -= x;
+}
+pub fn main() !void {
+    plain(1);
+    try fails(2);
+    generic(u32, 3);
+}
+#}
+#update {
+take the lines out again
+#}
+#check gdb {
+(gdb) break main.zig:4
+Breakpoint 1 at 0x#...: file main.zig, line 4.
+(gdb) break main.zig:8
+Breakpoint 2 at 0x#...: file main.zig, line 8.
+(gdb) break main.zig:11
+Breakpoint 3 at 0x#...: file main.zig, line 11.
+(gdb) run
+#...
+Breakpoint 1, main.plain (x=1) at main.zig:4
+4	}
+#}

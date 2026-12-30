@@ -2337,6 +2337,21 @@ pub const Key = union(enum) {
             return @atomicLoad(TrackedInst.Index, func.zirBodyInstPtr(ip), .unordered);
         }
 
+        /// An update can move the braces of a function that is still the same one.
+        /// `func` is from `funcDeclInfo`, `key` is a `GetFuncDeclKey` or a `GetFuncDeclIesKey`.
+        fn updateBraces(func: Func, ip: *InternPool, io: Io, key: anytype) void {
+            const extra_mutex = &ip.getLocal(func.tid).mutate.extra.mutex;
+            extra_mutex.lockUncancelable(io);
+            defer extra_mutex.unlock(io);
+
+            const extra = ip.getLocalShared(func.tid).extra.acquire();
+            const func_decl_extra_index = func.analysis_extra_index - std.meta.fieldIndex(Tag.FuncDecl, "analysis").?;
+            inline for (.{ "lbrace_line", "rbrace_line", "lbrace_column", "rbrace_column" }) |name| {
+                const ptr = &extra.view().items(.@"0")[func_decl_extra_index + std.meta.fieldIndex(Tag.FuncDecl, name).?];
+                @atomicStore(u32, ptr, @field(key, name), .release);
+            }
+        }
+
         /// Returns a pointer that becomes invalid after any additions to the `InternPool`.
         fn branchQuotaPtr(func: Func, ip: *const InternPool) *u32 {
             const extra = ip.getLocalShared(func.tid).extra.acquire();
@@ -9348,6 +9363,7 @@ pub fn getFuncDecl(
             assert(zir_body_inst_ptr.resolve(ip) == null);
             zir_body_inst_ptr.* = key.zir_body_inst;
         }
+        ip.funcDeclInfo(gop.existing).updateBraces(ip, io, key);
 
         return gop.existing;
     }
@@ -9497,6 +9513,7 @@ pub fn getFuncDeclIes(
             assert(zir_body_inst_ptr.resolve(ip) == null);
             zir_body_inst_ptr.* = key.zir_body_inst;
         }
+        ip.funcDeclInfo(func_gop.existing).updateBraces(ip, io, key);
 
         return func_gop.existing;
     }

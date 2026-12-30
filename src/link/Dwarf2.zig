@@ -2078,7 +2078,7 @@ pub fn genDebugLineHeader(
         defer comp.gpa.free(root_dir_path);
         try dwarf.strp(&dwarf.debug_line_str, dlh_nw, root_dir_path);
     }
-    try dlh_w.writeByte(5);
+    try dlh_w.writeByte(4);
     try dlh_w.writeUleb128(DW.LNCT.path);
     try dlh_w.writeUleb128(DW.FORM.line_strp);
     try dlh_w.writeUleb128(DW.LNCT.directory_index);
@@ -2087,10 +2087,13 @@ pub fn genDebugLineHeader(
     try dlh_w.writeUleb128(DW.FORM.data8);
     try dlh_w.writeUleb128(DW.LNCT.size);
     try dlh_w.writeUleb128(DW.FORM.data8);
-    try dlh_w.writeUleb128(DW.LNCT.LLVM_source);
-    try dlh_w.writeUleb128(DW.FORM.line_strp);
-    try dlh_w.writeUleb128(unit.files.count());
-    for (unit.files.keys()) |zfi| {
+    // The GNU reader starts every sequence at file 1, also in a version 5 table, where the first
+    // file is 0. A table with a single file therefore lists it twice, as GCC does.
+    const file_count = unit.files.count();
+    const file_entry_count = if (file_count == 1) 2 else file_count;
+    try dlh_w.writeUleb128(file_entry_count);
+    for (0..file_entry_count) |entry_index| {
+        const zfi = unit.files.keys()[@min(entry_index, file_count - 1)];
         const zf = zcu.fileByIndex(zfi);
         try dwarf.strp(&dwarf.debug_line_str, dlh_nw, zf.sub_file_path);
         // A file that is gone or that moved to another module stays in the list, but nothing refers to it.
@@ -2106,7 +2109,6 @@ pub fn genDebugLineHeader(
         }
         try dlh_w.writeInt(i64, @truncate(zf.stat.mtime.nanoseconds), dwarf.endian);
         try dlh_w.writeInt(u64, zf.stat.size, dwarf.endian);
-        try dwarf.strp(&dwarf.debug_line_str, dlh_nw, if (zf.is_builtin) zf.source.? else "");
     }
     switch (dwarf.format) {
         .@"32" => std.mem.writeInt(
@@ -2125,36 +2127,21 @@ pub fn genDebugLineHeader(
     try genDebugLinePadding(dlh_w, dlh_w.unusedCapacityLen());
 }
 
+/// Fills `size` bytes with operations that do nothing. libdw reads the length of
+/// an extended opcode as a single byte, so none of them is longer than 127 bytes.
 pub fn genDebugLinePadding(dl_w: *std.Io.Writer, size: u64) std.Io.Writer.Error!void {
-    switch (size) {
-        0 => {},
-        1 => try dl_w.writeByte(DW.LNS.const_add_pc),
-        2 => try dl_w.writeAll(&.{ DW.LNS.negate_stmt, DW.LNS.negate_stmt }),
+    var remaining = size;
+    while (remaining > 0) switch (remaining) {
+        1 => return dl_w.writeByte(DW.LNS.const_add_pc),
+        2 => return dl_w.writeAll(&.{ DW.LNS.negate_stmt, DW.LNS.negate_stmt }),
         else => {
-            const extended_op_offset = dl_w.end;
-            try dl_w.writeByte(DW.LNS.extended_op);
-            const extended_op_size = dl_w.end - extended_op_offset;
-            var op_len_size: u5 = 1;
-            while (true) switch (std.math.order(
-                size - extended_op_size - op_len_size,
-                @as(u64, 1) << 7 * op_len_size,
-            )) {
-                .lt => break try dl_w.writeUleb128(size - extended_op_size - op_len_size),
-                .eq => {
-                    // no length will ever work, so undercount and futz with
-                    // the leb encoding to make up the missing byte
-                    op_len_size += 1;
-                    std.leb.writeUnsignedExtended(
-                        try dl_w.writableSlice(op_len_size),
-                        size - extended_op_size - op_len_size,
-                    );
-                    break;
-                },
-                .gt => op_len_size += 1,
-            };
-            try dl_w.writeByte(line_padding_opcode);
+            const extended_op_size = 2;
+            const op_size: u64 = @min(remaining - extended_op_size, std.math.maxInt(u7));
+            try dl_w.writeAll(&.{ DW.LNS.extended_op, @intCast(op_size), line_padding_opcode });
+            try dl_w.splatByteAll(0, @intCast(op_size - 1));
+            remaining -= extended_op_size + op_size;
         },
-    }
+    };
 }
 
 pub fn genDebugRnglistsHeader(
@@ -6457,9 +6444,10 @@ const codegen = @import("../codegen.zig");
 const Compilation = @import("../Compilation.zig");
 const dev = @import("../dev.zig");
 const DW = std.dwarf;
-// Unknown extended opcodes must be skipped. Do not use lo_user: readelf
-// recognizes it as HP_source_file_correlation and decodes the padding bytes.
-const line_padding_opcode = DW.LNE.hi_user;
+// The GNU reader (addr2line, objdump) gives up at an extended opcode it does not
+// know, although the standard says to skip it. This is the only opcode that it
+// knows and skips, and the others skip it as unknown.
+const line_padding_opcode = DW.LNE.lo_user;
 const Dwarf = @This();
 const InternPool = @import("../InternPool.zig");
 const link = @import("../link.zig");

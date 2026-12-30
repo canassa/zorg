@@ -4,9 +4,6 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const DW = std.dwarf;
-// Unknown extended opcodes must be skipped. Do not use lo_user: readelf
-// recognizes it as HP_source_file_correlation and decodes the padding bytes.
-const line_padding_opcode = DW.LNE.hi_user;
 
 /// Encoding emitted in the CIE and used to lay out generated FDE address fields.
 pub const eh_frame_pointer_encoding: DW.EH.PE = .{ .type = .sdata4, .rel = .pcrel };
@@ -16,6 +13,7 @@ const log = std.log.scoped(.dwarf);
 const Writer = std.Io.Writer;
 
 const Air = @import("../Air.zig");
+const Dwarf2 = @import("Dwarf2.zig");
 const InternPool = @import("../InternPool.zig");
 const Module = @import("../Module.zig");
 const Type = @import("../Type.zig");
@@ -214,11 +212,17 @@ const DebugLine = struct {
             unreachable;
     }
 
+    /// The GNU reader starts every sequence at file 1, also in a version 5 table, where the
+    /// first file is 0. A table with a single file therefore lists it twice, as GCC does.
+    fn fileEntryCount(file_count: usize) usize {
+        return if (file_count == 1) 2 else file_count;
+    }
+
     fn headerBytes(dwarf: *Dwarf, dir_count: u32, file_count: u32) u32 {
         const dir_index_info = dirIndexInfo(dir_count);
         return dwarf.unitLengthBytes() + 2 + 1 + 1 + dwarf.sectionOffsetBytes() + 1 + 1 + 1 + 1 + 1 + 1 + 1 * (dwarf.debug_line.header.opcode_base - 1) +
             1 + uleb128Bytes(DW.LNCT.path) + uleb128Bytes(DW.FORM.line_strp) + uleb128Bytes(dir_count) + (dwarf.sectionOffsetBytes()) * dir_count +
-            1 + uleb128Bytes(DW.LNCT.path) + uleb128Bytes(DW.FORM.line_strp) + uleb128Bytes(DW.LNCT.directory_index) + uleb128Bytes(@backingInt(dir_index_info.form)) + uleb128Bytes(DW.LNCT.LLVM_source) + uleb128Bytes(DW.FORM.line_strp) + uleb128Bytes(file_count) + (dwarf.sectionOffsetBytes() + dir_index_info.bytes + dwarf.sectionOffsetBytes()) * file_count;
+            1 + uleb128Bytes(DW.LNCT.path) + uleb128Bytes(DW.FORM.line_strp) + uleb128Bytes(DW.LNCT.directory_index) + uleb128Bytes(@backingInt(dir_index_info.form)) + uleb128Bytes(file_count) + (dwarf.sectionOffsetBytes() + dir_index_info.bytes) * file_count;
     }
 
     const trailer_bytes = 1 + uleb128Bytes(1) + 1;
@@ -719,30 +723,6 @@ const Unit = struct {
         const end = if (unit.next.unwrap()) |next_unit| sec.getUnit(next_unit).off else sec.len;
         const len: usize = @intCast(end - start);
         assert(len >= unit.trailer_len);
-        if (sec == &dwarf.debug_line.section) {
-            var buf: [1 + uleb128Bytes(std.math.maxInt(u32)) + 1]u8 = undefined;
-            var fw: Writer = .fixed(&buf);
-            fw.writeByte(DW.LNS.extended_op) catch unreachable;
-            const extended_op_bytes = fw.end;
-            var op_len_bytes: u5 = 1;
-            while (true) switch (std.math.order(len - extended_op_bytes - op_len_bytes, @as(u32, 1) << 7 * op_len_bytes)) {
-                .lt => break fw.writeUleb128(len - extended_op_bytes - op_len_bytes) catch unreachable,
-                .eq => {
-                    // no length will ever work, so undercount and futz with the leb encoding to make up the missing byte
-                    op_len_bytes += 1;
-                    std.leb.writeUnsignedExtended(
-                        fw.writableSlice(op_len_bytes) catch unreachable,
-                        len - extended_op_bytes - op_len_bytes,
-                    );
-                    break;
-                },
-                .gt => op_len_bytes += 1,
-            };
-            assert(fw.end == extended_op_bytes + op_len_bytes);
-            fw.writeByte(line_padding_opcode) catch unreachable;
-            assert(fw.end >= unit.trailer_len and fw.end <= len);
-            return dwarf.getFile().?.writePositionalAll(io, fw.buffered(), sec.off(dwarf) + start);
-        }
         var trailer_aw: Writer.Allocating = try .initCapacity(dwarf.gpa, len);
         defer trailer_aw.deinit();
         const tw = &trailer_aw.writer;
@@ -750,6 +730,10 @@ const Unit = struct {
             tw.writeUleb128(@backingInt(AbbrevCode.null)) catch unreachable;
             assert(uleb128Bytes(@backingInt(AbbrevCode.null)) == 1);
             break :fill @backingInt(AbbrevCode.null);
+        } else if (sec == &dwarf.debug_line.section) {
+            Dwarf2.genDebugLinePadding(tw, len) catch unreachable;
+            assert(tw.end == len);
+            return dwarf.getFile().?.writePositionalAll(io, trailer_aw.written(), sec.off(dwarf) + start);
         } else if (sec == &dwarf.debug_aranges.section) fill: {
             tw.splatByteAll(0, @backingInt(dwarf.address_size) * 2) catch unreachable;
             break :fill 0;
@@ -916,11 +900,16 @@ const Entry = struct {
             return;
         };
         const len = unit.getEntry(next_entry).off - start;
+        if (sec == &dwarf.debug_line.section) {
+            var padding_aw: Writer.Allocating = try .initCapacity(dwarf.gpa, len);
+            defer padding_aw.deinit();
+            try Dwarf2.genDebugLinePadding(&padding_aw.writer, len);
+            return dwarf.getFile().?.writePositionalAll(io, padding_aw.written(), sec.off(dwarf) + unit.off + unit.header_len + start);
+        }
         var buf: [
             @max(
                 uleb128Bytes(@backingInt(AbbrevCode.pad_1)),
                 uleb128Bytes(@backingInt(AbbrevCode.pad_n)) + uleb128Bytes(std.math.maxInt(u32)),
-                1 + uleb128Bytes(std.math.maxInt(u32)) + 1,
             )
         ]u8 = undefined;
         var fw: Writer = .fixed(&buf);
@@ -945,29 +934,6 @@ const Entry = struct {
                     .gt => block_len_bytes += 1,
                 };
                 assert(fw.end == abbrev_code_bytes + block_len_bytes);
-            },
-        } else if (sec == &dwarf.debug_line.section) switch (len) {
-            0 => {},
-            1 => fw.writeByte(DW.LNS.const_add_pc) catch unreachable,
-            else => {
-                fw.writeByte(DW.LNS.extended_op) catch unreachable;
-                const extended_op_bytes = fw.end;
-                var op_len_bytes: u5 = 1;
-                while (true) switch (std.math.order(len - extended_op_bytes - op_len_bytes, @as(u32, 1) << 7 * op_len_bytes)) {
-                    .lt => break fw.writeUleb128(len - extended_op_bytes - op_len_bytes) catch unreachable,
-                    .eq => {
-                        // no length will ever work, so undercount and futz with the leb encoding to make up the missing byte
-                        op_len_bytes += 1;
-                        std.leb.writeUnsignedExtended(
-                            fw.writableSlice(op_len_bytes) catch unreachable,
-                            len - extended_op_bytes - op_len_bytes,
-                        );
-                        break;
-                    },
-                    .gt => op_len_bytes += 1,
-                };
-                assert(fw.end == extended_op_bytes + op_len_bytes);
-                if (len > 2) fw.writeByte(line_padding_opcode) catch unreachable;
             },
         } else assert(!sec.pad_entries_to_ideal and len == 0);
         assert(fw.end <= len);
@@ -5037,11 +5003,12 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
         for (dwarf.mods.values(), dwarf.debug_line.section.units.items) |mod_info, *unit| try unit.resizeHeader(
             &dwarf.debug_line.section,
             dwarf,
-            DebugLine.headerBytes(dwarf, @intCast(mod_info.dirs.count()), @intCast(mod_info.files.count())),
+            DebugLine.headerBytes(dwarf, @intCast(mod_info.dirs.count()), @intCast(DebugLine.fileEntryCount(mod_info.files.count()))),
         );
         for (dwarf.mods.values(), dwarf.debug_line.section.units.items) |mod_info, *unit| {
             unit.clear();
-            try unit.cross_section_relocs.ensureTotalCapacity(dwarf.gpa, mod_info.dirs.count() + 2 * (mod_info.files.count()));
+            const file_entry_count = DebugLine.fileEntryCount(mod_info.files.count());
+            try unit.cross_section_relocs.ensureTotalCapacity(dwarf.gpa, mod_info.dirs.count() + file_entry_count);
             header_aw.clearRetainingCapacity();
             try header_aw.ensureTotalCapacity(unit.header_len);
             const unit_len = (if (unit.next.unwrap()) |next_unit|
@@ -5100,15 +5067,14 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
                 hw.splatByteAll(0, dwarf.sectionOffsetBytes()) catch unreachable;
             }
             const dir_index_info = DebugLine.dirIndexInfo(@intCast(mod_info.dirs.count()));
-            hw.writeByte(3) catch unreachable;
+            hw.writeByte(2) catch unreachable;
             hw.writeUleb128(DW.LNCT.path) catch unreachable;
             hw.writeUleb128(DW.FORM.line_strp) catch unreachable;
             hw.writeUleb128(DW.LNCT.directory_index) catch unreachable;
             hw.writeUleb128(@backingInt(dir_index_info.form)) catch unreachable;
-            hw.writeUleb128(DW.LNCT.LLVM_source) catch unreachable;
-            hw.writeUleb128(DW.FORM.line_strp) catch unreachable;
-            hw.writeUleb128(mod_info.files.count()) catch unreachable;
-            for (mod_info.files.keys()) |file_index| {
+            hw.writeUleb128(file_entry_count) catch unreachable;
+            for (0..file_entry_count) |entry_index| {
+                const file_index = mod_info.files.keys()[@min(entry_index, mod_info.files.count() - 1)];
                 const file = zcu.fileByIndex(file_index);
                 unit.cross_section_relocs.appendAssumeCapacity(.{
                     .source_off = @intCast(hw.end),
@@ -5123,16 +5089,6 @@ fn flushWriterError(dwarf: *Dwarf, pt: Zcu.PerThread) (UpdateError || Writer.Err
                     1 => hw.writeByte(@intCast(dir_index)) catch unreachable,
                     2 => hw.writeInt(u16, @intCast(dir_index), dwarf.endian) catch unreachable,
                 }
-                unit.cross_section_relocs.appendAssumeCapacity(.{
-                    .source_off = @intCast(hw.end),
-                    .target_sec = .debug_line_str,
-                    .target_unit = StringSection.unit,
-                    .target_entry = (try dwarf.debug_line_str.addString(
-                        dwarf,
-                        if (file.is_builtin) file.source.? else "",
-                    )).toOptional(),
-                });
-                hw.splatByteAll(0, dwarf.sectionOffsetBytes()) catch unreachable;
             }
             try unit.replaceHeader(&dwarf.debug_line.section, dwarf, header_aw.written());
             try unit.writeTrailer(&dwarf.debug_line.section, dwarf);

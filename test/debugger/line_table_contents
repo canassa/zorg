@@ -1,0 +1,79 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+/// Checks what the GNU reader needs, which addr2line and objdump use. It gives up on a table with a content type or an
+/// extended opcode that it does not know, and starts every sequence at file 1. libdw (perf, kcov) reads the length of an
+/// extended opcode as a single byte.
+pub fn main() !void {
+    const gpa = std.heap.page_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    var elf: std.debug.ElfFile = try .load(gpa, io, file, null, &.none);
+    defer elf.deinit(gpa);
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try lineTables(w, elf.dwarf.?.section(.debug_line).?);
+}
+fn lineTables(w: *std.Io.Writer, section: []const u8) !void {
+    var r: std.Io.Reader = .fixed(section);
+    var tables: u32 = 0;
+    var unknown_types: u32 = 0;
+    var unknown_opcodes: u32 = 0;
+    var long_opcodes: u32 = 0;
+    var single_files: u32 = 0;
+    while (r.bufferedLen() > 4) {
+        var table: std.Io.Reader = .fixed(try r.take(try r.takeInt(u32, .little)));
+        switch (try table.takeInt(u16, .little)) {
+            0 => continue, // unused space
+            5 => {},
+            else => return error.UnexpectedVersion,
+        }
+        try table.discardAll(1 + 1 + 4 + 1 + 1 + 1 + 1 + 1);
+        const operand_counts = try table.take(try table.takeByte() - 1);
+        for (0..2) |list| {
+            var forms: [8]u64 = undefined;
+            const formats = try table.takeByte();
+            for (forms[0..formats]) |*form| {
+                if (try table.takeLeb128(u64) >= std.dwarf.LNCT.lo_user) unknown_types += 1;
+                form.* = try table.takeLeb128(u64);
+            }
+            const entries = try table.takeLeb128(usize);
+            if (list == 1 and entries < 2) single_files += 1;
+            for (0..entries) |_| for (forms[0..formats]) |form| switch (form) {
+                std.dwarf.FORM.line_strp => try table.discardAll(4),
+                std.dwarf.FORM.data1 => try table.discardAll(1),
+                std.dwarf.FORM.data2 => try table.discardAll(2),
+                std.dwarf.FORM.data8 => try table.discardAll(8),
+                std.dwarf.FORM.udata => _ = try table.takeLeb128(u64),
+                else => return error.UnexpectedForm,
+            };
+        }
+        while (table.bufferedLen() > 0) switch (try table.takeByte()) {
+            std.dwarf.LNS.extended_op => {
+                const extended = try table.take(try table.takeLeb128(usize));
+                if (extended.len > 127) long_opcodes += 1;
+                switch (extended[0]) {
+                    std.dwarf.LNE.end_sequence...std.dwarf.LNE.set_discriminator, std.dwarf.LNE.lo_user => {},
+                    else => unknown_opcodes += 1,
+                }
+            },
+            std.dwarf.LNS.fixed_advance_pc => try table.discardAll(2),
+            else => |opcode| if (opcode <= operand_counts.len) for (0..operand_counts[opcode - 1]) |_| {
+                while (try table.takeByte() >= 0x80) {}
+            },
+        };
+        tables += 1;
+    }
+    try w.print("tables: {}, unknown content types: {}, unknown opcodes: {}, long opcodes: {}, tables with one file: {}\n", .{
+        tables > 1, unknown_types, unknown_opcodes, long_opcodes, single_files,
+    });
+}
+#}
+#update
+#check stdout {
+tables: true, unknown content types: 0, unknown opcodes: 0, long opcodes: 0, tables with one file: 0
+#}

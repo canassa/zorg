@@ -1365,5 +1365,6 @@ test {
     _ = @import("codegen/x86_64/Relax.zig");
     _ = @import("codegen/x86_64/Rotation.zig");
     _ = @import("codegen/x86_64/SlotCheck.zig");
+    _ = @import("codegen/x86_64/StoreBorders.zig");
     _ = @import("codegen/x86_64/encoder.zig");
 }

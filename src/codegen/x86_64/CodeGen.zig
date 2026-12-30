@@ -27,6 +27,7 @@ const InlineDebug = @import("InlineDebug.zig");
 const Promotion = @import("Promotion.zig");
 const SlotRegisters = @import("SlotRegisters.zig");
 const Slots = @import("Slots.zig");
+const StoreBorders = @import("StoreBorders.zig");
 const Zcu = @import("../../Zcu.zig");
 const Module = @import("../../Module.zig");
 const InternPool = @import("../../InternPool.zig");
@@ -171,6 +172,10 @@ finished_condition: ?BlockData = null,
 epilogue_relocs: std.ArrayList(Mir.Inst.Index) = .empty,
 /// The last target of a forward jump.
 last_label: Mir.Inst.Index = 0,
+/// The start of the last loop, where jumps go back to.
+last_loop: Mir.Inst.Index = 0,
+/// The instruction being generated, for `accessesVolatile`.
+current_inst: Air.Inst.Index = undefined,
 
 reused_operands: std.bit_set.Static(Air.Liveness.bpi - 1) = undefined,
 inst_tracking: InstTrackingMap = .empty,
@@ -2676,6 +2681,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
         };
 
         cg.reused_operands = .empty;
+        cg.current_inst = inst;
         try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 1);
         switch (air_tags[@backingInt(inst)]) {
             .select => if (air_datas[@backingInt(inst)].pl_op.operand.toInterned()) |cond|
@@ -67762,6 +67768,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             },
             .loop => {
                 const block = cg.air.unwrapBlock(inst);
+                cg.last_loop = @intCast(cg.mir_instructions.len);
                 try cg.loops.putNoClobber(cg.gpa, inst, .{
                     .state = try cg.saveState(),
                     .target = @intCast(cg.mir_instructions.len),
@@ -179291,6 +179298,7 @@ fn airLoopSwitchBr(self: *CodeGen, inst: Air.Inst.Index) !void {
 
     const state = try self.saveState();
 
+    self.last_loop = @intCast(self.mir_instructions.len);
     try self.loops.putNoClobber(self.gpa, inst, .{
         .state = state,
         .target = @intCast(self.mir_instructions.len),
@@ -182160,14 +182168,19 @@ fn genConstMemcpy(
         .lea_uav => null,
         else => if (maybe_ty) |ty| .init(ty, cg.pt.zcu) else null,
     };
-    const pieces: []const CopyLayout.Piece = if (layout) |*l|
+    const type_pieces: []const CopyLayout.Piece = if (layout) |*l|
         l.slice()
     else
         &.{.{ .off = 0, .size = @intCast(len) }};
+    var border_buffer: [StoreBorders.max_pieces]CopyLayout.Piece = undefined;
+    const pieces = if (layout == null or layout.?.is_guess)
+        cg.splitAtStores(orig_src_ptr, @intCast(len), type_pieces, &border_buffer) orelse type_pieces
+    else
+        type_pieces;
     // An integer of 16 bytes can be used in halves or as a whole. Halves are loaded, because they
     // were possibly just stored, but there is only one store, which every later load can use.
     const join_halves = len == 16 and pieces.len == 2 and pieces[0].size == 8 and pieces[1].size == 8 and
-        maybe_ty.?.isAbiInt(cg.pt.zcu) and cg.hasFeature(.sse2);
+        maybe_ty != null and maybe_ty.?.isAbiInt(cg.pt.zcu) and cg.hasFeature(.sse2);
     var need_sse = join_halves;
     var need_gp = false;
     for (pieces) |piece| {
@@ -182259,6 +182272,42 @@ fn genConstMemcpy(
     }
 
     return true;
+}
+/// See `StoreBorders`. Returns `null` if the copy can stay as it is.
+fn splitAtStores(
+    cg: *CodeGen,
+    src_ptr: MCValue,
+    len: u32,
+    pieces: []const CopyLayout.Piece,
+    buffer: *[StoreBorders.max_pieces]CopyLayout.Piece,
+) ?[]const CopyLayout.Piece {
+    if (cg.mod.optimize_mode == .debug or cg.mod.optimize_mode == .small or len > StoreBorders.max_len) return null;
+    const source: StoreBorders.Source = switch (src_ptr) {
+        .lea_frame => |addr| .{ .base = .{ .frame = addr.index }, .off = addr.off },
+        .register => |reg| .{ .base = .{ .reg = reg }, .off = 0 },
+        .register_offset => |addr| .{ .base = .{ .reg = addr.reg }, .off = addr.off },
+        else => return null,
+    };
+    const widest: u32 = if (cg.hasFeature(.avx)) 32 else if (cg.hasFeature(.sse)) 16 else 8;
+    const borders: StoreBorders = .find(&cg.mir_instructions, cg.mir_extra.items, @max(cg.last_label, cg.last_loop), source, len);
+    const result = borders.split(pieces, widest, buffer) orelse return null;
+    return if (cg.accessesVolatile()) null else result;
+}
+/// Whether the current instruction copies from or to volatile memory. All that can copy a value with several fields
+/// through a pointer are here. Others with a pointer move one tag, error or integer, which `splitAtStores` never gets,
+/// or only compute an address.
+fn accessesVolatile(cg: *CodeGen) bool {
+    const data = cg.air.instructions.items(.data)[@backingInt(cg.current_inst)];
+    const pointers: [2]Air.Inst.Ref = switch (cg.air.instructions.items(.tag)[@backingInt(cg.current_inst)]) {
+        .load => .{ data.ty_op.operand, .none },
+        .store, .store_safe, .memset, .memset_safe, .slice_elem_val, .ptr_elem_val => .{ data.bin_op.lhs, .none },
+        .memcpy, .memmove => .{ data.bin_op.lhs, data.bin_op.rhs },
+        else => return false,
+    };
+    for (pointers) |pointer| {
+        if (pointer != .none and cg.typeOf(pointer).isVolatilePtr(cg.pt.zcu)) return true;
+    }
+    return false;
 }
 /// Returns `null` if all of the registers are locked.
 fn allocScratchReg(cg: *CodeGen) !?Register {

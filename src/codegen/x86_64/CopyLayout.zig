@@ -18,6 +18,8 @@
 
 pieces: [2 * max_pieces + 1]Piece,
 len: u8,
+/// Whether the type does not say how the value was written: there is a block or a union in it.
+is_guess: bool = false,
 
 pub const Piece = struct {
     off: u32,
@@ -71,6 +73,7 @@ fn add(layout: *CopyLayout, ty: Type, off: u64, zcu: *Zcu) Error!void {
         .@"union" => switch (ty.containerLayout(zcu)) {
             .auto => {
                 // Any field can be active, so there is no better guess than words.
+                layout.is_guess = true;
                 const union_layout = ty.unionGetLayout(zcu);
                 if (union_layout.tag_size > 0)
                     try layout.append(off + union_layout.tagOffset(), union_layout.tag_size);
@@ -133,6 +136,7 @@ fn addWords(layout: *CopyLayout, off: u64, size: u64) Error!void {
 fn append(layout: *CopyLayout, off: u64, size: u64) Error!void {
     if (size == 0) return;
     if (layout.len == max_pieces) return error.TooManyPieces;
+    if (size > 8) layout.is_guess = true;
     layout.pieces[layout.len] = .{ .off = @intCast(off), .size = @intCast(size) };
     layout.len += 1;
 }

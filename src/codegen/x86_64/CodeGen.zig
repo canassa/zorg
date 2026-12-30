@@ -51,9 +51,10 @@ const InnerError = codegen.Error || error{OutOfRegisters};
 
 pub fn legalizeFeatures(target: *const std.Target) *const Air.Legalize.Features {
     const base = comptime legalizeFeaturesBase();
-    if (!target.cpu.has(.x86, .sse4_2)) return base;
-    if (!target.cpu.has(.x86, .avx2)) return comptime &base.unionWith(.initOne(.keep_vector_ops_128));
-    return comptime &base.unionWith(.initMany(&.{ .keep_vector_ops_128, .keep_vector_ops_256 }));
+    if (!target.cpu.has(.x86, .sse2)) return base;
+    if (!target.cpu.has(.x86, .sse4_2)) return comptime &base.unionWith(.initOne(.keep_select));
+    if (!target.cpu.has(.x86, .avx2)) return comptime &base.unionWith(.initMany(&.{ .keep_select, .keep_vector_ops_128 }));
+    return comptime &base.unionWith(.initMany(&.{ .keep_select, .keep_vector_ops_128, .keep_vector_ops_256 }));
 }
 
 fn legalizeFeaturesBase() *const Air.Legalize.Features {
@@ -177,6 +178,8 @@ last_label: Mir.Inst.Index = 0,
 last_loop: Mir.Inst.Index = 0,
 /// The instruction being generated, for `accessesVolatile`.
 current_inst: Air.Inst.Index = undefined,
+/// What follows `current_inst` in its body, for `isOnlyForSelect`.
+next_insts: []const Air.Inst.Index = &.{},
 
 reused_operands: std.bit_set.Static(Air.Liveness.bpi - 1) = undefined,
 inst_tracking: InstTrackingMap = .empty,
@@ -2690,12 +2693,10 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
 
         cg.reused_operands = .empty;
         cg.current_inst = inst;
+        cg.next_insts = body[next..];
         try cg.inst_tracking.ensureUnusedCapacity(cg.gpa, 1);
         switch (air_tags[@backingInt(inst)]) {
-            .select => if (air_datas[@backingInt(inst)].pl_op.operand.toInterned()) |cond|
-                try cg.airConstantSelect(inst, .fromInterned(cond))
-            else
-                try cg.airSelect(inst),
+            .select => try cg.airVectorSelect(inst),
             .shuffle_one, .shuffle_two => @panic("x86_64 TODO: shuffle_one/shuffle_two"),
 
             .arg => try cg.airArg(inst),
@@ -183927,6 +183928,13 @@ fn airVectorCompare(cg: *CodeGen, inst: Air.Inst.Index) !void {
         }
     }
 
+    if (cg.isOnlyForSelect(inst, elem_bits, size)) {
+        tmps[0].asMask(.{ .kind = .sign_extend, .inverted = invert, .scalar = .fromBitSize(@intCast(elem_bits)) }, cg);
+        try tmps[1].die(cg);
+        try res.die(cg);
+        return tmps[0].finish(inst, &.{ vector_cmp.lhs, vector_cmp.rhs }, &ops, cg);
+    }
+
     switch (elem_bits) {
         8 => try cg.asmRegisterRegister(.{ if (has_avx) .vp_b else .p_b, .movmsk }, res_reg, tmp),
         16 => {
@@ -183989,6 +183997,256 @@ fn airConstantSelect(cg: *CodeGen, inst: Air.Inst.Index, cond: Value) !void {
         try cg.asmRegisterRegisterImmediate(.{ if (is_dword) ._ps else ._pd, .blend }, res_reg, lhs_reg, .u(mask));
     }
     try res.finish(inst, &.{ pl_op.operand, bin_op.lhs, bin_op.rhs }, &ops, cg);
+}
+
+/// Whether `inst`, a comparison of vectors with `size` bytes, is only used by a following `select` with elements of
+/// the same size, and there is so little in between that the mask can stay in its vector register until then.
+fn isOnlyForSelect(cg: *CodeGen, inst: Air.Inst.Index, elem_bits: u64, size: u32) bool {
+    // Bits of a mask with 16 words cannot be collected if it has to be spilled.
+    if (elem_bits == 16 and size == 32) return false;
+    const zcu = cg.pt.zcu;
+    const tags = cg.air.instructions.items(.tag);
+    const datas = cg.air.instructions.items(.data);
+    const mask = inst.toRef();
+    var distance: u32 = 0;
+    for (cg.next_insts) |next| {
+        if (cg.liveness.isUnused(next) and !cg.air.mustLower(next, &zcu.intern_pool)) continue;
+        const data = datas[@backingInt(next)];
+        switch (tags[@backingInt(next)]) {
+            .dbg_stmt, .dbg_empty_stmt => continue,
+            .add, .add_wrap, .sub, .sub_wrap, .mul, .mul_wrap, .div_float, .min, .max, .bit_and, .bit_or, .xor => {
+                if (data.bin_op.lhs == mask or data.bin_op.rhs == mask) return false;
+            },
+            .load, .splat, .abs => if (data.ty_op.operand == mask) return false,
+            .neg, .sqrt => if (data.un_op == mask) return false,
+            .select => {
+                const ty = cg.typeOfIndex(next);
+                return data.pl_op.operand == mask and cg.liveness.operandDies(next, 0) and
+                    ty.childType(zcu).abiSize(zcu) * 8 == elem_bits and ty.abiSize(zcu) == size and
+                    cg.regClassForType(ty) == .sse and size <= cg.widestSelect(ty);
+            },
+            else => return false,
+        }
+        distance += 1;
+        if (distance == 8) return false;
+    }
+    return false;
+}
+
+/// The size of the registers for `@select` with result type `ty`.
+fn widestSelect(cg: *CodeGen, ty: Type) u32 {
+    return @min(ty.abiSize(cg.pt.zcu), cg.vectorSize(if (cg.floatBits(ty.childType(cg.pt.zcu)) != null) .float else .int));
+}
+
+/// `@select` (`Air.Legalize.Feature.keep_select`). The elements have 1, 2, 4, 8 or 16 bytes, which are moved as they
+/// are. A vector that does not fit in a register is in memory, and done in parts.
+fn airVectorSelect(cg: *CodeGen, inst: Air.Inst.Index) !void {
+    const zcu = cg.pt.zcu;
+    const pl_op = cg.air.instructions.items(.data)[@backingInt(inst)].pl_op;
+    const bin_op = cg.air.extraData(Air.Bin, pl_op.payload).data;
+    const op_refs = [_]Air.Inst.Ref{ pl_op.operand, bin_op.lhs, bin_op.rhs };
+    const ty = cg.typeOfIndex(inst);
+    const elem_size: u32 = @intCast(ty.childType(zcu).abiSize(zcu));
+    const size: u32 = @intCast(ty.abiSize(zcu));
+    const part_size = cg.widestSelect(ty);
+    const part_len = @divExact(part_size, elem_size);
+    const in_registers = size == part_size and cg.regClassForType(ty) == .sse;
+    const constant: ?Value = if (pl_op.operand.toInterned()) |cond| .fromInterned(cond) else null;
+    if (constant) |cond| if (in_registers and cg.hasFeature(.sse4_1)) switch (ty.childType(zcu).bitSize(zcu)) {
+        32, 64 => return cg.airConstantSelect(inst, cond),
+        else => {},
+    };
+
+    try cg.spillEflagsIfOccupied();
+    var ops = try cg.tempsFromOperands(inst, op_refs);
+    const has_avx = cg.hasFeature(.avx);
+    const compared: ?MCValue.Mask = switch (ops[0].tracking(cg).short) {
+        .register_mask => |mask| mask,
+        else => null,
+    };
+    const compared_lock = if (compared) |mask| cg.register_manager.lockReg(mask.reg) else null;
+    defer if (compared_lock) |lock| cg.register_manager.unlockReg(lock);
+
+    // The instructions without AVX have the mask in xmm0.
+    const need_xmm0 = !has_avx and cg.hasFeature(.sse4_1);
+    var tmps: [4]Temp = undefined;
+    var locks: [tmps.len]?RegisterLock = @splat(null);
+    defer for (locks) |maybe_lock| if (maybe_lock) |lock| cg.register_manager.unlockReg(lock);
+    const is_in_place = compared != null and (!need_xmm0 or compared.?.reg.id() == comptime Register.xmm0.id());
+    for (&tmps, &locks, 0..) |*tmp, *lock, index| {
+        tmp.* = if (index == 0 and is_in_place)
+            ops[0]
+        else if (index == 0 and need_xmm0)
+            try cg.tempInit(ty, .{ .register = .xmm0 })
+        else
+            try cg.tempAllocReg(ty, abi.RegisterClass.sse);
+        lock.* = cg.register_manager.lockReg(tmp.tracking(cg).short.getReg().?);
+    }
+    var regs: [tmps.len]Register = undefined;
+    for (&regs, tmps) |*reg, tmp| reg.* = registerAlias(tmp.tracking(cg).short.getReg().?, part_size);
+    const mask_reg, const res_reg, const tmp_reg, const tmp2_reg = regs;
+    var bits_temp = try cg.tempAllocReg(.u64, abi.RegisterClass.gp);
+    const bits_lock = cg.lockTemp(bits_temp);
+    defer cg.register_manager.unlockReg(bits_lock);
+    const bits_reg = bits_temp.tracking(cg).short.register.to64();
+    var res = if (in_registers) tmps[1] else try cg.tempAllocMem(ty);
+
+    const are_bits_in_memory = zcu.intern_pool.indexToKey(cg.typeOf(pl_op.operand).toIntern()).vector_type.len > 64;
+    if (constant == null and compared == null and !are_bits_in_memory) {
+        while (try ops[0].toRegClass(false, .general_purpose, cg)) {}
+        try cg.asmRegisterRegister(.{ ._, .mov }, bits_reg, ops[0].tracking(cg).short.getReg().?.to64());
+    }
+    // Loading one operand can spill the other.
+    if (in_registers) while (true) {
+        for (ops[1..]) |*op| {
+            if (try op.toRegClass(false, .sse, cg)) break;
+        } else break;
+    };
+
+    const move: Mir.Inst.FixedTag = .{ if (has_avx) .v_ps else ._ps, .movu };
+    const mem_size: Memory.Size = .fromSize(part_size);
+    for (0..@divExact(size, part_size)) |part| {
+        const first: u32 = @intCast(part * part_len);
+        if (compared) |mask| {
+            if (!is_in_place) try cg.asmRegisterRegister(.{ ._ps, .mova }, mask_reg, mask.reg.to128());
+        } else if (constant) |cond| {
+            var bytes: [32]u8 = undefined;
+            const len = cg.typeOf(pl_op.operand).vectorLen(zcu);
+            for (0..part_len) |index| {
+                const is_lhs = first + index < len and is_lhs: {
+                    const elem = try cond.elemValue(cg.pt, first + index);
+                    break :is_lhs !elem.isUndef(zcu) and elem.toBool();
+                };
+                @memset(bytes[index * elem_size ..][0..elem_size], if (is_lhs) 0xff else 0);
+            }
+            try cg.loadVectorBytes(mask_reg, bytes[0..part_size]);
+        } else {
+            if (are_bits_in_memory) {
+                while (try ops[0].toBase(false, cg)) {}
+                const bits_mem = try ops[0].tracking(cg).short.mem(cg, .{
+                    .size = .fromSize(@max(part_len / 8, 1)),
+                    .disp = @intCast(first / 8),
+                });
+                try cg.asmRegisterMemory(.{ ._, if (part_len <= 16) .movzx else .mov }, bits_reg.to32(), bits_mem);
+                if (first % 8 != 0) try cg.asmRegisterImmediate(.{ ._r, .sh }, bits_reg.to32(), .u(first % 8));
+            } else if (part != 0) try cg.asmRegisterImmediate(.{ ._r, .sh }, bits_reg, .u(part_len));
+            if (part_size == 32 and !cg.hasFeature(.avx2)) {
+                const half_len = part_len / 2;
+                try cg.maskFromBits(mask_reg.to128(), tmp_reg.to128(), bits_reg.to32(), elem_size, 0);
+                try cg.maskFromBits(res_reg.to128(), tmp_reg.to128(), bits_reg.to32(), elem_size, half_len);
+                try cg.asmRegisterRegisterRegisterImmediate(.{ .v_f128, .insert }, mask_reg, mask_reg, res_reg.to128(), .u(1));
+            } else try cg.maskFromBits(mask_reg, tmp_reg, bits_reg.to32(), elem_size, 0);
+        }
+
+        var values: [2]Register = undefined;
+        for (&values, ops[1..], [_]Register{ tmp_reg, tmp2_reg }) |*value, *op, reg| {
+            if (in_registers) {
+                value.* = registerAlias(op.tracking(cg).short.getReg().?, part_size);
+            } else {
+                while (try op.toBase(false, cg)) {}
+                value.* = reg;
+                try cg.asmRegisterMemory(
+                    move,
+                    reg,
+                    try op.tracking(cg).short.mem(cg, .{ .size = mem_size, .disp = @intCast(part * part_size) }),
+                );
+            }
+        }
+        if (compared) |mask| if (mask.info.inverted) std.mem.swap(Register, &values[0], &values[1]);
+        try cg.asmVectorBlend(res_reg, mask_reg, values[0], values[1], elem_size);
+        if (!in_registers) try cg.asmMemoryRegister(
+            move,
+            try res.tracking(cg).short.mem(cg, .{ .size = mem_size, .disp = @intCast(part * part_size) }),
+            res_reg,
+        );
+    }
+
+    try bits_temp.die(cg);
+    for (tmps, 0..) |tmp, index| {
+        if (index == 0 and is_in_place) continue;
+        if (index == 1 and in_registers) continue;
+        try tmp.die(cg);
+    }
+    try res.finish(inst, &op_refs, &ops, cg);
+}
+
+/// Sets all bits of the elements for which `bits`, from the bit `first` on, has a one. Changes `tmp`.
+fn maskFromBits(cg: *CodeGen, dst: Register, tmp: Register, bits_reg: Register, elem_size: u32, first: u32) !void {
+    const size: u32 = if (dst.size() == .yword) 32 else 16;
+    const has_avx = cg.hasFeature(.avx);
+    var bytes: [32]u8 = undefined;
+    try cg.asmRegisterRegister(.{ if (has_avx) .v_d else ._d, .mov }, dst.to128(), bits_reg);
+
+    // The byte with the bit of an element goes to all of its bytes, or its word or doubleword does.
+    if (cg.hasFeature(.avx2)) {
+        try cg.asmRegisterRegister(.{ if (elem_size == 2) .vp_w else .vp_d, .broadcast }, dst, dst.to128());
+        if (elem_size == 1) {
+            for (bytes[0..size], 0..) |*byte, index| byte.* = @intCast(index / 8);
+            try cg.loadVectorBytes(tmp, bytes[0..size]);
+            try cg.asmRegisterRegisterRegister(.{ .vp_b, .shuf }, dst, dst, tmp);
+        }
+    } else {
+        const words: u8, const doublewords: u8 = switch (elem_size) {
+            1 => .{ 0b01_01_00_00, 0b01_01_00_00 },
+            2 => .{ 0, 0 },
+            else => .{ undefined, 0 },
+        };
+        if (elem_size == 1) try cg.asmVectorOp(.vp_, .p_, .unpcklbw, dst, dst, dst);
+        if (elem_size <= 2) try cg.asmRegisterRegisterImmediate(.{ if (has_avx) .vp_w else .p_w, .shufl }, dst, dst, .u(words));
+        try cg.asmRegisterRegisterImmediate(.{ if (has_avx) .vp_d else .p_d, .shuf }, dst, dst, .u(doublewords));
+    }
+
+    // Larger elements are compared as doublewords, there is no comparison of quadwords in SSE2.
+    const lane_size = @min(elem_size, 4);
+    @memset(&bytes, 0);
+    for (0..@divExact(size, lane_size)) |lane| {
+        const bit = first + lane * lane_size / elem_size;
+        const byte = if (elem_size == 1) 0 else bit / 8;
+        bytes[lane * lane_size + byte] = @as(u8, 1) << @intCast(bit % 8);
+    }
+    try cg.loadVectorBytes(tmp, bytes[0..size]);
+    try cg.asmVectorOp(.vp_, .p_, .@"and", dst, dst, tmp);
+    const avx: Mir.Inst.Fixes, const sse: Mir.Inst.Fixes = switch (lane_size) {
+        1 => .{ .vp_b, .p_b },
+        2 => .{ .vp_w, .p_w },
+        4 => .{ .vp_d, .p_d },
+        else => unreachable,
+    };
+    try cg.asmVectorOp(avx, sse, .cmpeq, dst, dst, tmp);
+}
+
+/// Loads a constant.
+fn loadVectorBytes(cg: *CodeGen, dst: Register, bytes: []const u8) !void {
+    const pt = cg.pt;
+    const zcu = pt.zcu;
+    const ty = try pt.vectorType(.{ .len = @intCast(bytes.len), .child = .u8_type });
+    const string = try zcu.intern_pool.getOrPutString(zcu.gpa, zcu.comp.io, pt.tid, bytes, .maybe_embedded_nulls);
+    try cg.genSetReg(dst, ty, try cg.lowerValue(.fromInterned(try pt.intern(.{ .aggregate = .{
+        .ty = ty.toIntern(),
+        .storage = .{ .bytes = string },
+    } }))), .{});
+}
+
+/// `dst` is `lhs` where the bits of `mask` are ones, and `rhs` where they are zeros. All bits of an element are the
+/// same in `mask`, which can be changed. No two of the other registers are the same, except for `lhs` and `rhs`.
+fn asmVectorBlend(cg: *CodeGen, dst: Register, mask: Register, lhs: Register, rhs: Register, elem_size: u32) !void {
+    const is_bytes = elem_size < 4;
+    if (cg.hasFeature(.avx)) {
+        if (!is_bytes or dst.size() == .xword or cg.hasFeature(.avx2))
+            return cg.asmRegisterRegisterRegisterRegister(.{ if (is_bytes) .vp_b else .v_ps, .blendv }, dst, rhs, lhs, mask);
+        try cg.asmRegisterRegisterRegister(.{ .v_ps, .@"and" }, dst, mask, lhs);
+        try cg.asmRegisterRegisterRegister(.{ .v_ps, .andn }, mask, mask, rhs);
+        return cg.asmRegisterRegisterRegister(.{ .v_ps, .@"or" }, dst, dst, mask);
+    }
+    if (cg.hasFeature(.sse4_1)) {
+        assert(mask.id() == comptime Register.xmm0.id());
+        try cg.asmRegisterRegister(.{ ._ps, .mova }, dst, rhs);
+        return cg.asmRegisterRegisterRegister(.{ if (is_bytes) .p_b else ._ps, .blendv }, dst, lhs, mask);
+    }
+    try cg.asmRegisterRegister(.{ ._ps, .mova }, dst, mask);
+    try cg.asmRegisterRegister(.{ ._ps, .@"and" }, dst, lhs);
+    try cg.asmRegisterRegister(.{ ._ps, .andn }, mask, rhs);
+    try cg.asmRegisterRegister(.{ ._ps, .@"or" }, dst, mask);
 }
 
 /// The element at a constant index of a vector that is in a register, without a detour through memory.

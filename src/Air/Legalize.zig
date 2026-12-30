@@ -282,6 +282,9 @@ pub const Feature = enum {
     /// `keep_vector_ops_128` for vectors of 256 bits. Also exempts shifts by a vector, constant or
     /// not, for vectors of both sizes and elements of 32 and 64 bits, with the same exception.
     keep_vector_ops_256,
+    /// Exempts `select` from scalarization, with any condition and any length, if the elements have
+    /// 1, 2, 4, 8 or 16 bytes. A `select` of vectors of bools becomes `bit_and` and `xor`.
+    keep_select,
 
     fn scalarize(tag: Air.Inst.Tag) Feature {
         return switch (tag) {
@@ -1267,7 +1270,11 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .select => {
                 const pl_op = l.air_instructions.items(.data)[@backingInt(inst)].pl_op;
                 const bin = l.extraData(Air.Bin, pl_op.payload).data;
-                if (!l.keepConstantSelect(l.typeOf(bin.lhs), pl_op.operand)) switch (l.wantScalarizeOrSoftFloat(.select, l.typeOf(bin.lhs))) {
+                if (l.features.has(.keep_select)) switch (l.selectLowering(l.typeOf(bin.lhs), pl_op.operand)) {
+                    .keep => {},
+                    .bits => continue :inst l.replaceInst(inst, .block, try l.boolSelectBlockPayload(inst)),
+                    .scalarize => continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .select)),
+                } else if (!l.keepConstantSelect(l.typeOf(bin.lhs), pl_op.operand)) switch (l.wantScalarizeOrSoftFloat(.select, l.typeOf(bin.lhs))) {
                     .none => {},
                     .scalarize => continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .select)),
                     .soft_float => unreachable, // the operand is not a scalar
@@ -4570,6 +4577,37 @@ fn keepConstantSelect(l: *const Legalize, ty: Type, cond: Air.Inst.Ref) bool {
         32, 64 => true,
         else => false,
     };
+}
+
+/// How `keep_select` lowers the `select` of a vector of type `ty` by `cond`.
+fn selectLowering(l: *const Legalize, ty: Type, cond: Air.Inst.Ref) enum { keep, bits, scalarize } {
+    const zcu = l.pt.zcu;
+    const elem_ty = ty.childType(zcu);
+    if (elem_ty.toIntern() == .bool_type) return if (cond.toInterned() == null) .bits else .scalarize;
+    return switch (elem_ty.abiSize(zcu)) {
+        1, 2, 4, 8, 16 => .keep,
+        else => .scalarize,
+    };
+}
+
+/// `@select(bool, cond, lhs, rhs)` is `rhs ^ ((lhs ^ rhs) & cond)`.
+fn boolSelectBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst.Data {
+    const orig = l.air_instructions.items(.data)[@backingInt(orig_inst)].pl_op;
+    const operands = l.extraData(Air.Bin, orig.payload).data;
+    const ty = l.typeOf(operands.lhs);
+
+    var inst_buf: [4]Air.Inst.Index = undefined;
+    var main_block: Block = .init(&inst_buf);
+    try l.air_instructions.ensureUnusedCapacity(l.pt.zcu.gpa, inst_buf.len);
+
+    const differing = main_block.addBinOp(l, .xor, operands.lhs, operands.rhs).toRef();
+    const selected = main_block.addBinOp(l, .bit_and, differing, orig.operand).toRef();
+    main_block.addBr(l, orig_inst, main_block.addBinOp(l, .xor, operands.rhs, selected).toRef());
+
+    return .{ .ty_pl = .{
+        .ty = ty,
+        .payload = try l.addBlockBody(main_block.body()),
+    } };
 }
 
 /// Whether `soft_big_int` expands an operation on operands of type `ty`, for an operation that

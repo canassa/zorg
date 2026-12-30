@@ -1591,7 +1591,8 @@ pub const CreateOptions = struct {
     debug_inline_stats: bool = false,
     debug_slots: SlotsMode = .on,
     debug_slot_registers: bool = true,
-    debug_cold_paths: bool = false,
+    /// `null` is the default for the mode of the root module, see `movesColdPathsByDefault`.
+    debug_cold_paths: ?bool = null,
     debug_rotation: u32 = 4,
     debug_relax: RelaxMode = .on,
     debug_proven_checks: ProvenChecks.Mode = .on,
@@ -1772,6 +1773,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
     const have_zcu = options.config.have_zcu;
     const use_llvm = options.config.use_llvm;
     const target = &options.root_mod.resolved_target.result;
+    const debug_cold_paths = options.debug_cold_paths orelse movesColdPathsByDefault(options.root_mod.optimize_mode);
 
     const comp: *Compilation = comp: {
         // We put the `Compilation` itself in the arena. Freeing the arena will free the module.
@@ -2173,7 +2175,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .auto_inline = options.auto_inline,
             .debug_slots = options.debug_slots,
             .debug_slot_registers = options.debug_slot_registers,
-            .debug_cold_paths = options.debug_cold_paths,
+            .debug_cold_paths = debug_cold_paths,
             .debug_rotation = options.debug_rotation,
             .debug_relax = options.debug_relax,
             .debug_proven_checks = options.debug_proven_checks,
@@ -2339,7 +2341,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 hash.add(Air.Inline.Override.cacheKey(options.auto_inline));
                 hash.add(options.debug_slots);
                 hash.add(options.debug_slot_registers);
-                hash.add(options.debug_cold_paths);
+                hash.add(debug_cold_paths);
                 hash.add(options.debug_rotation);
                 hash.add(options.debug_relax);
                 hash.add(options.debug_proven_checks);
@@ -2735,6 +2737,15 @@ pub fn clearMiscFailures(comp: *Compilation) void {
 
 pub fn getTarget(self: *const Compilation) *const Target {
     return &self.root_mod.resolved_target.result;
+}
+
+/// `--debug-cold-paths` if it is not given, for a program with debug info. Libraries like compiler_rt follow the program.
+/// `.fast` has few safety checks, so there is little to move for the time that it takes. In `.small`, moved code is bigger.
+fn movesColdPathsByDefault(mode: std.lang.Optimize) bool {
+    return switch (mode) {
+        .debug, .safe => true,
+        .fast, .small => false,
+    };
 }
 
 /// Whether the x86_64 backend moves code that is not expected to run in a module with debug info, where scopes and

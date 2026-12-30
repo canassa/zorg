@@ -10,7 +10,6 @@ linker gives wrong lines for the code of inlined functions there, from the first
 
 #exe {
 -Osafe
---debug-cold-paths=on
 --name update_split_scopes
 -Mroot=main.zig
 #}

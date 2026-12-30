@@ -1,6 +1,5 @@
 #exe {
 -Osafe
---debug-cold-paths=on
 -Mroot=main.zig
 #}
 

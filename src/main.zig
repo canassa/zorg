@@ -829,8 +829,9 @@ const compile_usage =
     \\                               verify to check each function
     \\  --debug-proven-checks=[mode] Remove safety checks that are proven: on, off, count to print how many, or
     \\                               verify to keep them as an illegal instruction instead of a panic
-    \\  --debug-cold-paths=[on]      Move code that is not expected to run behind the end of the function also
-    \\                               with debug info in the x86_64 backend: on or off
+    \\  --debug-cold-paths=[on|off]  Move code that is not expected to run behind the end of the function also
+    \\                               with debug info in the x86_64 backend. Never in Debug. By default on in
+    \\                               -Osafe, off in -Ofast and -Osmall
     \\  --debug-registers=[g,v,s,r]  Leave the register allocator of the x86_64 backend [g] general
     \\                               purpose and [v] vector registers (0 for all), chosen with the
     \\                               seed [s], in functions with a hash in the range [r] (0-ffff)
@@ -967,7 +968,7 @@ fn buildOutputType(
     var debug_inline_stats = false;
     var debug_slots: @FieldType(Compilation.CreateOptions, "debug_slots") = .on;
     var debug_slot_registers = true;
-    var debug_cold_paths = false;
+    var debug_cold_paths: ?bool = null;
     var debug_rotation: u32 = 4;
     var debug_relax: @FieldType(Compilation.CreateOptions, "debug_relax") = .on;
     var debug_proven_checks: @FieldType(Compilation.CreateOptions, "debug_proven_checks") = .on;

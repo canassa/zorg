@@ -1934,14 +1934,15 @@ pub fn genDebugInfoHeader(
 ) link.EmitError!void {
     const comp = zcu.comp;
     const dih_w = &dih_nw.interface;
-    if (!unit.alive) {
-        try dwarf.genDebugInfoUnitPadding(dih_w);
-        return dwarf.finishDebugInfoUnitPadding(dih_w);
-    }
     try dwarf.genUnitLength(dih_w);
     try dih_w.writeInt(u16, 5, dwarf.endian);
     try dih_w.writeAll(&.{ DW.UT.compile, @backingInt(dwarf.address_size) });
     try dwarf.secOffset(dih_nw, dwarf.debug_abbrev.ni.unwrap().?, 0);
+    if (!unit.alive) {
+        // Readers still visit the entries behind this header, so the abbreviation table must be the right one.
+        try dih_w.writeUleb128(@backingInt(AbbrevCode.null));
+        return dwarf.genDebugInfoPadding(dih_w, dih_w.unusedCapacityLen());
+    }
     const compile_unit_offset = dih_w.end;
     try dwarf.abbrevCode(dih_nw, .compile_unit);
     try dih_w.writeByte(DW.LANG.Zig);

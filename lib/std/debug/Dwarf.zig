@@ -405,6 +405,13 @@ fn scanAllFunctions(di: *Dwarf, gpa: Allocator, endian: Endian) ScanError!void {
             continue;
         }
 
+        // Unused space, which has the form of a unit with no content. What is behind the header can be
+        // left over from a unit that is gone.
+        if (fr.seek < fr.buffer.len and fr.buffer[fr.seek] == 0) {
+            this_unit_offset += next_offset;
+            continue;
+        }
+
         const abbrev_table = try di.getAbbrevTable(gpa, debug_abbrev_offset);
 
         var max_attrs: usize = 0;

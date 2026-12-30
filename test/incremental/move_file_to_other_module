@@ -1,0 +1,100 @@
+#exe {
+--dep foo --dep bar -Mroot=main.zig
+-Mfoo=foo.zig
+-Mbar=bar.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try w.print("main\n", .{});
+    try w.print("foo {d}\n", .{@import("foo").call(1)});
+    try w.print("bar {d}\n", .{@import("bar").call(1)});
+}
+#}
+#write foo.zig {
+const s = @import("shared.zig");
+pub noinline fn call(x: u32) u32 {
+    return s.call(x) *% 3;
+}
+#}
+#write bar.zig {
+pub noinline fn call(x: u32) u32 {
+    return x *% 5;
+}
+#}
+#write shared.zig {
+pub noinline fn call(x: u32) u32 {
+    return x *% 7;
+}
+#}
+#write other.zig {
+pub noinline fn call(x: u32) u32 {
+    return x *% 11;
+}
+#}
+#update
+#check stdout {
+main
+foo 21
+bar 5
+#}
+
+#write foo.zig {
+const s = @import("other.zig");
+pub noinline fn call(x: u32) u32 {
+    return s.call(x) *% 3;
+}
+#}
+#write bar.zig {
+const s = @import("shared.zig");
+pub noinline fn call(x: u32) u32 {
+    return s.call(x) *% 5;
+}
+#}
+#update {
+move a file to another module and add a file to its old module
+#}
+#check stdout {
+main
+foo 33
+bar 35
+#}
+
+#write shared.zig {
+pub noinline fn call(x: u32) u32 {
+    return x *% 13;
+}
+#}
+#update {
+change the file that moved
+#}
+#check stdout {
+main
+foo 33
+bar 65
+#}
+
+#write foo.zig {
+const s = @import("shared.zig");
+pub noinline fn call(x: u32) u32 {
+    return s.call(x) *% 3;
+}
+#}
+#write bar.zig {
+const s = @import("other.zig");
+pub noinline fn call(x: u32) u32 {
+    return s.call(x) *% 5;
+}
+#}
+#update {
+move both files
+#}
+#check stdout {
+main
+foo 39
+bar 55
+#}

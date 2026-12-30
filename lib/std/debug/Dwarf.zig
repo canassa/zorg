@@ -113,8 +113,9 @@ pub const Abbrev = struct {
 
         /// Whether the unit whose first entry comes next in `fr` is unused space. The entry has no
         /// attributes and no children then, or there is none. What follows can be left over from a unit
-        /// that is gone.
-        fn isUnusedUnit(table: *const Table, fr: *const Reader) ScanError!bool {
+        /// that is gone. `end` is the end of the unit, which can come right after the header.
+        fn isUnusedUnit(table: *const Table, fr: *const Reader, end: u64) ScanError!bool {
+            if (fr.seek >= end) return true;
             var first = fr.*;
             const abbrev_code = try first.takeLeb128(u64);
             if (abbrev_code == 0) return true;
@@ -417,7 +418,7 @@ fn scanAllFunctions(di: *Dwarf, gpa: Allocator, endian: Endian) ScanError!void {
         }
 
         const abbrev_table = try di.getAbbrevTable(gpa, debug_abbrev_offset);
-        if (try abbrev_table.isUnusedUnit(&fr)) {
+        if (try abbrev_table.isUnusedUnit(&fr, this_unit_offset + next_offset)) {
             this_unit_offset += next_offset;
             continue;
         }
@@ -638,7 +639,7 @@ fn scanAllCompileUnits(di: *Dwarf, gpa: Allocator, endian: Endian) ScanError!voi
         }
 
         const abbrev_table = try di.getAbbrevTable(gpa, debug_abbrev_offset);
-        if (try abbrev_table.isUnusedUnit(&fr)) {
+        if (try abbrev_table.isUnusedUnit(&fr, this_unit_offset + next_offset)) {
             this_unit_offset += next_offset;
             continue;
         }
@@ -1809,4 +1810,29 @@ fn readAddress(r: *Reader, endian: Endian, addr_size_bytes: u8) !u64 {
         8 => try r.takeInt(u64, endian),
         else => return bad(),
     };
+}
+
+test "units without entries" {
+    const gpa = std.testing.allocator;
+    const abbrevs = [_]u8{
+        1, DW.TAG.compile_unit, DW.CHILDREN.yes, AT.low_pc, FORM.addr, AT.high_pc, FORM.data4, 0, 0, //
+        2, DW.TAG.subprogram, DW.CHILDREN.no, AT.name, FORM.string, AT.low_pc, FORM.addr, AT.high_pc, FORM.data4, 0, 0, //
+        0,
+    };
+    const empty = [_]u8{ 8, 0, 0, 0, 5, 0, UT.compile, 8, 0, 0, 0, 0 };
+    const unit = [_]u8{ 39, 0, 0, 0, 5, 0, UT.compile, 8, 0, 0, 0, 0 } ++
+        [_]u8{ 1, 0, 0x10, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0 } ++
+        [_]u8{ 2, 'f', 'n', 'c', 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0 } ++
+        [_]u8{0};
+    // Between two units, and at the end of the section.
+    for ([_][]const u8{ &unit, &(empty ++ unit), &(unit ++ empty), &(empty ++ unit ++ empty) }) |info| {
+        var di: Dwarf = .{};
+        defer di.deinit(gpa);
+        di.sections[@backingInt(Section.Id.debug_info)] = .{ .data = info, .owned = false };
+        di.sections[@backingInt(Section.Id.debug_abbrev)] = .{ .data = &abbrevs, .owned = false };
+        try di.open(gpa, .little);
+        try std.testing.expectEqual(1, di.compile_unit_list.items.len);
+        try std.testing.expectEqualStrings("fnc", di.getSymbolName(0x1010).?);
+        try std.testing.expectEqual(null, di.getSymbolName(0x1030));
+    }
 }

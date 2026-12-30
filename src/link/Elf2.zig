@@ -243,6 +243,8 @@ dwarf_shared: std.enums.EnumArray(Dwarf.SharedSection, dwarf_relocs.Shared),
 dwarf_addr: dwarf_relocs.Addr,
 dwarf_str_offsets: dwarf_relocs.StrOffsets,
 dwarf_units: []dwarf_relocs.Unit,
+/// The relocation of the unit in front of all our units in `.debug_info`.
+dwarf_info_padding_first_node_reloc: NodeReloc.Index,
 dwarf_consts: std.array_hash_map.Auto(link.ConstPool.Index, dwarf_relocs.Const),
 dwarf_globals: std.ArrayList(dwarf_relocs.Global),
 dwarf_funcs: std.ArrayList(dwarf_relocs.Func),
@@ -5090,6 +5092,7 @@ fn create(
             .node_relocs = .empty,
         },
         .dwarf_units = &.{},
+        .dwarf_info_padding_first_node_reloc = .none,
         .dwarf_consts = .empty,
         .dwarf_globals = .empty,
         .dwarf_funcs = .empty,
@@ -6754,12 +6757,17 @@ pub fn resetNodeRelocs(elf: *Elf, ni: MappedFile.Node.Index) void {
         .debug_addr,
         .eh_frame_footer,
         .debug_str_offsets,
-        .unit_padding,
         .unit_frame,
         .unit_frame_cie,
         .unit_debug_info,
         .unit_debug_line,
         => unreachable, // cannot contain relocs
+        .unit_padding => .{
+            .first_node_reloc = padding: {
+                assert(elf.getNodeShndx(ni) == elf.shndx.debug_info); // the others cannot contain relocs
+                break :padding &elf.dwarf_info_padding_first_node_reloc;
+            },
+        },
         .section,
         .section_manual_size,
         => unreachable, // cannot contain relocs (.plt, .dynamic, and .eh_frame_hdr unsupported)
@@ -8856,7 +8864,16 @@ fn prelinkInner(elf: *Elf) Error!void {
         .@"32" => .@"4",
         .@"64" => .@"8",
     };
+    const self_hosted_codegen = comp.zcu != null and !comp.config.use_llvm;
     try elf.nodes.ensureUnusedCapacity(gpa, 7 + 5);
+    if (self_hosted_codegen) switch (elf.shndx.debug_abbrev) {
+        .UNDEF => {},
+        // The unit in front of our units in `.debug_info` refers to it.
+        else => |debug_abbrev_shndx| elf.dwarf.debug_abbrev.ni = .wrap(elf.addNodeAssumeCapacity(
+            try debug_abbrev_shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{}),
+            .{ .debug_shared = .debug_abbrev },
+        )),
+    };
     for ([7]Section.Index{
         elf.shndx.debug_addr,
         elf.shndx.eh_frame,
@@ -8891,17 +8908,16 @@ fn prelinkInner(elf: *Elf) Error!void {
         defer debug_nw.deinit();
         (if (frame_format) |format|
             elf.dwarf.genDebugFrameCie(&debug_nw.interface, null, format)
-        else if (debug_shndx == elf.shndx.debug_info)
-            elf.dwarf.genDebugInfoUnitPadding(&debug_nw.interface)
-        else
-            elf.dwarf.genUnitPadding(&debug_nw.interface)) catch |err| switch (err) {
+        else if (debug_shndx == elf.shndx.debug_info) padding: {
+            elf.resetNodeRelocs(unit_padding_ni);
+            break :padding elf.dwarf.genDebugInfoUnitPadding(&debug_nw);
+        } else elf.dwarf.genUnitPadding(&debug_nw.interface)) catch |err| switch (err) {
+            else => |e| return e,
             error.WriteFailed => return debug_nw.err.?,
         };
     }
 
-    if (comp.zcu) |_| self_hosted_codegen: {
-        if (comp.config.use_llvm) break :self_hosted_codegen;
-
+    if (self_hosted_codegen) {
         if (elf.archive == null) {
             // Self-hosted codegen is logically emitting a relocatable which is then immediately
             // being linked into the output file, so add that fictional Zig object file input.
@@ -8945,13 +8961,6 @@ fn prelinkInner(elf: *Elf) Error!void {
                     error.WriteFailed => return dah_nw.err.?,
                 };
             },
-        }
-        switch (elf.shndx.debug_abbrev) {
-            .UNDEF => {},
-            else => |debug_abbrev_shndx| elf.dwarf.debug_abbrev.ni = .wrap(elf.addNodeAssumeCapacity(
-                try debug_abbrev_shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{}),
-                .{ .debug_shared = .debug_abbrev },
-            )),
         }
         switch (elf.shndx.debug_line_str) {
             .UNDEF => {},
@@ -12062,11 +12071,15 @@ fn flushMoved(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!void
             }
         },
         .eh_frame_footer,
-        .unit_padding,
         .unit_frame,
         .unit_debug_info,
         .unit_debug_line,
         => {},
+        .unit_padding => if (elf.getNodeShndx(ni) == elf.shndx.debug_info) {
+            elf.flushMovedNodeRelocs(ni, elf.computeNodeVAddr(ni), .{
+                .first_node_reloc = elf.dwarf_info_padding_first_node_reloc,
+            });
+        },
         .debug_addr => {
             const target_section_offset = elf.computeNodeSectionOffset(ni);
             var target_ri = elf.dwarf_addr.first_target_reloc;
@@ -12817,47 +12830,24 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                             .global_debug_info,
                             .func_debug_info,
                             .decl_debug_info,
-                            => for (0..2) |_| fw.writeUleb128(@backingInt(Dwarf.AbbrevCode.null)) catch
-                                unreachable,
+                            => {
+                                // The space behind the unit belongs to it. A unit of its own there would
+                                // need an abbreviation table, see `Dwarf.genDebugInfoUnitPadding`.
+                                elf.dwarf.updateUnitLength(fw.buffer, fw.buffer.len);
+                                return elf.dwarf.finishDebugInfoUnit(&fw) catch unreachable;
+                            },
                             .unit_debug_line_header, .func_debug_line => {},
                         }
                         const unit_padding_offset = fw.end;
                         const unit_padding = fw.unusedCapacitySlice();
-                        (switch (node) {
-                            else => elf.dwarf.genDebugInfoUnitPadding(&fw),
-                            .unit_debug_line_header, .func_debug_line => elf.dwarf.genUnitPadding(&fw),
-                        }) catch |err| switch (err) {
+                        elf.dwarf.genUnitPadding(&fw) catch |err| switch (err) {
                             error.WriteFailed => {
                                 fw.end = unit_padding_offset;
                                 elf.dwarf.updateUnitLength(fw.buffer, fw.buffer.len);
-                                switch (node) {
-                                    else => unreachable,
-                                    .unit_debug_info_header,
-                                    .const_debug_info,
-                                    .global_debug_info,
-                                    .func_debug_info,
-                                    .decl_debug_info,
-                                    => {
-                                        comptime assert(
-                                            Dwarf.uleb128Size(@backingInt(Dwarf.AbbrevCode.null)) == 1,
-                                        );
-                                        @memset(
-                                            fw.unusedCapacitySlice(),
-                                            @backingInt(Dwarf.AbbrevCode.null),
-                                        );
-                                    },
-                                    .unit_debug_line_header,
-                                    .func_debug_line,
-                                    => Dwarf.genDebugLinePadding(&fw, fw.unusedCapacityLen()) catch
-                                        unreachable,
-                                }
-                                return;
+                                return Dwarf.genDebugLinePadding(&fw, fw.unusedCapacityLen()) catch
+                                    unreachable;
                             },
                         };
-                        switch (node) {
-                            else => elf.dwarf.finishDebugInfoUnitPadding(&fw) catch unreachable,
-                            .unit_debug_line_header, .func_debug_line => {},
-                        }
                         elf.dwarf.updateUnitLength(fw.buffer, unit_padding_offset);
                         elf.dwarf.updateUnitLength(unit_padding, unit_padding.len);
                         return;

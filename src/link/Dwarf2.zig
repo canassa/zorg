@@ -1765,13 +1765,22 @@ pub fn genUnitPadding(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void
 }
 
 /// Unused space in `.debug_info`. Unlike the other sections, readers visit every unit of this one, so
-/// it must be a valid unit. It has no content, which readers have to accept and ignore.
-pub fn genDebugInfoUnitPadding(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
+/// it must be a valid unit. Its only entry has no attributes and no children. Without an abbreviation table of our own the unit has no
+/// entry at all. The GNU reader takes such a unit for the end of the section, so it must not be in
+/// front of units with content.
+pub fn genDebugInfoUnitPadding(dwarf: *Dwarf, nw: *link.MappedFile.Node.Writer) link.EmitError!void {
+    const w = &nw.interface;
     try dwarf.genUnitLength(w);
     try w.writeInt(u16, 5, dwarf.endian);
     try w.writeAll(&.{ DW.UT.compile, @backingInt(dwarf.address_size) });
-    try w.splatByteAll(0, dwarf.secOffsetSize()); // the offset of the only abbreviation table
-    try w.writeUleb128(@backingInt(AbbrevCode.null));
+    if (dwarf.debug_abbrev.ni.unwrap()) |debug_abbrev_ni| {
+        try dwarf.secOffset(nw, debug_abbrev_ni, 0);
+        try dwarf.abbrevCode(nw, .unused_unit);
+        for ([2]AbbrevCode{ .pad_1, .pad_n }) |pad| _ = try dwarf.refAbbrevCode(nw.mf, pad);
+    } else {
+        try w.splatByteAll(0, dwarf.secOffsetSize());
+        try w.writeUleb128(@backingInt(AbbrevCode.null));
+    }
 }
 /// Hides whatever is left over in the rest of the unit from `genDebugInfoUnitPadding`.
 pub fn finishDebugInfoUnitPadding(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1780,6 +1789,16 @@ pub fn finishDebugInfoUnitPadding(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Write
         try w.splatByteAll(@backingInt(AbbrevCode.null), size)
     else
         try dwarf.genDebugInfoPadding(w, size);
+}
+/// Gives the rest of `w` to the unit in front of it and ends its entries.
+pub fn finishDebugInfoUnit(dwarf: *Dwarf, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    const terminators: [2]u8 = @splat(@backingInt(AbbrevCode.null));
+    const size = w.unusedCapacityLen() - terminators.len;
+    if (dwarf.refAbbrevCodeIfExists(.pad_1) == null or dwarf.refAbbrevCodeIfExists(.pad_n) == null)
+        try w.splatByteAll(@backingInt(AbbrevCode.null), size)
+    else
+        try dwarf.genDebugInfoPadding(w, size);
+    try w.writeAll(&terminators);
 }
 
 pub fn genDebugAddrHeader(dwarf: *Dwarf, dah_w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1935,15 +1954,14 @@ pub fn genDebugInfoHeader(
 ) link.EmitError!void {
     const comp = zcu.comp;
     const dih_w = &dih_nw.interface;
+    if (!unit.alive) {
+        try dwarf.genDebugInfoUnitPadding(dih_nw);
+        return dwarf.finishDebugInfoUnitPadding(dih_w);
+    }
     try dwarf.genUnitLength(dih_w);
     try dih_w.writeInt(u16, 5, dwarf.endian);
     try dih_w.writeAll(&.{ DW.UT.compile, @backingInt(dwarf.address_size) });
     try dwarf.secOffset(dih_nw, dwarf.debug_abbrev.ni.unwrap().?, 0);
-    if (!unit.alive) {
-        // Readers still visit the entries behind this header, so the abbreviation table must be the right one.
-        try dih_w.writeUleb128(@backingInt(AbbrevCode.null));
-        return dwarf.genDebugInfoPadding(dih_w, dih_w.unusedCapacityLen());
-    }
     const compile_unit_offset = dih_w.end;
     try dwarf.abbrevCode(dih_nw, .compile_unit);
     try dih_w.writeByte(DW.LANG.Zig);
@@ -5057,6 +5075,7 @@ pub const AbbrevCode = enum {
     comptime_value_elem_comptime,
     // low-frequency should appear last
     compile_unit,
+    unused_unit,
     module,
     module_dependency,
 
@@ -6406,6 +6425,9 @@ pub const AbbrevCode = enum {
                 .{ .ranges, .rnglistx },
                 .{ .use_UTF8, .flag_present },
             },
+        },
+        .unused_unit = .{
+            .tag = .compile_unit,
         },
         .module = .{
             .tag = .module,

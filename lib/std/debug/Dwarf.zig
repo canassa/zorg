@@ -110,6 +110,17 @@ pub const Abbrev = struct {
                 if (abbrev.code == abbrev_code) break abbrev;
             } else null;
         }
+
+        /// Whether the unit whose first entry comes next in `fr` is unused space. The entry has no
+        /// attributes and no children then, or there is none. What follows can be left over from a unit
+        /// that is gone.
+        fn isUnusedUnit(table: *const Table, fr: *const Reader) ScanError!bool {
+            var first = fr.*;
+            const abbrev_code = try first.takeLeb128(u64);
+            if (abbrev_code == 0) return true;
+            const abbrev = table.get(abbrev_code) orelse return bad();
+            return abbrev.tag_id == DW.TAG.compile_unit and !abbrev.has_children and abbrev.attrs.len == 0;
+        }
     };
 };
 
@@ -405,14 +416,11 @@ fn scanAllFunctions(di: *Dwarf, gpa: Allocator, endian: Endian) ScanError!void {
             continue;
         }
 
-        // Unused space, which has the form of a unit with no content. What is behind the header can be
-        // left over from a unit that is gone.
-        if (fr.seek < fr.buffer.len and fr.buffer[fr.seek] == 0) {
+        const abbrev_table = try di.getAbbrevTable(gpa, debug_abbrev_offset);
+        if (try abbrev_table.isUnusedUnit(&fr)) {
             this_unit_offset += next_offset;
             continue;
         }
-
-        const abbrev_table = try di.getAbbrevTable(gpa, debug_abbrev_offset);
 
         var max_attrs: usize = 0;
         var zig_padding_abbrev_code: u7 = 0;
@@ -630,6 +638,10 @@ fn scanAllCompileUnits(di: *Dwarf, gpa: Allocator, endian: Endian) ScanError!voi
         }
 
         const abbrev_table = try di.getAbbrevTable(gpa, debug_abbrev_offset);
+        if (try abbrev_table.isUnusedUnit(&fr)) {
+            this_unit_offset += next_offset;
+            continue;
+        }
 
         var max_attrs: usize = 0;
         for (abbrev_table.abbrevs) |abbrev| {
@@ -645,11 +657,7 @@ fn scanAllCompileUnits(di: *Dwarf, gpa: Allocator, endian: Endian) ScanError!voi
             endian,
             address_size,
             version,
-        )) orelse {
-            // Unused space, which has the form of a unit with no content.
-            this_unit_offset += next_offset;
-            continue;
-        };
+        )) orelse return bad();
 
         if (compile_unit_die.tag_id != DW.TAG.compile_unit) return bad();
 

@@ -5,8 +5,8 @@
 #write main.zig {
 const std = @import("std");
 /// Checks what the GNU reader needs, which addr2line and objdump use. It gives up on a table with a content type or an
-/// extended opcode that it does not know, and starts every sequence at file 1. libdw (perf, kcov) reads the length of an
-/// extended opcode as a single byte.
+/// extended opcode that it does not know, starts every sequence at file 1 and stops at the first unit without an entry.
+/// libdw (perf, kcov) reads the length of an extended opcode as a single byte.
 pub fn main() !void {
     const gpa = std.heap.page_allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -17,6 +17,7 @@ pub fn main() !void {
     var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
     const w = &stdout.interface;
     try lineTables(w, elf.dwarf.?.section(.debug_line).?);
+    try units(w, elf.dwarf.?.section(.debug_info).?);
 }
 fn lineTables(w: *std.Io.Writer, section: []const u8) !void {
     var r: std.Io.Reader = .fixed(section);
@@ -72,8 +73,25 @@ fn lineTables(w: *std.Io.Writer, section: []const u8) !void {
         tables > 1, unknown_types, unknown_opcodes, long_opcodes, single_files,
     });
 }
+fn units(w: *std.Io.Writer, section: []const u8) !void {
+    var r: std.Io.Reader = .fixed(section);
+    var with_content: u32 = 0;
+    var before: u32 = 0;
+    var empty: u32 = 0;
+    while (r.bufferedLen() > 4) {
+        const unit = try r.take(try r.takeInt(u32, .little));
+        if (std.mem.readInt(u16, unit[0..2], .little) == 0 or unit[2 + 1 + 1 + 4] == 0) {
+            empty += 1;
+        } else {
+            with_content += 1;
+            before = empty;
+        }
+    }
+    try w.print("units: {}, units without an entry before others: {}\n", .{ with_content > 1, before });
+}
 #}
 #update
 #check stdout {
 tables: true, unknown content types: 0, unknown opcodes: 0, long opcodes: 0, tables with one file: 0
+units: true, units without an entry before others: 0
 #}

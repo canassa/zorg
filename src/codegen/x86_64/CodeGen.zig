@@ -11,6 +11,7 @@ const Writer = std.Io.Writer;
 const Air = @import("../../Air.zig");
 const Allocator = std.mem.Allocator;
 const DeadMoves = @import("DeadMoves.zig");
+const DebugLocations = @import("DebugLocations.zig");
 const Emit = @import("Emit.zig");
 const Flags = @import("Flags.zig");
 const FrameOrder = @import("FrameOrder.zig");
@@ -1205,6 +1206,7 @@ fn generateInner(
         const extra = function.mir_extra.items;
         const table = function.mir_table.items;
         const frame_sizes = function.frame_allocs.items(.abi_size);
+        if (!mod.strip and !function.keepsVariables()) try DebugLocations.drop(gpa, insts, extra, frame_sizes.len);
         var interface: DeadMoves.Interface = .{ .calls = function.mir_calls.items, .ret = 0, .cc = fn_info.cc, .frame = function.saves };
         if (function.target.cpu.arch == .x86_64 and (bin_file.cast(.elf) != null or bin_file.cast(.elf2) != null))
             interface.symbols = if (mod.pic) .pcrel else .absolute;
@@ -1415,7 +1417,9 @@ fn formatWipMir(data: FormatWipMirData, w: *Writer) Writer.Error!void {
             .pseudo_dbg_enter_block_none,
             .pseudo_dbg_leave_block_none,
             .pseudo_dbg_end_none,
+            .pseudo_dbg_arg_none,
             .pseudo_dbg_var_args_none,
+            .pseudo_dbg_var_none,
             .pseudo_dead_none,
             => {},
             .pseudo_dbg_line_stmt_line_column,
@@ -2609,7 +2613,11 @@ fn genMainBody(
             const air_arg_data = cg.air.instructions.items(.data)[air_arg_index].arg;
             air_arg_index += 1;
             assert(air_arg_data.zir_param_index == zir_param_index);
-            try cg.genLocalDebugInfo(.arg, arg_ty, cg.getResolvedInstValue(air_arg_inst).short, air_arg_inst);
+            // `airArg` dropped the others.
+            if (cg.keepsVariables() or !cg.liveness.isUnused(air_arg_inst))
+                try cg.genLocalDebugInfo(.arg, arg_ty, cg.getResolvedInstValue(air_arg_inst).short, air_arg_inst)
+            else
+                try cg.asmPseudo(.pseudo_dbg_arg_none);
         }
         if (fn_info.is_var_args) try cg.asmPseudo(.pseudo_dbg_var_args_none);
     }
@@ -61187,8 +61195,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 try res[0].withOverflow(&res[1], ty_pl.ty, cg);
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .alloc => if (cg.promotion.locals.getPtr(inst)) |local| {
-                if (local.is_stored) local.slot = try cg.allocFrameIndex(.initType(local.ty, zcu));
+            .alloc => if (cg.promotion.locals.contains(inst)) {
                 cg.inst_tracking.putAssumeCapacityNoClobber(inst, .init(.none));
             } else {
                 const ty = air_datas[@backingInt(inst)].ty;
@@ -89469,14 +89476,11 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         .name = try cg.addString(air_name.toSlice(cg.air)),
                         .type = local_ty.toIntern(),
                     });
-                    if (local.is_stored)
-                        try cg.genLocalDebugInfo(air_tag, local_ty, .{ .lea_frame = .{ .index = local.slot.? } }, null)
-                    else
-                        _ = try cg.addInst(.{
-                            .tag = .pseudo,
-                            .ops = .pseudo_dbg_var_ro,
-                            .data = .{ .ro = .{ .reg = local.reg } },
-                        });
+                    if (cg.keepsVariables()) _ = try cg.addInst(.{
+                        .tag = .pseudo,
+                        .ops = .pseudo_dbg_var_ro,
+                        .data = .{ .ro = .{ .reg = local.reg } },
+                    }) else try cg.asmPseudo(.pseudo_dbg_var_none);
                     try cg.finishAir(inst, .none, .{ pl_op.operand, .none, .none });
                     break :dbg_var;
                 }
@@ -89794,7 +89798,6 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 try cg.genCopy(cg.typeOf(bin_op.rhs), .{ .register = local_reg }, try cg.resolveInst(bin_op.rhs), .{
                     .safety = air_tag == .store_safe,
                 });
-                if (local.is_stored) try cg.genCopy(local.ty, .{ .load_frame = .{ .index = local.slot.? } }, .{ .register = local_reg }, .{});
                 try cg.finishAir(inst, .none, .{ bin_op.lhs, bin_op.rhs, .none });
             } else {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
@@ -176609,7 +176612,7 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
     } else unreachable;
     const src_mcv = cg.args[arg_index];
     cg.args = cg.args[arg_index + 1 ..];
-    const result: MCValue = if (cg.mod.strip and cg.liveness.isUnused(inst)) .unreach else result: {
+    const result: MCValue = if (!cg.keepsVariables() and cg.liveness.isUnused(inst)) .unreach else result: {
         const arg_ty = cg.typeOfIndex(inst);
         // The registers of the next arguments look free, but they already have values.
         const locked_registers = cg.register_manager.locked_registers;
@@ -176929,7 +176932,10 @@ fn genLocalDebugInfo(
     assert(!cg.mod.strip);
     _ = switch (air_tag) {
         else => unreachable,
-        .arg, .dbg_var_val, .dbg_arg_inline => switch (mcv) {
+        .arg, .dbg_var_val, .dbg_arg_inline => if (mcv != .immediate and !cg.keepsVariables()) {
+            // The value has no place of its own that holds it as long as the debugger can ask for it.
+            return cg.asmPseudo(if (air_tag == .dbg_var_val) .pseudo_dbg_var_none else .pseudo_dbg_arg_none);
+        } else switch (mcv) {
             .none,
             .unreach,
             .dead,
@@ -177138,7 +177144,7 @@ fn copyPromotedLocals(cg: *CodeGen, direction: enum { save, restore }) !void {
         const slot: MCValue = .{ .load_frame = .{ .index = local.slot.? } };
         const reg: MCValue = .{ .register = registerAlias(local.reg, @intCast(local.ty.abiSize(cg.pt.zcu))) };
         switch (direction) {
-            .save => if (!local.is_stored) try cg.genCopy(local.ty, slot, reg, .{}),
+            .save => try cg.genCopy(local.ty, slot, reg, .{}),
             .restore => try cg.genCopy(local.ty, reg, slot, .{}),
         }
     }
@@ -178300,6 +178306,12 @@ fn isErrPtr(self: *CodeGen, maybe_inst: ?Air.Inst.Index, ptr_ty: Type, ptr_mcv: 
 
 /// Whether debug info must keep each statement of the source apart, for a debugger to stop at it.
 fn keepsStatements(cg: *const CodeGen) bool {
+    return !cg.mod.strip and cg.mod.optimize_mode == .debug;
+}
+
+/// Whether each variable has a place that holds its value, for a debugger to show it. In the other modes, debug
+/// info only says where a variable is if its value is there anyway, and is no use of the value.
+pub fn keepsVariables(cg: *const CodeGen) bool {
     return !cg.mod.strip and cg.mod.optimize_mode == .debug;
 }
 

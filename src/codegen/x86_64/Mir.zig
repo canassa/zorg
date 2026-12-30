@@ -1571,6 +1571,8 @@ pub const Inst = struct {
         /// Local argument.
         /// Uses `ip_index` payload.
         pseudo_dbg_arg_val,
+        /// Local argument whose value is in no place that debug info could name.
+        pseudo_dbg_arg_none,
         /// Remaining arguments are varargs.
         pseudo_dbg_var_args_none,
         /// Local variable.
@@ -1594,6 +1596,8 @@ pub const Inst = struct {
         /// Local variable.
         /// Uses `ip_index` payload.
         pseudo_dbg_var_val,
+        /// Local variable whose value is in no place that debug info could name.
+        pseudo_dbg_var_none,
 
         /// Tombstone
         /// Emitter should skip this instruction.

@@ -1,0 +1,157 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+-Osafe
+--name update_optimized_variables
+-Mroot=main.zig
+#}
+
+#write main.zig {
+var total: u64 = 0;
+noinline fn use(x: u64) void {
+    total = total *% 31 +% x;
+}
+noinline fn grow(p: *u64) void {
+    p.* = p.* * 3 + 1;
+}
+noinline fn work(first: u64, unused: u64) u64 {
+    _ = unused;
+    var changed = first + 5;
+    var addressed: u64 = first;
+    const constant: u32 = 1234;
+    use(changed);
+    changed *= 7;
+    grow(&addressed);
+    use(changed);
+    return changed + addressed + constant;
+}
+inline fn inlined(x: u64) u64 {
+    return work(x + 1, 9);
+}
+pub fn main() void {
+    use(inlined(4));
+    if (total == 0) unreachable;
+}
+#}
+#update
+#check gdb {
+(gdb) break main.use
+Breakpoint 1 at 0x#...: file main.zig, line 3.
+(gdb) run
+#...
+Breakpoint 1, main.use (x=<optimized out>) at main.zig:3
+3	    total = total *% 31 +% x;
+(gdb) backtrace 4
+#0  main.use (x=<optimized out>) at main.zig:3
+#1  0x#... in main.work (first=<optimized out>, unused=<optimized out>) at main.zig:13
+#2  0x#... in inlined (#...main.zig:20
+#3  main.main () at #...main.zig:23
+(gdb) up
+#1  0x#... in main.work (first=<optimized out>, unused=<optimized out>) at main.zig:13
+13	    use(changed);
+(gdb) info args
+first = <optimized out>
+unused = <optimized out>
+(gdb) info locals
+changed = <optimized out>
+addressed = 5
+constant = 1234
+(gdb) continue
+
+Breakpoint 1, main.use (x=<optimized out>) at main.zig:3
+3	    total = total *% 31 +% x;
+(gdb) backtrace 4
+#0  main.use (x=<optimized out>) at main.zig:3
+#1  0x#... in main.work (first=<optimized out>, unused=<optimized out>) at main.zig:16
+#2  0x#... in inlined (#...main.zig:20
+#3  main.main () at #...main.zig:23
+(gdb) up
+#1  0x#... in main.work (first=<optimized out>, unused=<optimized out>) at main.zig:16
+16	    use(changed);
+(gdb) info args
+first = <optimized out>
+unused = <optimized out>
+(gdb) info locals
+changed = <optimized out>
+addressed = 16
+constant = 1234
+#}
+
+#write main.zig {
+// The same with other lines.
+
+var total: u64 = 0;
+noinline fn use(x: u64) void {
+    total = total *% 31 +% x;
+}
+noinline fn grow(p: *u64) void {
+    p.* = p.* * 3 + 1;
+}
+noinline fn work(first: u64, unused: u64) u64 {
+    _ = unused;
+    var changed = first + 5;
+    var addressed: u64 = first;
+    const constant: u32 = 1234;
+    use(changed);
+    changed *= 7;
+    changed += 1;
+    grow(&addressed);
+    use(changed);
+    return changed + addressed + constant;
+}
+inline fn inlined(x: u64) u64 {
+    return work(x + 1, 9);
+}
+pub fn main() void {
+    use(inlined(4));
+    if (total == 0) unreachable;
+}
+#}
+#update {
+an update moves the lines and keeps what is known
+#}
+#check gdb {
+(gdb) break main.use
+Breakpoint 1 at 0x#...: file main.zig, line 5.
+(gdb) run
+#...
+Breakpoint 1, main.use (x=<optimized out>) at main.zig:5
+5	    total = total *% 31 +% x;
+(gdb) backtrace 4
+#0  main.use (x=<optimized out>) at main.zig:5
+#1  0x#... in main.work (first=<optimized out>, unused=<optimized out>) at main.zig:15
+#2  0x#... in inlined (#...main.zig:23
+#3  main.main () at #...main.zig:26
+(gdb) up
+#1  0x#... in main.work (first=<optimized out>, unused=<optimized out>) at main.zig:15
+15	    use(changed);
+(gdb) info args
+first = <optimized out>
+unused = <optimized out>
+(gdb) info locals
+changed = <optimized out>
+addressed = 5
+constant = 1234
+(gdb) continue
+
+Breakpoint 1, main.use (x=<optimized out>) at main.zig:5
+5	    total = total *% 31 +% x;
+(gdb) backtrace 4
+#0  main.use (x=<optimized out>) at main.zig:5
+#1  0x#... in main.work (first=<optimized out>, unused=<optimized out>) at main.zig:19
+#2  0x#... in inlined (#...main.zig:23
+#3  main.main () at #...main.zig:26
+(gdb) up
+#1  0x#... in main.work (first=<optimized out>, unused=<optimized out>) at main.zig:19
+19	    use(changed);
+(gdb) info args
+first = <optimized out>
+unused = <optimized out>
+(gdb) info locals
+changed = <optimized out>
+addressed = 16
+constant = 1234
+#}

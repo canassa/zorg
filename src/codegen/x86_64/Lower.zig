@@ -328,6 +328,7 @@ pub fn lowerMir(lower: *Lower, index: Mir.Inst.Index) Error!struct {
             .pseudo_dbg_arg_fa,
             .pseudo_dbg_arg_m,
             .pseudo_dbg_arg_val,
+            .pseudo_dbg_arg_none,
             .pseudo_dbg_var_args_none,
             .pseudo_dbg_var_i_s,
             .pseudo_dbg_var_i_u,
@@ -336,6 +337,7 @@ pub fn lowerMir(lower: *Lower, index: Mir.Inst.Index) Error!struct {
             .pseudo_dbg_var_fa,
             .pseudo_dbg_var_m,
             .pseudo_dbg_var_val,
+            .pseudo_dbg_var_none,
 
             .pseudo_dead_none,
             => {},

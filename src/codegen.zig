@@ -1360,6 +1360,7 @@ test {
     _ = @import("Air/DivConstant.zig");
     // The backend itself is only analyzed for a target that it supports.
     _ = @import("codegen/x86_64/DeadMoves.zig");
+    _ = @import("codegen/x86_64/DebugLocations.zig");
     _ = @import("codegen/x86_64/FrameOrder.zig");
     _ = @import("codegen/x86_64/LoopHeads.zig");
     _ = @import("codegen/x86_64/Relax.zig");

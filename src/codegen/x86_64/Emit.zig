@@ -566,12 +566,14 @@ fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
                 .pseudo_dbg_arg_ro,
                 .pseudo_dbg_arg_fa,
                 .pseudo_dbg_arg_m,
+                .pseudo_dbg_arg_none,
                 .pseudo_dbg_var_i_s,
                 .pseudo_dbg_var_i_u,
                 .pseudo_dbg_var_i_64,
                 .pseudo_dbg_var_ro,
                 .pseudo_dbg_var_fa,
                 .pseudo_dbg_var_m,
+                .pseudo_dbg_var_none,
                 => switch (emit.debug_output) {
                     inline .dwarf, .dwarf2 => |dwarf, tag| {
                         const DwarfLoc, const addr_loc = switch (tag) {
@@ -582,6 +584,7 @@ fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
                         var loc_buf: [2]DwarfLoc = undefined;
                         const loc: DwarfLoc = loc: switch (mir_inst.ops) {
                             else => unreachable,
+                            .pseudo_dbg_arg_none, .pseudo_dbg_var_none => .empty,
                             .pseudo_dbg_arg_i_s,
                             .pseudo_dbg_arg_i_u,
                             .pseudo_dbg_var_i_s,
@@ -664,6 +667,7 @@ fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
                                 .pseudo_dbg_arg_ro,
                                 .pseudo_dbg_arg_fa,
                                 .pseudo_dbg_arg_m,
+                                .pseudo_dbg_arg_none,
                                 => .arg,
                                 .pseudo_dbg_var_i_s,
                                 .pseudo_dbg_var_i_u,
@@ -671,6 +675,7 @@ fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
                                 .pseudo_dbg_var_ro,
                                 .pseudo_dbg_var_fa,
                                 .pseudo_dbg_var_m,
+                                .pseudo_dbg_var_none,
                                 => .local_var,
                             },
                             local.name.toSlice(&emit.lower.mir),

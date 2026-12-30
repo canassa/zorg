@@ -10,8 +10,8 @@
 //! are a valid location for the debugger everywhere. There are none for floats
 //! and vectors: each call that can return saves and restores them, so they are
 //! only promoted if there are few calls in loops. LLVM's allocator also splits
-//! such a value around the call, `RAGreedy::tryRegionSplit`. For the debugger,
-//! these also have a slot, which each store writes.
+//! such a value around the call, `RAGreedy::tryRegionSplit`. In Debug, only
+//! those without a name are promoted, because the debugger looks for the others.
 //!
 //! Only locals used in loops are promoted. Elsewhere, saving and restoring the
 //! register costs as much as the accesses that it saves. In a loop, it matters
@@ -27,8 +27,6 @@ pub const Local = struct {
     ty: Type,
     /// Where calls save the register, if they do not preserve it.
     slot: ?FrameIndex = null,
-    /// Every store also writes `slot`, because the debugger looks for the local there.
-    is_stored: bool = false,
 };
 
 /// Callee-saved in the zig, System V and Windows calling conventions.
@@ -107,8 +105,7 @@ fn promoteHeaviest(
     var weight = min_weight;
     for (candidates.values(), 0..) |candidate, index| {
         if (!candidate.in_loop or candidate.weight <= weight) continue;
-        // In Debug, the debugger must be able to write to it too.
-        if (candidate.has_name and cg.mod.optimize_mode == .debug) continue;
+        if (candidate.has_name) continue;
         heaviest = index;
         weight = candidate.weight;
     }
@@ -117,7 +114,6 @@ fn promoteHeaviest(
     try promotion.locals.putNoClobber(cg.gpa, inst, .{
         .reg = reg,
         .ty = cg.air.instructions.items(.data)[@backingInt(inst)].ty.childType(cg.pt.zcu),
-        .is_stored = candidates.values()[index].has_name,
     });
     candidates.swapRemoveAt(index);
     return true;
@@ -211,7 +207,7 @@ fn analyzeBody(
             .repeat,
             => {},
             .dbg_var_ptr => if (analysis.vectors.getPtr(data.pl_op.operand.toIndex() orelse continue)) |local| {
-                local.has_name = !cg.mod.strip;
+                local.has_name = cg.keepsVariables();
             },
             .call, .call_never_tail, .call_never_inline => {
                 removeRef(analysis, data.pl_op.operand);

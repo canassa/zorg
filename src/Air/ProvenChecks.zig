@@ -367,9 +367,12 @@ pub fn isInRange(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, 
     });
 }
 
-/// Whether `lhs + rhs` or `lhs - rhs` of integers fits in their type. LLVM finds that out in
+pub const Operation = enum { add, sub, mul };
+
+/// Whether `lhs + rhs`, `lhs - rhs` or `lhs * rhs` of integers fits in their type. LLVM finds that out in
 /// `CorrelatedValuePropagation` and `ConstraintElimination`, for sums and ranges of any form.
-pub fn fits(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, op: enum { add, sub }, lhs: Air.Inst.Ref, rhs: Air.Inst.Ref) bool {
+pub fn fits(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, op: Operation, lhs: Air.Inst.Ref, rhs: Air.Inst.Ref) bool {
+    if (proven.alwaysFits(air, zcu, op, lhs, rhs)) return true;
     const range = Less.Range.ofType(air, zcu, lhs) orelse return false;
     const a: Less.Side = .init(proven, air, zcu, lhs);
     const b: Less.Side = .init(proven, air, zcu, rhs);
@@ -380,11 +383,73 @@ pub fn fits(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, op: e
         else
             // `rhs <= lhs` is all it takes if neither is negative.
             return range.min == 0 and proven.implied(air, zcu, .{ .lhs = b, .rhs = a, .strict = false }),
+        .mul => return false,
     };
     return proven.implied(air, zcu, if (change >= 0)
         .{ .lhs = value, .rhs = .{ .number = range.max - change }, .strict = false }
     else
         .{ .lhs = .{ .number = range.min - change }, .rhs = value, .strict = false });
+}
+
+/// The same without any condition: the types that the operands were cast from are small enough.
+fn alwaysFits(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, op: Operation, lhs: Air.Inst.Ref, rhs: Air.Inst.Ref) bool {
+    const ty = air.typeOf(lhs, &zcu.intern_pool);
+    if (ty.zigTypeTag(zcu) != .int) return false;
+    const info = ty.intInfo(zcu);
+    if (info.bits == 0 or info.bits > 128) return false;
+    const a = proven.rangeOf(air, zcu, lhs) orelse return false;
+    const b = proven.rangeOf(air, zcu, rhs) orelse return false;
+    const min: i256, const max: i256 = switch (op) {
+        .add => .{ a.min + b.min, a.max + b.max },
+        .sub => .{ a.min - b.max, a.max - b.min },
+        .mul => products: {
+            const products: [4]i256 = .{ @as(i256, a.min) * b.min, @as(i256, a.min) * b.max, @as(i256, a.max) * b.min, @as(i256, a.max) * b.max };
+            break :products .{ std.mem.min(i256, &products), std.mem.max(i256, &products) };
+        },
+    };
+    const one: i256 = 1;
+    return switch (info.signedness) {
+        .unsigned => min >= 0 and max < one << @intCast(info.bits),
+        .signed => min >= -(one << @intCast(info.bits - 1)) and max < one << @intCast(info.bits - 1),
+    };
+}
+
+/// The values that `operand` can have, from its type and those that it was cast from.
+fn rangeOf(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, operand: Air.Inst.Ref) ?Less.Range {
+    var ref = operand;
+    var range: ?Less.Range = null;
+    while (true) {
+        if (Less.Side.numberOf(zcu, ref)) |number| return .{ .min = number, .max = number };
+        if (Less.Range.ofType(air, zcu, ref)) |here| range = if (range) |outer|
+            .{ .min = @max(outer.min, here.min), .max = @min(outer.max, here.max) }
+        else
+            here;
+        ref = proven.castSource(air, zcu, ref) orelse return range;
+    }
+}
+
+/// The integer that `ref` is the cast of, with the same value.
+fn castSource(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, ref: Air.Inst.Ref) ?Air.Inst.Ref {
+    const inst = ref.toIndex() orelse return null;
+    switch (air.instructions.items(.tag)[@backingInt(inst)]) {
+        // The cast of a number that does not fit is illegal, so if this runs, it did.
+        .int_cast => {
+            const source = air.instructions.items(.data)[@backingInt(inst)].ty_op.operand;
+            return if (air.typeOf(source, &zcu.intern_pool).zigTypeTag(zcu) == .int) source else null;
+        },
+        // Comparisons have these between `usize` and `u64`.
+        .bit_cast => {
+            const ty_op = air.instructions.items(.data)[@backingInt(inst)].ty_op;
+            const source_ty = air.typeOf(ty_op.operand, &zcu.intern_pool);
+            if (source_ty.zigTypeTag(zcu) != .int or ty_op.ty.zigTypeTag(zcu) != .int) return null;
+            return if (std.meta.eql(source_ty.intInfo(zcu), ty_op.ty.intInfo(zcu))) ty_op.operand else null;
+        },
+        .block => return switch (proven.noteOf(inst)) {
+            0 => null,
+            else => |source| @fromBackingInt(source),
+        },
+        else => return null,
+    }
 }
 
 /// Goes from the left side of `goal` to the right one, over any of the conditions that hold: from `a < b` and `b <= c`
@@ -454,35 +519,18 @@ const Less = struct {
 
         fn init(proven: *const ProvenChecks, air: *const Air, zcu: *const Zcu, operand: Air.Inst.Ref) Side {
             var ref = operand;
-            while (ref.toIndex()) |inst| ref = switch (air.instructions.items(.tag)[@backingInt(inst)]) {
-                // The cast of a number that does not fit is illegal, so if this runs, it did.
-                .int_cast => cast: {
-                    const source = air.instructions.items(.data)[@backingInt(inst)].ty_op.operand;
-                    if (air.typeOf(source, &zcu.intern_pool).zigTypeTag(zcu) != .int) break;
-                    break :cast source;
-                },
-                // Comparisons have these between `usize` and `u64`.
-                .bit_cast => cast: {
-                    const ty_op = air.instructions.items(.data)[@backingInt(inst)].ty_op;
-                    const source_ty = air.typeOf(ty_op.operand, &zcu.intern_pool);
-                    if (source_ty.zigTypeTag(zcu) != .int or ty_op.ty.zigTypeTag(zcu) != .int) break;
-                    if (!std.meta.eql(source_ty.intInfo(zcu), ty_op.ty.intInfo(zcu))) break;
-                    break :cast ty_op.operand;
-                },
-                .block => switch (proven.noteOf(inst)) {
-                    0 => break,
-                    else => |source| @fromBackingInt(source),
-                },
-                else => break,
-            };
-            if (ref.toInterned()) |value| switch (zcu.intern_pool.indexToKey(value)) {
+            while (proven.castSource(air, zcu, ref)) |source| ref = source;
+            return if (numberOf(zcu, ref)) |number| .{ .number = number } else .{ .ref = ref };
+        }
+
+        fn numberOf(zcu: *const Zcu, ref: Air.Inst.Ref) ?i128 {
+            return switch (zcu.intern_pool.indexToKey(ref.toInterned() orelse return null)) {
                 .int => |int| switch (int.storage) {
-                    .big_int => {},
-                    inline .u64, .i64 => |number| return .{ .number = number },
+                    .big_int => null,
+                    inline .u64, .i64 => |number| number,
                 },
-                else => {},
+                else => null,
             };
-            return .{ .ref = ref };
         }
 
         fn range(side: Side, air: *const Air, zcu: *const Zcu) ?Range {

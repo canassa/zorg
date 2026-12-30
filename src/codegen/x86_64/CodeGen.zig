@@ -22437,7 +22437,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .mul, .mul_optimized => |air_tag| {
+            .mul, .mul_optimized => |air_tag| if (!try cg.airMulWide(inst)) {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 const ty = cg.typeOf(bin_op.lhs);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
@@ -25374,7 +25374,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 };
                 try res[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
             },
-            .mul_wrap => |air_tag| {
+            .mul_wrap => |air_tag| if (!try cg.airMulWide(inst)) {
                 const bin_op = air_datas[@backingInt(inst)].bin_op;
                 const ty = cg.typeOf(bin_op.lhs);
                 var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
@@ -177277,6 +177277,74 @@ fn airDivPowerOfTwo(cg: *CodeGen, inst: Air.Inst.Index) !bool {
     }
     try ops[0].finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
     return true;
+}
+
+/// Lowers the product of two integers of more than 64 bits that fit in 64 bits to one instruction.
+/// Returns whether it did.
+fn airMulWide(cg: *CodeGen, inst: Air.Inst.Index) !bool {
+    const zcu = cg.pt.zcu;
+    const bin_op = cg.air.instructions.items(.data)[@backingInt(inst)].bin_op;
+    const ty = cg.typeOf(bin_op.lhs);
+    if (ty.zigTypeTag(zcu) != .int or !cg.hasFeature(.@"64bit")) return false;
+    const int_bits = ty.intInfo(zcu).bits;
+    if (int_bits <= 64 or int_bits > 128) return false;
+    // Only a product that wraps could need the bits above the type to be cut off.
+    if (int_bits < 128 and cg.air.instructions.items(.tag)[@backingInt(inst)] == .mul_wrap) return false;
+    const limb_ty: Type = for ([_]Type{ .u64, .i64 }) |limb_ty| {
+        if (cg.isExtended(bin_op.lhs, limb_ty) and cg.isExtended(bin_op.rhs, limb_ty)) break limb_ty;
+    } else return false;
+
+    var ops = try cg.tempsFromOperands(inst, .{ bin_op.lhs, bin_op.rhs });
+    // The second operand of a square is the first one, so it goes first.
+    try ops[1].toLimb(limb_ty, 0, cg);
+    try ops[0].toLimb(limb_ty, 0, cg);
+    var limbs: [2]Temp = undefined;
+    cg.select(&limbs, &.{ .u64, .u64 }, &ops, comptime &.{ .{
+        .src_constraints = .{ .{ .exact_unsigned_int = 64 }, .{ .exact_unsigned_int = 64 }, .any },
+        .patterns = &.{
+            .{ .src = .{ .{ .to_reg = .rax }, .mem, .none } },
+            .{ .src = .{ .mem, .{ .to_reg = .rax }, .none }, .commute = .{ 0, 1 } },
+            .{ .src = .{ .{ .to_reg = .rax }, .to_gpr, .none } },
+        },
+        .dst_temps = .{ .{ .ref = .src0 }, .{ .reg = .rdx } },
+        .clobbers = .{ .eflags = true },
+        .each = .{ .once = &.{
+            .{ ._, ._, .mul, .src1q, ._, ._, ._ },
+        } },
+    }, .{
+        .src_constraints = .{ .{ .exact_signed_int = 64 }, .{ .exact_signed_int = 64 }, .any },
+        .patterns = &.{
+            .{ .src = .{ .{ .to_reg = .rax }, .mem, .none } },
+            .{ .src = .{ .mem, .{ .to_reg = .rax }, .none }, .commute = .{ 0, 1 } },
+            .{ .src = .{ .{ .to_reg = .rax }, .to_gpr, .none } },
+        },
+        .dst_temps = .{ .{ .ref = .src0 }, .{ .reg = .rdx } },
+        .clobbers = .{ .eflags = true },
+        .each = .{ .once = &.{
+            .{ ._, .i_, .mul, .src1q, ._, ._, ._ },
+        } },
+    } }) catch |err| switch (err) {
+        error.SelectFailed => unreachable,
+        else => |e| return e,
+    };
+    // Both are free for a moment, and then one value.
+    for (&limbs) |limb| try limb.die(cg);
+    const product = try cg.tempInit(ty, .{ .register_pair = .{ .rax, .rdx } });
+    try product.finish(inst, &.{ bin_op.lhs, bin_op.rhs }, &ops, cg);
+    return true;
+}
+
+/// Whether `ref` is an integer that was extended from `limb_ty`, or could have been.
+fn isExtended(cg: *CodeGen, ref: Air.Inst.Ref, limb_ty: Type) bool {
+    const zcu = cg.pt.zcu;
+    if (ref.toInterned()) |value| return !zcu.intern_pool.isUndef(value) and Value.fromInterned(value).intFitsInType(limb_ty, null, zcu);
+    const inst = ref.toIndex() orelse return false;
+    if (cg.air.instructions.items(.tag)[@backingInt(inst)] != .int_cast) return false;
+    const source_ty = cg.typeOf(cg.air.instructions.items(.data)[@backingInt(inst)].ty_op.operand);
+    if (source_ty.zigTypeTag(zcu) != .int) return false;
+    const source = source_ty.intInfo(zcu);
+    const limb = limb_ty.intInfo(zcu);
+    return if (source.signedness == limb.signedness) source.bits <= limb.bits else source.signedness == .unsigned and source.bits < limb.bits;
 }
 
 fn genCall(cg: *CodeGen, info: union(enum) {

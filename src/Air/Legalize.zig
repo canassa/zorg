@@ -185,7 +185,8 @@ pub const Feature = enum {
     /// Not compatible with `scalarize_mul_safe`.
     expand_mul_safe,
     /// Replace `mul_safe` of an unsigned integer of at most 64 bits and a constant with a comparison
-    /// to the greatest integer whose product fits, and a `mul_wrap` or `shl`.
+    /// to the greatest integer whose product fits, and a `mul_wrap`. Replace `mul` and `mul_wrap` of an integer
+    /// of at most 64 bits and a power of two with `shl`.
     expand_mul_safe_constant,
     /// Remove safety checks whose condition was checked before on every path to them.
     remove_proven_checks,
@@ -441,6 +442,7 @@ fn restoreProven(l: *Legalize) Error!void {
                 const payload = switch (l.air_instructions.items(.tag)[@backingInt(inst)]) {
                     .add => try l.safeArithmeticBlockPayload(inst, .add_with_overflow),
                     .sub => try l.safeArithmeticBlockPayload(inst, .sub_with_overflow),
+                    .mul => try l.safeArithmeticBlockPayload(inst, .mul_with_overflow),
                     else => unreachable,
                 };
                 _ = l.replaceInst(inst, .block, payload);
@@ -550,6 +552,7 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             => |air_tag| {
                 const bin_op = l.air_instructions.items(.data)[@backingInt(inst)].bin_op;
                 const ty = l.typeOf(bin_op.lhs);
+                if (air_tag == .mul) if (try l.multiplyByPowerOfTwo(inst)) |tag| continue :inst tag;
                 switch (air_tag) {
                     else => {},
                     .mul => if (l.wantSoftBigInt(ty, 128)) continue :inst l.replaceInst(
@@ -632,6 +635,7 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             => |air_tag| {
                 const bin_op = l.air_instructions.items(.data)[@backingInt(inst)].bin_op;
                 const ty = l.typeOf(bin_op.lhs);
+                if (air_tag == .mul_wrap) if (try l.multiplyByPowerOfTwo(inst)) |tag| continue :inst tag;
                 switch (air_tag) {
                     else => unreachable,
                     .add_wrap, .sub_wrap => {},
@@ -677,6 +681,10 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             },
             .mul_safe => {
                 const bin_op = l.air_instructions.items(.data)[@backingInt(inst)].bin_op;
+                if (l.fits(inst, .mul)) {
+                    try l.noteRemoved(.{ .overflow = inst });
+                    continue :inst l.replaceInst(inst, .mul, .{ .bin_op = bin_op });
+                }
                 if (l.wantSoftBigInt(l.typeOf(bin_op.lhs), 128)) {
                     continue :inst l.replaceInst(inst, .block, try l.safeArithmeticBlockPayload(inst, .mul_with_overflow));
                 } else if (l.features.has(.expand_mul_safe)) {
@@ -2939,7 +2947,7 @@ fn safeMulConstantBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!?A
     //     %3 = call(@panic.integerOverflow, [])
     //     %4 = unreach()
     //   }, {
-    //     %5 = mul_wrap(%x, @factor), or shl for a power of two
+    //     %5 = mul_wrap(%x, @factor)
     //     %6 = br(%orig, %5)
     //   })
     // })
@@ -2957,10 +2965,7 @@ fn safeMulConstantBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!?A
         condbr.then_block = .init(main_block.stealRemainingCapacity());
         try condbr.then_block.addPanic(l, .integer_overflow);
         condbr.else_block = .init(condbr.then_block.stealRemainingCapacity());
-        const product = if (std.math.isPowerOfTwo(factor)) product: {
-            const amount = try pt.intValue(try pt.intType(.unsigned, Type.smallestUnsignedBits(info.bits - 1)), std.math.log2_int(u64, factor));
-            break :product condbr.else_block.addBinOp(l, .shl, operand, Air.internedToRef(amount.toIntern()));
-        } else condbr.else_block.addBinOp(l, .mul_wrap, operand, Air.internedToRef(constant));
+        const product = condbr.else_block.addBinOp(l, .mul_wrap, operand, Air.internedToRef(constant));
         condbr.else_block.addBr(l, orig_inst, product.toRef());
         _ = condbr.else_block.stealRemainingCapacity();
         try condbr.finish(l);
@@ -2969,6 +2974,40 @@ fn safeMulConstantBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!?A
         .ty = ty,
         .payload = try l.addBlockBody(main_block.body()),
     } };
+}
+
+/// `x * 2^k` as `x << k`, which takes the CPU one cycle and not three, and `x * 1` as `x`.
+/// Returns the new tag of `inst`, or `null` if it stays as it is.
+fn multiplyByPowerOfTwo(l: *Legalize, inst: Air.Inst.Index) Error!?Air.Inst.Tag {
+    if (!l.features.has(.expand_mul_safe_constant)) return null;
+    const pt = l.pt;
+    const zcu = pt.zcu;
+    // `restoreProven` has to find the multiplication.
+    if (zcu.comp.debug_proven_checks == .verify) return null;
+    const bin_op = l.air_instructions.items(.data)[@backingInt(inst)].bin_op;
+    const ty = l.typeOf(bin_op.lhs);
+    if (ty.zigTypeTag(zcu) != .int) return null;
+    const bits = ty.intInfo(zcu).bits;
+    if (bits > 64) return null;
+    const operand, const constant = if (bin_op.rhs.toInterned()) |rhs|
+        .{ bin_op.lhs, rhs }
+    else if (bin_op.lhs.toInterned()) |lhs|
+        .{ bin_op.rhs, lhs }
+    else
+        return null;
+    if (zcu.intern_pool.isUndef(constant)) return null;
+    // Not a negative one.
+    const factor = Value.fromInterned(constant).getUnsignedInt(zcu) orelse return null;
+    if (factor == 0 or !std.math.isPowerOfTwo(factor)) return null;
+    if (factor == 1) {
+        try l.air_instructions.ensureUnusedCapacity(zcu.gpa, 1);
+        var br: [1]Air.Inst.Index = undefined;
+        var block: Block = .init(&br);
+        block.addBr(l, inst, operand);
+        return l.replaceInst(inst, .block, .{ .ty_pl = .{ .ty = ty, .payload = try l.addBlockBody(block.body()) } });
+    }
+    const amount = try pt.intValue(try pt.intType(.unsigned, Type.smallestUnsignedBits(bits - 1)), std.math.log2_int(u64, factor));
+    return l.replaceInst(inst, .shl, .{ .bin_op = .{ .lhs = operand, .rhs = Air.internedToRef(amount.toIntern()) } });
 }
 
 fn divCeilBlockPayload(

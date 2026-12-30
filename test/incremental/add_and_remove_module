@@ -61,9 +61,12 @@ noinline fn inBar() usize {
 pub noinline fn call() usize {
     const address = inBar();
     std.mem.doNotOptimizeAway(address);
+    last = .{ .address = address, .next = &last };
     return address;
 }
 const std = @import("std");
+const Call = struct { address: usize, next: ?*const Call };
+var last: Call = .{ .address = 0, .next = null };
 #}
 #update
 #check stdout {

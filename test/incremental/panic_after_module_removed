@@ -1,0 +1,213 @@
+#exe {
+--dep foo --dep bar -Mroot=main.zig
+-Mfoo=foo.zig
+--dep foo -Mbar=bar.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const linux = std.os.linux;
+const foo = @import("foo");
+const bar = @import("bar");
+pub fn main(init: std.process.Init.Minimal) !void {
+    if (init.args.vector.len > 1) bar.fail();
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{})) != .SUCCESS) return error.Pipe;
+    const pid = linux.fork();
+    switch (linux.errno(pid)) {
+        .SUCCESS => {},
+        else => return error.Fork,
+    }
+    if (pid == 0) {
+        _ = linux.dup2(fds[1], 2);
+        // The program can be running through a file descriptor. The trace needs a path.
+        _ = linux.execve("/proc/self/exe", &.{ "root", "fail" }, &.{null});
+        linux.exit(1);
+    }
+    _ = linux.close(fds[1]);
+    try foo.printTrace(fds[0]);
+}
+#}
+#write foo.zig {
+const std = @import("std");
+pub noinline fn fail(message: []const u8) noreturn {
+    @panic(message);
+}
+/// Prints the message of a panic that `fd` reads, and the places in its trace that are in this test.
+pub fn printTrace(fd: i32) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    var buffer: [64 * 1024]u8 = undefined;
+    var len: usize = 0;
+    while (len < buffer.len) {
+        const n = std.os.linux.read(fd, buffer[len..].ptr, buffer.len - len);
+        if (n == 0 or n > buffer.len) break;
+        len += n;
+    }
+    var lines = std.mem.splitScalar(u8, buffer[0..len], '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "panic: ")) |at| try w.print("{s}\n", .{line[at..]});
+        for ([_][]const u8{ "main.zig:", "foo.zig:", "bar.zig:" }) |name| {
+            const at = std.mem.find(u8, line, name) orelse continue;
+            const place = line[at..];
+            const end = std.mem.findScalarPos(u8, place, name.len, ':') orelse place.len;
+            const in = std.mem.find(u8, place, " in ") orelse continue;
+            const module = std.mem.findPos(u8, place, in, " (") orelse place.len;
+            try w.print("{s}{s}\n", .{ place[0..end], place[in..module] });
+        }
+    }
+}
+#}
+#write bar.zig {
+pub noinline fn fail() noreturn {
+    foo.fail("with the module");
+}
+const foo = @import("foo");
+#}
+#update
+#check stdout {
+panic: with the module
+foo.zig:3 in fail
+bar.zig:2 in fail
+main.zig:6 in main
+#}
+
+#write main.zig {
+const std = @import("std");
+const linux = std.os.linux;
+const foo = @import("foo");
+pub fn main(init: std.process.Init.Minimal) !void {
+    if (init.args.vector.len > 1) foo.fail("without the module");
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{})) != .SUCCESS) return error.Pipe;
+    const pid = linux.fork();
+    switch (linux.errno(pid)) {
+        .SUCCESS => {},
+        else => return error.Fork,
+    }
+    if (pid == 0) {
+        _ = linux.dup2(fds[1], 2);
+        // The program can be running through a file descriptor. The trace needs a path.
+        _ = linux.execve("/proc/self/exe", &.{ "root", "fail" }, &.{null});
+        linux.exit(1);
+    }
+    _ = linux.close(fds[1]);
+    try foo.printTrace(fds[0]);
+}
+#}
+#update {
+remove the module
+#}
+#check stdout {
+panic: without the module
+foo.zig:3 in fail
+main.zig:5 in main
+#}
+
+#write foo.zig {
+const std = @import("std");
+pub noinline fn fail(message: []const u8) noreturn {
+    std.mem.doNotOptimizeAway(@as(u32, 1));
+    @panic(message);
+}
+/// Prints the message of a panic that `fd` reads, and the places in its trace that are in this test.
+pub fn printTrace(fd: i32) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    var buffer: [64 * 1024]u8 = undefined;
+    var len: usize = 0;
+    while (len < buffer.len) {
+        const n = std.os.linux.read(fd, buffer[len..].ptr, buffer.len - len);
+        if (n == 0 or n > buffer.len) break;
+        len += n;
+    }
+    var lines = std.mem.splitScalar(u8, buffer[0..len], '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "panic: ")) |at| try w.print("{s}\n", .{line[at..]});
+        for ([_][]const u8{ "main.zig:", "foo.zig:", "bar.zig:" }) |name| {
+            const at = std.mem.find(u8, line, name) orelse continue;
+            const place = line[at..];
+            const end = std.mem.findScalarPos(u8, place, name.len, ':') orelse place.len;
+            const in = std.mem.find(u8, place, " in ") orelse continue;
+            const module = std.mem.findPos(u8, place, in, " (") orelse place.len;
+            try w.print("{s}{s}\n", .{ place[0..end], place[in..module] });
+        }
+    }
+}
+#}
+#update {
+change the other module
+#}
+#check stdout {
+panic: without the module
+foo.zig:4 in fail
+main.zig:5 in main
+#}
+
+#write main.zig {
+const std = @import("std");
+const linux = std.os.linux;
+const foo = @import("foo");
+const bar = @import("bar");
+pub fn main(init: std.process.Init.Minimal) !void {
+    if (init.args.vector.len > 1) bar.fail();
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{})) != .SUCCESS) return error.Pipe;
+    const pid = linux.fork();
+    switch (linux.errno(pid)) {
+        .SUCCESS => {},
+        else => return error.Fork,
+    }
+    if (pid == 0) {
+        _ = linux.dup2(fds[1], 2);
+        // The program can be running through a file descriptor. The trace needs a path.
+        _ = linux.execve("/proc/self/exe", &.{ "root", "fail" }, &.{null});
+        linux.exit(1);
+    }
+    _ = linux.close(fds[1]);
+    try foo.printTrace(fds[0]);
+}
+#}
+#update {
+bring the module back
+#}
+#check stdout {
+panic: with the module
+foo.zig:4 in fail
+bar.zig:2 in fail
+main.zig:6 in main
+#}
+
+#write main.zig {
+const std = @import("std");
+const linux = std.os.linux;
+const foo = @import("foo");
+pub fn main(init: std.process.Init.Minimal) !void {
+    if (init.args.vector.len > 1) foo.fail("without the module");
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{})) != .SUCCESS) return error.Pipe;
+    const pid = linux.fork();
+    switch (linux.errno(pid)) {
+        .SUCCESS => {},
+        else => return error.Fork,
+    }
+    if (pid == 0) {
+        _ = linux.dup2(fds[1], 2);
+        // The program can be running through a file descriptor. The trace needs a path.
+        _ = linux.execve("/proc/self/exe", &.{ "root", "fail" }, &.{null});
+        linux.exit(1);
+    }
+    _ = linux.close(fds[1]);
+    try foo.printTrace(fds[0]);
+}
+#}
+#update {
+remove it again
+#}
+#check stdout {
+panic: without the module
+foo.zig:4 in fail
+main.zig:5 in main
+#}

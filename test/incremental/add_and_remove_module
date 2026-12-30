@@ -1,0 +1,234 @@
+#exe {
+--dep foo --dep bar -Mroot=main.zig
+--dep bar -Mfoo=foo.zig
+--dep foo -Mbar=bar.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const foo = @import("foo");
+noinline fn inMain() usize {
+    return @returnAddress();
+}
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try foo.line(w, inMain());
+    try foo.line(w, foo.call());
+}
+#}
+#write foo.zig {
+const std = @import("std");
+noinline fn inFoo() usize {
+    return @returnAddress();
+}
+pub noinline fn call() usize {
+    const address = inFoo();
+    std.mem.doNotOptimizeAway(address);
+    return address;
+}
+/// Prints the line that the debug info of this program has for `address`.
+pub fn line(w: *std.Io.Writer, address: usize) !void {
+    const gpa = std.heap.page_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    var elf: std.debug.ElfFile = try .load(gpa, io, file, null, &.none);
+    const dwarf = &elf.dwarf.?;
+    try dwarf.open(gpa, .little);
+    try dwarf.populateRanges(gpa, .little);
+    var symbols: std.ArrayList(std.debug.Symbol) = .empty;
+    // The call comes before its return address.
+    dwarf.getSymbols(gpa, gpa, .little, address - loadOffset() - 1, true, &symbols) catch |err|
+        return w.print("{t}\n", .{err});
+    const location = symbols.items[0].source_location orelse return w.writeAll("no line\n");
+    try w.print("{s}:{d}\n", .{ std.fs.path.basename(location.file_name), location.line });
+}
+fn loadOffset() usize {
+    const headers = std.os.linux.getauxval(std.elf.AT.PHDR);
+    const list: [*]const std.elf.Elf64.Phdr = @ptrFromInt(headers);
+    for (list[0..std.os.linux.getauxval(std.elf.AT.PHNUM)]) |header| {
+        if (header.type == .PHDR) return headers - header.vaddr;
+    }
+    return 0;
+}
+#}
+#write bar.zig {
+noinline fn inBar() usize {
+    return @returnAddress();
+}
+pub noinline fn call() usize {
+    const address = inBar();
+    std.mem.doNotOptimizeAway(address);
+    return address;
+}
+const std = @import("std");
+#}
+#update
+#check stdout {
+main.zig:10
+foo.zig:6
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const foo = @import("foo");
+noinline fn inMain() usize {
+    return @returnAddress();
+}
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try foo.line(w, inMain());
+    try foo.line(w, foo.call());
+    try foo.line(w, bar.call());
+}
+const bar = @import("bar");
+#}
+#update {
+add a module
+#}
+#check stdout {
+main.zig:10
+foo.zig:6
+bar.zig:5
+#}
+
+#write foo.zig {
+const std = @import("std");
+noinline fn inFoo() usize {
+    return @returnAddress();
+}
+pub noinline fn call() usize {
+    std.mem.doNotOptimizeAway(@as(u32, 1));
+    const address = inFoo();
+    std.mem.doNotOptimizeAway(address);
+    return address;
+}
+/// Prints the line that the debug info of this program has for `address`.
+pub fn line(w: *std.Io.Writer, address: usize) !void {
+    const gpa = std.heap.page_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    var elf: std.debug.ElfFile = try .load(gpa, io, file, null, &.none);
+    const dwarf = &elf.dwarf.?;
+    try dwarf.open(gpa, .little);
+    try dwarf.populateRanges(gpa, .little);
+    var symbols: std.ArrayList(std.debug.Symbol) = .empty;
+    // The call comes before its return address.
+    dwarf.getSymbols(gpa, gpa, .little, address - loadOffset() - 1, true, &symbols) catch |err|
+        return w.print("{t}\n", .{err});
+    const location = symbols.items[0].source_location orelse return w.writeAll("no line\n");
+    try w.print("{s}:{d}\n", .{ std.fs.path.basename(location.file_name), location.line });
+}
+fn loadOffset() usize {
+    const headers = std.os.linux.getauxval(std.elf.AT.PHDR);
+    const list: [*]const std.elf.Elf64.Phdr = @ptrFromInt(headers);
+    for (list[0..std.os.linux.getauxval(std.elf.AT.PHNUM)]) |header| {
+        if (header.type == .PHDR) return headers - header.vaddr;
+    }
+    return 0;
+}
+#}
+#update {
+change a function of a module that was there before
+#}
+#check stdout {
+main.zig:10
+foo.zig:7
+bar.zig:5
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const foo = @import("foo");
+noinline fn inMain() usize {
+    return @returnAddress();
+}
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try foo.line(w, inMain());
+    try foo.line(w, foo.call());
+}
+#}
+#update {
+remove the module
+#}
+#check stdout {
+main.zig:10
+foo.zig:7
+#}
+
+#write foo.zig {
+const std = @import("std");
+noinline fn inFoo() usize {
+    return @returnAddress();
+}
+pub noinline fn call() usize {
+    const address = inFoo();
+    std.mem.doNotOptimizeAway(address);
+    return address;
+}
+/// Prints the line that the debug info of this program has for `address`.
+pub fn line(w: *std.Io.Writer, address: usize) !void {
+    const gpa = std.heap.page_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/self/exe", .{});
+    defer file.close(io);
+    var elf: std.debug.ElfFile = try .load(gpa, io, file, null, &.none);
+    const dwarf = &elf.dwarf.?;
+    try dwarf.open(gpa, .little);
+    try dwarf.populateRanges(gpa, .little);
+    var symbols: std.ArrayList(std.debug.Symbol) = .empty;
+    // The call comes before its return address.
+    dwarf.getSymbols(gpa, gpa, .little, address - loadOffset() - 1, true, &symbols) catch |err|
+        return w.print("{t}\n", .{err});
+    const location = symbols.items[0].source_location orelse return w.writeAll("no line\n");
+    try w.print("{s}:{d}\n", .{ std.fs.path.basename(location.file_name), location.line });
+}
+fn loadOffset() usize {
+    const headers = std.os.linux.getauxval(std.elf.AT.PHDR);
+    const list: [*]const std.elf.Elf64.Phdr = @ptrFromInt(headers);
+    for (list[0..std.os.linux.getauxval(std.elf.AT.PHNUM)]) |header| {
+        if (header.type == .PHDR) return headers - header.vaddr;
+    }
+    return 0;
+}
+#}
+#update {
+change the other module
+#}
+#check stdout {
+main.zig:10
+foo.zig:6
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const foo = @import("foo");
+noinline fn inMain() usize {
+    return @returnAddress();
+}
+pub fn main() !void {
+    var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+    const w = &stdout.interface;
+    try foo.line(w, inMain());
+    try foo.line(w, foo.call());
+    try foo.line(w, bar.call());
+}
+const bar = @import("bar");
+#}
+#update {
+bring the module back
+#}
+#check stdout {
+main.zig:10
+foo.zig:6
+bar.zig:5
+#}

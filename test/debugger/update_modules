@@ -1,0 +1,117 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+--dep foo --dep bar -Mroot=main.zig
+-Mfoo=foo.zig
+-Mbar=bar.zig
+#}
+
+#write main.zig {
+var total: u32 = 0;
+noinline fn first(x: u32) u32 {
+    return @import("foo").leaf(x) + 1;
+}
+noinline fn second(x: u32) u32 {
+    return @import("bar").leaf(x) + 1;
+}
+pub fn main() void {
+    total = first(5) + second(6);
+    if (total == 0) unreachable;
+}
+#}
+#write foo.zig {
+var last: u32 = 0;
+pub noinline fn leaf(a: u32) u32 {
+    last = a;
+    return a *% 3;
+}
+#}
+#write bar.zig {
+var last: u32 = 0;
+pub noinline fn leaf(a: u32) u32 {
+    last = a;
+    return a *% 5;
+}
+#}
+#update
+#check gdb {
+(gdb) break bar.zig:4
+Breakpoint 1 at 0x#...: file bar.zig, line 4.
+(gdb) run
+#...
+Breakpoint 1, bar.leaf (a=6) at bar.zig:4
+4	    return a *% 5;
+(gdb) backtrace
+#0  bar.leaf (a=6) at bar.zig:4
+#1  0x#... in main.second (x=6) at main.zig:6
+#2  0x#... in main.main () at main.zig:9
+#}
+
+#write main.zig {
+var total: u32 = 0;
+noinline fn first(x: u32) u32 {
+    return @import("foo").leaf(x) + 1;
+}
+pub fn main() void {
+    total = first(5);
+    if (total == 0) unreachable;
+}
+#}
+#write foo.zig {
+var last: u32 = 0;
+pub noinline fn leaf(a: u32) u32 {
+    last = a +% 1;
+    return a *% 3;
+}
+#}
+#update
+#check gdb {
+(gdb) break foo.zig:4
+Breakpoint 1 at 0x#...: file foo.zig, line 4.
+(gdb) run
+#...
+Breakpoint 1, foo.leaf (a=5) at foo.zig:4
+4	    return a *% 3;
+(gdb) backtrace
+#0  foo.leaf (a=5) at foo.zig:4
+#1  0x#... in main.first (x=5) at main.zig:3
+#2  0x#... in main.main () at main.zig:6
+#}
+
+#write main.zig {
+var total: u32 = 0;
+noinline fn first(x: u32) u32 {
+    return @import("foo").leaf(x) + 1;
+}
+noinline fn second(x: u32) u32 {
+    return @import("bar").leaf(x) + 1;
+}
+pub fn main() void {
+    total = first(5) + second(6);
+    if (total == 0) unreachable;
+}
+#}
+#write bar.zig {
+var last: u32 = 0;
+pub noinline fn leaf(a: u32) u32 {
+    last = a;
+    last +%= 1;
+    return a *% 5;
+}
+#}
+#update
+#check gdb {
+(gdb) break bar.zig:5
+Breakpoint 1 at 0x#...: file bar.zig, line 5.
+(gdb) run
+#...
+Breakpoint 1, bar.leaf (a=6) at bar.zig:5
+5	    return a *% 5;
+(gdb) backtrace
+#0  bar.leaf (a=6) at bar.zig:5
+#1  0x#... in main.second (x=6) at main.zig:6
+#2  0x#... in main.main () at main.zig:9
+#}

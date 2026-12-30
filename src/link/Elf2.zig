@@ -9082,17 +9082,16 @@ fn zcuFilesReadyInner(elf: *Elf, zcu: *Zcu) Error!void {
         switch (elf.shndx.debug_rnglists) {
             .UNDEF => {},
             else => |debug_rnglists_shndx| {
-                const debug_rnglists_ni = unit.debug_rnglists_ni.unwrap() orelse debug_rnglists_ni: {
-                    const debug_rnglists_ni = elf.addNodeAssumeCapacity(
-                        try debug_rnglists_shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{
-                            .next_moved = true,
-                            .enable_next_moved = true,
-                        }),
-                        .{ .unit_debug_rnglists = ui },
-                    );
-                    unit.debug_rnglists_ni = .wrap(debug_rnglists_ni);
-                    break :debug_rnglists_ni debug_rnglists_ni;
-                };
+                // The functions of a unit keep their places in the list, so it is only written once.
+                if (unit.debug_rnglists_ni != .none) continue;
+                const debug_rnglists_ni = elf.addNodeAssumeCapacity(
+                    try debug_rnglists_shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{
+                        .next_moved = true,
+                        .enable_next_moved = true,
+                    }),
+                    .{ .unit_debug_rnglists = ui },
+                );
+                unit.debug_rnglists_ni = .wrap(debug_rnglists_ni);
 
                 var drh_nw: MappedFile.Node.Writer = undefined;
                 debug_rnglists_ni.writer(gpa, &elf.mf, &drh_nw);
@@ -9108,8 +9107,11 @@ fn zcuFilesReadyInner(elf: *Elf, zcu: *Zcu) Error!void {
         const ui: Dwarf.Unit.Index = @fromBackingInt(@intCast(unit_index));
         const unit = ui.get(&elf.dwarf);
         if (unit.debug_info_header_ni == .none) continue;
-        var dih_nw: MappedFile.Node.Writer = undefined;
         const debug_info_header_ni = unit.debug_info_header_ni.unwrap().?;
+        // The new header has neither the length of the unit nor the values of its relocations.
+        try unit.debug_info_ni.unwrap().?.nextMoved(gpa, &elf.mf);
+        try debug_info_header_ni.moved(gpa, &elf.mf);
+        var dih_nw: MappedFile.Node.Writer = undefined;
         debug_info_header_ni.writer(gpa, &elf.mf, &dih_nw);
         defer dih_nw.deinit();
         elf.resetNodeRelocs(debug_info_header_ni);

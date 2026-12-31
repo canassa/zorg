@@ -1,0 +1,80 @@
+#exe {
+-freference-trace=20
+-Mroot=main.zig
+#}
+#write a.zig {
+const b = @import("b.zig");
+// This comment is only here so that every position below is far behind the end of the short version of this file.
+// ..............................................................................................................
+inline fn inner(x: u8) u8 {
+    return b.fb() + x;
+}
+pub fn one() u8 {
+    return inner(10) + b.fb();
+}
+pub fn two() u8 {
+    var x: [b.k]u8 = undefined;
+    x[0] = 20;
+    return b.fb() + x[0];
+}
+pub fn line() u8 {
+    return b.fb() + @as(u8, @intCast(@src().line));
+}
+#}
+#write b.zig {
+pub const k = 1;
+pub fn fb() u8 {
+    return 1;
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    const a = @import("a.zig");
+    return a.one() + a.two() + a.line();
+}
+#}
+#update
+#check exit {
+50#}
+#write a.zig {
+#}
+#write b.zig {
+pub const k = "text";
+pub fn fb(comptime T: type) T {
+    return 2;
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("b.zig").fb([]u8);
+}
+#}
+#update
+#check errors {
+b.zig:3:12: error: expected type '[]u8', found 'comptime_int'
+b.zig:2:29: note: function return type declared here
+main.zig:2:31: error: expected type 'u8', found '[]u8'
+main.zig:1:15: note: function return type declared here
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("b.zig").fb(u8);
+}
+#}
+#update
+#check exit {
+2#}
+#write a.zig {
+const b = @import("b.zig");
+pub fn one() u8 {
+    return b.fb(u8) + 5;
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("a.zig").one();
+}
+#}
+#update
+#check exit {
+7#}

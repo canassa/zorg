@@ -1,0 +1,63 @@
+#exe {
+-Mroot=main.zig
+#}
+#write a.zig {
+const b = @import("b.zig");
+pub fn one() u8 {
+    return b.fb() + 10;
+}
+pub fn two() u8 {
+    return b.fb() + 20;
+}
+pub const c: u8 = b.k + 30;
+pub const d: u8 = 3 + 40;
+#}
+#write b.zig {
+pub const k: u8 = 1;
+pub inline fn fb() u8 {
+    return k;
+}
+#}
+#write main.zig {
+const a = @import("a.zig");
+pub fn main() u8 {
+    return a.one() + 2 * a.two() + 3 * a.c - a.d;
+}
+#}
+#update
+#check exit {
+103#}
+#write a.zig {
+const b = @import("b.zig");
+pub fn two() u8 {
+    return b.fb() + 20;
+}
+pub fn one() u8 {
+    return b.fb() + 10;
+}
+pub const d: u8 = 3 + 40;
+pub const c: u8 = b.k + 30;
+#}
+#write b.zig {
+pub const k: u8 = 2;
+pub inline fn fb() u8 {
+    return k;
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("b.zig").fb();
+}
+#}
+#update
+#check exit {
+2#}
+#write main.zig {
+const a = @import("a.zig");
+pub fn main() u8 {
+    return a.one() + 2 * a.two() + 3 * a.c - a.d;
+}
+#}
+#update
+#check exit {
+109#}

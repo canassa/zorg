@@ -1,0 +1,121 @@
+#exe {
+-Mroot=main.zig
+#}
+#write a.zig {
+const b = @import("b.zig");
+pub const T = struct {
+    x: u8 = 10,
+    pub fn get(t: T) u8 {
+        return t.x;
+    }
+};
+pub fn fa() u8 {
+    const t: T = .{};
+    return b.fb() + t.get();
+}
+#}
+#write b.zig {
+pub inline fn fb() u8 {
+    return 1;
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("a.zig").fa() + @import("b.zig").fb();
+}
+#}
+#update
+#check exit {
+12#}
+
+#write a.zig {
+#}
+#write b.zig {
+pub inline fn fb() u8 {
+    return 2;
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("b.zig").fb();
+}
+#}
+#update
+#check exit {
+2#}
+
+#write a.zig {
+pub fn fa() u8 {
+#}
+#write b.zig {
+pub inline fn fb() u8 {
+    return 3;
+}
+#}
+#update
+#check exit {
+3#}
+
+#write a.zig {
+const b = @import("b.zig");
+pub fn other() u8 {
+    return 100;
+}
+pub const T = struct {
+    y: u16 = 1,
+    x: u8 = 20,
+    pub fn get(t: T) u8 {
+        return t.x + @as(u8, @intCast(t.y));
+    }
+};
+pub fn fa() u8 {
+    const t: T = .{};
+    return b.fb() + t.get();
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("a.zig").fa() + @import("b.zig").fb();
+}
+#}
+#update
+#check exit {
+27#}
+
+#write a.zig {
+pub fn fa() u8 {
+#}
+#update
+#check errors {
+a.zig:2:1: error: expected statement, found 'EOF'
+#}
+#write b.zig {
+pub inline fn fb() u8 {
+    return 4;
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("b.zig").fb();
+}
+#}
+#update
+#check exit {
+4#}
+#delete a.zig
+#update
+#check exit {
+4#}
+#write a.zig {
+pub fn fa() u8 {
+    return 50;
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("a.zig").fa() + @import("b.zig").fb();
+}
+#}
+#update
+#check exit {
+54#}

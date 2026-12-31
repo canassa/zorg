@@ -800,6 +800,20 @@ fn cleanupUpdatedFiles(gpa: Allocator, updated_files: *std.array_hash_map.Auto(Z
     updated_files.deinit(gpa);
 }
 
+/// The `TrackedInst`s of a file that is not alive keep referring to the old ZIR, and what is declared in the file can
+/// still be analyzed in this update. So take the old ZIR back, and load the file again in the next update.
+fn restorePrevZir(pt: Zcu.PerThread, file_index: Zcu.File.Index, file: *Zcu.File) void {
+    const gpa = pt.zcu.gpa;
+    const prev_zir = file.prev_zir orelse return;
+    pt.lockAndClearFileCompileError(file_index, file);
+    file.unload(gpa);
+    file.zir = prev_zir.*;
+    file.prev_zir = null;
+    gpa.destroy(prev_zir);
+    file.status = .success;
+    file.stat.mtime = .{ .nanoseconds = std.math.minInt(i96) }; // never the one of a file
+}
+
 fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
     assert(pt.tid == .main);
     const zcu = pt.zcu;
@@ -817,8 +831,11 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
     defer cleanupUpdatedFiles(gpa, &updated_files);
 
     for (zcu.import_table.keys()) |file_index| {
-        if (!zcu.alive_files.contains(file_index)) continue;
         const file = zcu.fileByIndex(file_index);
+        if (!zcu.alive_files.contains(file_index)) {
+            pt.restorePrevZir(file_index, file);
+            continue;
+        }
         assert(file.status == .success);
         if (file.module_changed) {
             try updated_files.putNoClobber(gpa, file_index, .{

@@ -27,6 +27,15 @@
 //! They are loaded where the whole was loaded, so what is written before a use does not matter.
 //!
 //! If fields of such a field are read, the pass runs again and splits the load of that field too.
+//!
+//! A large parameter has no load to split. With the calling convention of Zig, it is memory that nothing
+//! writes until the function returns, and a large field of it is a place in this memory, without a copy:
+//!
+//!     %1 = alloc(*S)
+//!     %2 = store(%1, %0)
+//!     %3 = struct_field_ptr(%1, 1)     %3 = agg_field_val(%0, 1)
+//!     %4 = struct_field_ptr(%3, 2)
+//!     %5 = load(%4)                    %5 = agg_field_val(%3, 2)
 
 const Forward = @This();
 
@@ -43,8 +52,14 @@ part_values: std.ArrayList(Air.Inst.Ref) = .empty,
 next_scope_id: u32 = 0,
 /// There are reads of fields inside of the fields of a load.
 has_nested: bool = false,
-/// Each name for the debugger is a use of its value.
-keeps_variables: bool,
+options: Options,
+
+pub const Options = struct {
+    /// Each name for the debugger is a use of its value.
+    keeps_variables: bool,
+    /// For the backend, a large field of a large parameter is a place in the parameter.
+    params_are_places: bool,
+};
 
 const no_root = std.math.maxInt(u32);
 const load_bit = 1 << 31;
@@ -79,6 +94,9 @@ const Local = struct {
     whole: bool = false,
     /// Fields inside of its fields are read, which is only good if the stored load is split.
     nested: bool = false,
+    /// `value` points into another local, as in `const p = &local`. That local can only be forwarded
+    /// when this one is gone.
+    holds_address: bool = false,
 
     fn canForward(local: Local) bool {
         return local.has_load and !local.failed;
@@ -103,12 +121,13 @@ const Error = Allocator.Error || error{Unsupported};
 /// How many levels of fields inside of fields `run` follows.
 const max_depth = 4;
 
-pub fn run(pt: Zcu.PerThread, air: *Air, keeps_variables: bool) Allocator.Error!void {
-    for (0..max_depth) |_| if (!try runOnce(pt, air, keeps_variables)) return;
+pub fn run(pt: Zcu.PerThread, air: *Air, options: Options) Allocator.Error!void {
+    for (0..max_depth) |_| if (!try runOnce(pt, air, options)) return;
 }
 
-/// Returns whether it left loads of fields of which only parts can be needed.
-fn runOnce(pt: Zcu.PerThread, air: *Air, keeps_variables: bool) Allocator.Error!bool {
+/// Returns whether there is more to do: it left loads of fields of which only parts can be needed, or
+/// it removed locals with the addresses of others.
+fn runOnce(pt: Zcu.PerThread, air: *Air, options: Options) Allocator.Error!bool {
     for (air.instructions.items(.tag)) |tag| switch (tag) {
         .alloc, .agg_field_val, .get_union_tag => break,
         else => {},
@@ -119,7 +138,7 @@ fn runOnce(pt: Zcu.PerThread, air: *Air, keeps_variables: bool) Allocator.Error!
     const roots = try gpa.alloc(u32, air.instructions.len);
     defer gpa.free(roots);
     @memset(roots, no_root);
-    var forward: Forward = .{ .pt = pt, .zcu = zcu, .air = air, .roots = roots, .keeps_variables = keeps_variables };
+    var forward: Forward = .{ .pt = pt, .zcu = zcu, .air = air, .roots = roots, .options = options };
     defer forward.locals.deinit(gpa);
     defer forward.loads.deinit(gpa);
     defer forward.part_values.deinit(gpa);
@@ -128,9 +147,13 @@ fn runOnce(pt: Zcu.PerThread, air: *Air, keeps_variables: bool) Allocator.Error!
         error.Unsupported => return false,
     };
     const has_split = try forward.splitLoads();
-    for (forward.locals.items) |local| {
-        if (local.canForward()) break;
-    } else if (!has_split) return false;
+    var has_forward = false;
+    var has_address = false;
+    for (forward.locals.items) |local| if (local.canForward()) {
+        has_forward = true;
+        if (local.holds_address) has_address = true;
+    };
+    if (!has_forward and !has_split) return false;
 
     var instructions: std.MultiArrayList(Air.Inst) = .empty;
     var extra: std.ArrayList(u32) = .empty;
@@ -155,7 +178,7 @@ fn runOnce(pt: Zcu.PerThread, air: *Air, keeps_variables: bool) Allocator.Error!
     owned = false;
     air.deinit(gpa);
     air.* = .{ .instructions = instructions.slice(), .extra = extra };
-    return has_split and forward.has_nested;
+    return has_address or (has_split and forward.has_nested);
 }
 
 fn analyzeBody(f: *Forward, body: []const Air.Inst.Index, parent: ?*const Scope, loop_depth: u32) Error!void {
@@ -180,6 +203,7 @@ fn analyzeInst(f: *Forward, inst: Air.Inst.Index, scope: *const Scope) Error!voi
             const local = f.rootOf(data.bin_op.lhs) orelse return f.escape(data.bin_op.rhs);
             // `splitLoads` decides about a stored load.
             const stored_load = f.loadOf(data.bin_op.rhs);
+            const holds_address = f.rootOf(data.bin_op.rhs) != null;
             if (stored_load == null) f.escape(data.bin_op.rhs);
             const value_ty = air.typeOf(data.bin_op.rhs, &zcu.intern_pool);
             if (local.value != .none or !f.isLocal(data.bin_op.lhs) or
@@ -196,6 +220,7 @@ fn analyzeInst(f: *Forward, inst: Air.Inst.Index, scope: *const Scope) Error!voi
             local.value = data.bin_op.rhs;
             local.scope_id = scope.id;
             local.loop_depth = scope.loop_depth;
+            local.holds_address = holds_address;
         },
         .load => {
             try f.addLoad(inst, data.ty_op.ty, data.ty_op.operand);
@@ -260,8 +285,9 @@ fn analyzeLoad(f: *Forward, ptr: Air.Inst.Ref, load: ?Air.Inst.Index, scope: *co
     }
     const value_ty = f.air.typeOf(local.value, &zcu.intern_pool);
     if (load != null and f.isLocal(ptr)) {
-        // A backend can keep a scalar local that a loop reads in a register for all of it.
-        if (scope.loop_depth > local.loop_depth and isScalar(value_ty, zcu)) local.failed = true;
+        // A backend can keep a scalar local that a loop reads in a register for all of it. The address of
+        // a local needs none.
+        if (scope.loop_depth > local.loop_depth and !local.holds_address and isScalar(value_ty, zcu)) local.failed = true;
     } else {
         // Such values are in registers, and constants have no parts that can be read at run time.
         if (value_ty.abiSize(zcu) <= 8 or local.value.toInterned() != null) local.failed = true;
@@ -447,6 +473,7 @@ fn analyzePart(f: *Forward, inst: Air.Inst.Index, ptr: Air.Inst.Ref, ptr_ty: Typ
             else => {},
         }
         if (f.isLocal(ptr) or f.isTryPayload(ptr) or parent_ty.abiSize(zcu) <= max_nested_size) break :ok true;
+        if (f.isPlace(ptr, local)) break :ok true;
         // Reading a part of a part reads all of the outer one first, unless its load can be split again.
         if (!f.isNestedField(ptr) or (local.value != .none and f.loadOf(local.value) == null)) break :ok false;
         local.nested = true;
@@ -474,6 +501,20 @@ fn analyzeTryPtr(f: *Forward, inst: Air.Inst.Index, scope: *const Scope) void {
 }
 
 const max_nested_size = 16;
+
+/// Whether `ptr` points to a large field of `local`, which holds a parameter, so its value needs no copy.
+/// Parameters come before all other instructions, so their fields are there wherever `ptr` is.
+fn isPlace(f: *const Forward, ptr: Air.Inst.Ref, local: *const Local) bool {
+    const zcu = f.zcu;
+    if (!f.options.params_are_places) return false;
+    const value = local.value.toIndexAllowNone() orelse return false;
+    if (f.air.instructions.items(.tag)[@backingInt(value)] != .arg) return false;
+    const ty = f.air.typeOf(ptr, &zcu.intern_pool).childType(zcu);
+    return switch (ty.zigTypeTag(zcu)) {
+        .@"struct", .@"union", .array => ty.abiSize(zcu) > max_nested_size and f.isReachedThroughFields(ptr),
+        else => false,
+    };
+}
 
 fn isScalar(ty: Type, zcu: *const Zcu) bool {
     return switch (ty.zigTypeTag(zcu)) {
@@ -512,6 +553,10 @@ fn isNestedField(f: *const Forward, ref: Air.Inst.Ref) bool {
         .@"struct", .@"union" => {},
         else => return false,
     }
+    return f.isReachedThroughFields(ref);
+}
+
+fn isReachedThroughFields(f: *const Forward, ref: Air.Inst.Ref) bool {
     var inst = ref.toIndex().?;
     while (true) {
         const data = f.air.instructions.items(.data)[@backingInt(inst)];
@@ -622,7 +667,7 @@ fn analyzeOther(f: *Forward, inst: Air.Inst.Index, scope: *const Scope) Error!vo
             f.escape(data.pl_op.operand);
             try f.analyzeBody(air.unwrapTry(inst).else_body, scope, depth);
         },
-        .pl_op_name => if (f.keeps_variables) f.escape(data.pl_op.operand),
+        .pl_op_name => if (f.options.keeps_variables) f.escape(data.pl_op.operand),
         .pl_op_immediate => f.escape(data.pl_op.operand),
     }
 }
@@ -686,7 +731,10 @@ pub fn replace(f: *Forward, c: *Copier, inst: Air.Inst.Index) Copier.CopyError!b
             .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => return f.replaceName(c, inst),
             else => {
                 const local = f.rootOf(inst.toRef()) orelse return false;
-                return local.canForward();
+                if (!local.canForward()) return false;
+                // Here and not where it is used, which can be in a loop.
+                if (f.isField(inst) and f.isPlace(inst.toRef(), local)) c.map[@backingInt(inst)] = try f.readAt(c, local, inst.toRef());
+                return true;
             },
         };
     const local = f.rootOf(ptr) orelse return false;
@@ -736,8 +784,26 @@ fn replaceTryPtr(f: *Forward, c: *Copier, inst: Air.Inst.Index) Copier.CopyError
     return true;
 }
 
-/// Adds the instructions that read what `ptr` points to from the value of `local`.
+fn isField(f: *const Forward, inst: Air.Inst.Index) bool {
+    return switch (f.air.instructions.items(.tag)[@backingInt(inst)]) {
+        .struct_field_ptr,
+        .struct_field_ptr_index_0,
+        .struct_field_ptr_index_1,
+        .struct_field_ptr_index_2,
+        .struct_field_ptr_index_3,
+        => true,
+        else => false,
+    };
+}
+
+/// The value of what `ptr` points to in `local`.
 fn valueAt(f: *Forward, c: *Copier, local: *const Local, ptr: Air.Inst.Ref) Copier.CopyError!Air.Inst.Ref {
+    if (f.isField(ptr.toIndex().?) and f.isPlace(ptr, local)) return c.ref(ptr);
+    return f.readAt(c, local, ptr);
+}
+
+/// Adds the instructions that read what `ptr` points to from the value of `local`.
+fn readAt(f: *Forward, c: *Copier, local: *const Local, ptr: Air.Inst.Ref) Copier.CopyError!Air.Inst.Ref {
     const inst = ptr.toIndex().?;
     const tag = f.air.instructions.items(.tag)[@backingInt(inst)];
     const data = f.air.instructions.items(.data)[@backingInt(inst)];

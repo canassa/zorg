@@ -104388,8 +104388,11 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     .auto, .@"extern" => @intCast(agg_ty.structFieldOffset(struct_field.field_index, zcu)),
                     .@"packed" => unreachable,
                 };
+                const place = try cg.placeOfField(inst, struct_field.struct_operand, field_ty, field_off);
                 var ops = try cg.tempsFromOperands(inst, .{struct_field.struct_operand});
-                var res = if (!hack_around_sema_opv_bugs or field_ty.hasRuntimeBits(zcu))
+                var res = if (place) |mcv|
+                    try cg.tempInit(field_ty, mcv)
+                else if (!hack_around_sema_opv_bugs or field_ty.hasRuntimeBits(zcu))
                     try ops[0].read(field_ty, .{ .disp = field_off }, cg)
                 else
                     try cg.tempInit(field_ty, .none);
@@ -175185,6 +175188,27 @@ pub fn spillCallerPreservedRegs(
 
 pub fn spillRegisters(self: *CodeGen, comptime registers: []const Register) !void {
     inline for (registers) |reg| try self.register_manager.getKnownReg(reg, null);
+}
+
+/// A large field of a parameter that the caller passes by address, or of such a field. Nothing writes this memory
+/// before the function returns, so the field needs only a slot for its own address.
+fn placeOfField(cg: *CodeGen, inst: Air.Inst.Index, agg: Air.Inst.Ref, field_ty: Type, field_off: u31) !?MCValue {
+    const zcu = cg.pt.zcu;
+    if (cg.liveness.isUnused(inst) or field_ty.abiSize(zcu) <= 16 or cg.regClassForType(field_ty) != .general_purpose) return null;
+    const agg_mcv = cg.getResolvedInstValue(agg.toIndex() orelse return null).short;
+    if (agg_mcv != .indirect_load_frame) return null;
+    if (field_off == 0) return agg_mcv;
+    const addr_reg = try cg.copyToTmpRegister(.usize, agg_mcv.address());
+    const addr_lock = cg.register_manager.lockRegAssumeUnused(addr_reg);
+    defer cg.register_manager.unlockReg(addr_lock);
+    try cg.asmRegisterMemory(.{ ._, .lea }, addr_reg.to64(), .{
+        .base = .{ .reg = addr_reg.to64() },
+        .mod = .{ .rm = .{ .size = .qword, .disp = field_off } },
+    });
+    const frame_index = try cg.allocFrameIndex(.initSpill(.usize, zcu));
+    try cg.genSetMem(.{ .frame = frame_index }, 0, .usize, .{ .register = addr_reg }, .{});
+    cg.frame_allocs.items(.is_home)[@backingInt(frame_index)] = true;
+    return .{ .indirect_load_frame = .{ .index = frame_index } };
 }
 
 /// Copies a value to a register without tracking the register. The register is not considered

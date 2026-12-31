@@ -1,0 +1,84 @@
+#exe {
+--name parameter_fields_safe
+-Osafe
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const Inner = struct { a: [3]u64, x: u64, y: u64 };
+const Outer = struct { id: u64, inner: Inner };
+var global: Outer = .{ .id = 1, .inner = .{ .a = .{ 2, 3, 4 }, .x = 5, .y = 6 } };
+var total: u64 = 0;
+noinline fn use(x: u64) void {
+    total = total *% 31 +% x;
+}
+noinline fn read(p: Outer) void {
+    const same = p;
+    const field = &same.inner;
+    global.inner = .{ .a = .{ 20, 30, 40 }, .x = 50, .y = 60 };
+    use(field.x);
+    use(same.inner.y);
+}
+noinline fn write(p: Outer) void {
+    var other = p;
+    const before = other.inner.x;
+    other.inner.x = 70;
+    use(before);
+    use(other.inner.x);
+}
+pub fn main() void {
+    read(global);
+    write(global);
+}
+#}
+#update
+#check gdb {
+(gdb) break main.use
+Breakpoint 1 at 0x#...: file main.zig, line 6.
+(gdb) run
+#...
+Breakpoint 1, main.use (x=<optimized out>) at main.zig:6
+6	    total = total *% 31 +% x;
+(gdb) up
+#1  0x#... in main.read (p=...) at main.zig:12
+12	    use(field.x);
+(gdb) print p
+$1 = <optimized out>
+(gdb) print same
+$2 = <optimized out>
+(gdb) continue
+
+Breakpoint 1, main.use (x=<optimized out>) at main.zig:6
+6	    total = total *% 31 +% x;
+(gdb) up
+#1  0x#... in main.read (p=...) at main.zig:13
+13	    use(same.inner.y);
+(gdb) print p
+$3 = <optimized out>
+(gdb) print same
+$4 = <optimized out>
+(gdb) continue
+
+Breakpoint 1, main.use (x=<optimized out>) at main.zig:6
+6	    total = total *% 31 +% x;
+(gdb) up
+#1  0x#... in main.write (p=...) at main.zig:19
+19	    use(before);
+(gdb) print p
+$5 = <optimized out>
+(gdb) print other
+$6 = <optimized out>
+(gdb) print before
+$7 = <optimized out>
+(gdb) continue
+
+Breakpoint 1, main.use (x=<optimized out>) at main.zig:6
+6	    total = total *% 31 +% x;
+(gdb) up
+#1  0x#... in main.write (p=...) at main.zig:20
+20	    use(other.inner.x);
+(gdb) print p
+$8 = <optimized out>
+(gdb) print other
+$9 = <optimized out>
+#}

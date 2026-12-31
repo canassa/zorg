@@ -139,6 +139,7 @@ test {
     _ = @import("behavior/var_args.zig");
     _ = @import("behavior/value_copies.zig");
     _ = @import("behavior/nested_loads.zig");
+    _ = @import("behavior/parameter_fields.zig");
     _ = @import("behavior/partial_loads.zig");
     _ = @import("behavior/value_padding.zig");
     _ = @import("behavior/vector.zig");

@@ -1,0 +1,53 @@
+#exe {
+-Mroot=main.zig
+#}
+#write a.zig {
+const b = @import("b.zig");
+pub fn get() u8 {
+    const config: struct { value: u8 } = @import("config.zon");
+    return b.fb() + config.value;
+}
+#}
+#write b.zig {
+pub inline fn fb() u8 {
+    return 1;
+}
+#}
+#write config.zon {
+.{ .value = 10 }
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("a.zig").get();
+}
+#}
+#update
+#check exit {
+11#}
+#write b.zig {
+pub inline fn fb() u8 {
+    return 2;
+}
+#}
+#write config.zon {
+.{ .value =
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("b.zig").fb();
+}
+#}
+#update
+#check exit {
+2#}
+#write config.zon {
+.{ .value = 20 }
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("a.zig").get();
+}
+#}
+#update
+#check exit {
+22#}

@@ -12958,6 +12958,9 @@ fn zirImport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
             return .fromType(ty);
         },
         .zon => {
+            // With an error in a file that is still imported, there is no analysis. So nobody sees this message: the
+            // declaration here is in a file that is not imported any more.
+            if (file.status != .success) return sema.fail(block, operand_src, "unable to load '{s}'", .{operand});
             const res_ty: InternPool.Index = b: {
                 if (extra.res_ty == .none) break :b .none;
                 const res_ty_inst = sema.resolveInst(extra.res_ty);

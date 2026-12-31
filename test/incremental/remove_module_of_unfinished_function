@@ -1,0 +1,43 @@
+#exe {
+--dep a -Mroot=main.zig
+-Ma=a.zig
+#}
+#write a.zig {
+v: u8,
+pub noinline fn get(a: @This()) u8 {
+    return a.v;
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    return 0;
+}
+#}
+#update
+#check exit {
+0#}
+#write main.zig {
+const A = @import("a");
+fn user(a: A) u8 {
+    return a.get();
+}
+fn bad() void {
+    missing();
+}
+pub fn main() u8 {
+    defer bad();
+    return user(.{ .v = 1 });
+}
+#}
+#update
+#check errors {
+main.zig:6:5: error: use of undeclared identifier 'missing'
+#}
+#write main.zig {
+pub fn main() u8 {
+    return 0;
+}
+#}
+#update
+#check exit {
+0#}

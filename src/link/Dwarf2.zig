@@ -89,7 +89,7 @@ pub const Unit = struct {
         ui: Unit.Index,
         zfi: Zcu.File.Index,
     ) std.mem.Allocator.Error!struct { DirIndex, FileIndex } {
-        assert(unit.alive);
+        // Also for a unit that is not alive: the functions of a module that is gone can still be updated.
         try unit.dirs.ensureUnusedCapacity(gpa, 1);
         try unit.files.ensureUnusedCapacity(gpa, 1);
         const dir_gop = unit.dirs.getOrPutAssumeCapacity(ui);

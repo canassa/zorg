@@ -1,0 +1,36 @@
+#exe {
+--dep a --dep b -Mroot=main.zig
+--dep b -Ma=a.zig
+-Mb=b.zig
+#}
+#write a.zig {
+pub fn fa() u8 {
+    return @import("b").fb() + 10;
+}
+#}
+#write b.zig {
+pub inline fn fb() u8 {
+    return 1;
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("a").fa() + @import("b").fb();
+}
+#}
+#update
+#check exit {
+12#}
+#write b.zig {
+pub inline fn fb() u8 {
+    return 2;
+}
+#}
+#write main.zig {
+pub fn main() u8 {
+    return @import("b").fb();
+}
+#}
+#update
+#check exit {
+2#}

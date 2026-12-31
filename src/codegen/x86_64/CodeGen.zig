@@ -182602,8 +182602,16 @@ fn airBitCast(self: *CodeGen, inst: Air.Inst.Index) !void {
         defer if (low_lock) |lock| self.register_manager.unlockReg(lock);
         const high_reg = if (high_mcv.isRegister())
             high_mcv.getReg().?
-        else
-            try self.copyToTmpRegister(.usize, high_mcv);
+        else if (abi_size <= 4 and high_mcv.isBase()) high_reg: {
+            // A load of more bytes than were just written waits until they are in the cache.
+            const high_reg = try self.register_manager.allocReg(null, abi.RegisterClass.gp);
+            try self.asmRegisterMemory(
+                .{ ._, if (abi_size <= 2) .movzx else .mov },
+                high_reg.to32(),
+                try high_mcv.mem(self, .{ .size = .fromSize(@intCast(abi_size)) }),
+            );
+            break :high_reg high_reg;
+        } else try self.copyToTmpRegister(.usize, high_mcv);
         const high_lock = self.register_manager.lockReg(high_reg);
         defer if (high_lock) |lock| self.register_manager.unlockReg(lock);
         try self.truncateRegister(dst_ty, high_reg);

@@ -841,3 +841,55 @@ test "@bitCast of an integer with padding keeps the result of a comparison" {
     try S.check(320);
     try S.check(448);
 }
+
+test "@bitCast to an integer with padding next to other values in memory" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        /// The condition is still in memory or in flags when its bits are taken.
+        noinline fn setFlag(words: []u16, index: usize, value: u16) void {
+            const Word = packed struct(u16) { value: u15, flag: bool };
+            const flag: Word = .{ .value = 0, .flag = words[index] == value };
+            words[index] = words[index] | @as(u16, @bitCast(flag));
+        }
+        fn check(comptime bits: u16) !void {
+            const U = @Int(.unsigned, bits);
+            const I = @Int(.signed, bits);
+            const T = struct {
+                before: u64,
+                x: I,
+                y: U,
+                after: u64,
+
+                noinline fn toUnsigned(t: *const @This(), out: *[3]U) void {
+                    const copy = t.*;
+                    out.* = @splat(@bitCast(copy.x));
+                    out[1] = @as(U, @bitCast(copy.x)) ^ copy.y;
+                }
+                noinline fn toSigned(t: *const @This(), out: *[3]I) void {
+                    const copy = t.*;
+                    out.* = @splat(@bitCast(copy.y));
+                    out[1] = @as(I, @bitCast(copy.y)) ^ copy.x;
+                }
+            };
+            const max = std.math.maxInt(U);
+            for ([_]U{ 0, 1, max >> 1, max, max / 3 }) |y| {
+                const x: I = @bitCast(y);
+                const t: T = .{ .before = std.math.maxInt(u64), .x = x, .y = y, .after = std.math.maxInt(u64) };
+                var unsigned: [3]U = undefined;
+                t.toUnsigned(&unsigned);
+                try expect(unsigned[0] == y and unsigned[1] == 0 and unsigned[2] == y);
+                var signed: [3]I = undefined;
+                t.toSigned(&signed);
+                try expect(signed[0] == x and signed[1] == 0 and signed[2] == x);
+            }
+        }
+    };
+    inline for (.{ 1, 2, 5, 7, 8, 9, 13, 15, 16, 17, 23, 24, 25, 31, 32, 33, 40, 48, 63, 64, 65 }) |bits| try S.check(bits);
+
+    var words = [_]u16{ 0xffff, 5, 0x7fff, 9, 0xffff };
+    S.setFlag(&words, 1, 5);
+    S.setFlag(&words, 2, 5);
+    S.setFlag(&words, 3, 9);
+    try expect(std.mem.eql(u16, &words, &.{ 0xffff, 0x8005, 0x7fff, 0x8009, 0xffff }));
+}

@@ -1,0 +1,110 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+-Osafe --dep foo -Mroot=main.zig
+-Osafe -Mfoo=foo.zig
+#}
+
+#write main.zig {
+var total: u64 = 0;
+noinline fn first(x: u64) void {
+    total +%= x;
+}
+/// The call of `shared` is in two pieces, and its origin is in the unit of the other module.
+noinline fn work(x: u64) void {
+    const result = @call(.always_inline, @import("foo").shared, .{x});
+    total ^= result +% x;
+}
+pub fn main() void {
+    first(5);
+    work(3);
+}
+#}
+#write foo.zig {
+var total: u64 = 0;
+noinline fn report(x: u64) void {
+    total +%= x;
+}
+pub fn shared(x: u64) u64 {
+    if (x > 2) {
+        @branchHint(.cold);
+        report(x);
+    }
+    total *%= 3;
+    return total;
+}
+#}
+#update
+#check gdb {
+(gdb) break foo.report
+Breakpoint 1 at 0x#...: file foo.zig, line 3.
+(gdb) run
+#...
+Breakpoint 1, foo.report (x=<optimized out>) at foo.zig:3
+3	    total +%= x;
+(gdb) backtrace 4
+#0  foo.report (x=<optimized out>) at foo.zig:3
+#1  0x#... in foo.shared (x=<optimized out>) at #...foo.zig:8
+#2  main.work (x=<optimized out>) at main.zig:7
+#3  0x#... in main.main () at #...main.zig:12
+#}
+
+#write main.zig {
+var total: u64 = 0;
+noinline fn first(x: u64) void {
+    total +%= x;
+}
+pub fn main() void {
+    first(5);
+}
+#}
+#update {
+remove the only import of the module
+#}
+#check gdb {
+(gdb) break main.first
+Breakpoint 1 at 0x#...: file main.zig, line 3.
+(gdb) run
+#...
+Breakpoint 1, main.first (x=<optimized out>) at main.zig:3
+3	    total +%= x;
+(gdb) backtrace 2
+#0  main.first (x=<optimized out>) at main.zig:3
+#1  0x#... in main.main () at #...main.zig:6
+#}
+
+#write main.zig {
+var total: u64 = 0;
+noinline fn first(x: u64) void {
+    total +%= x;
+}
+
+/// The call of `shared` is in two pieces, and its origin is in the unit of the other module.
+noinline fn work(x: u64) void {
+    const result = @call(.always_inline, @import("foo").shared, .{x});
+    total ^= result +% x;
+}
+pub fn main() void {
+    first(5);
+    work(3);
+}
+#}
+#update {
+use the module again
+#}
+#check gdb {
+(gdb) break foo.report
+Breakpoint 1 at 0x#...: file foo.zig, line 3.
+(gdb) run
+#...
+Breakpoint 1, foo.report (x=<optimized out>) at foo.zig:3
+3	    total +%= x;
+(gdb) backtrace 4
+#0  foo.report (x=<optimized out>) at foo.zig:3
+#1  0x#... in foo.shared (x=<optimized out>) at #...foo.zig:8
+#2  main.work (x=<optimized out>) at main.zig:8
+#3  0x#... in main.main () at #...main.zig:13
+#}

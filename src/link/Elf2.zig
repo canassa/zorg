@@ -9166,6 +9166,8 @@ fn zcuFilesReadyInner(elf: *Elf, zcu: *Zcu) Error!void {
         const ui: Dwarf.Unit.Index = @fromBackingInt(@intCast(unit_index));
         const unit = ui.get(&elf.dwarf);
         if (unit.debug_info_header_ni == .none) continue;
+        // What is in a unit that is not alive any more stays valid, and other units can still refer to it.
+        if (!unit.alive) continue;
         const debug_info_header_ni = unit.debug_info_header_ni.unwrap().?;
         // The new header has neither the length of the unit nor the values of its relocations.
         try unit.debug_info_ni.unwrap().?.nextMoved(gpa, &elf.mf);
@@ -9185,8 +9187,8 @@ fn zcuFilesReadyInner(elf: *Elf, zcu: *Zcu) Error!void {
 fn flushFiles(elf: *Elf) Error!void {
     const gpa = elf.base.comp.gpa;
     if (elf.shndx.debug_line != .UNDEF) for (elf.dwarf.units) |*unit| {
-        // An update with compile errors does not get here, and the next one may no longer reach the module.
-        if (!unit.alive) continue;
+        // An update with compile errors does not get here, and the next one may no longer reach the module. Its
+        // debug info stays, so it still needs the line table.
         if (!unit.cleanDebugLineHeaderChanged()) continue;
         const debug_line_header_ni = unit.debug_line_header_ni.unwrap().?;
         try debug_line_header_ni.parent(&elf.mf).unwrap().?.nextMoved(gpa, &elf.mf);

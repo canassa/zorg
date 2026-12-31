@@ -1,0 +1,63 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+--dep foo -Mroot=main.zig
+-Mfoo=foo.zig
+#}
+
+#write main.zig {
+var total: u32 = 0;
+fn first(x: u32) u32 {
+    total += x;
+    return total;
+}
+fn second(s: @import("foo").S) u32 {
+    total += s.a;
+    return total;
+}
+pub fn main() void {
+    _ = first(5);
+    _ = second(.{ .a = 6, .b = 7 });
+}
+#}
+#write foo.zig {
+pub const S = struct { a: u32, b: u32 };
+#}
+#update
+#check gdb {
+(gdb) break main.zig:8
+Breakpoint 1 at 0x#...: file main.zig, line 8.
+(gdb) run
+#...
+Breakpoint 1, main.second (s=...) at main.zig:8
+8	    return total;
+(gdb) print s
+$1 = {a = 6, b = 7}
+#}
+
+#write main.zig {
+var total: u32 = 0;
+fn first(x: u32) u32 {
+    total += x;
+    return total;
+}
+pub fn main() void {
+    _ = first(5);
+}
+#}
+#update {
+remove the only import of the module#}
+#check gdb {
+(gdb) break main.zig:4
+Breakpoint 1 at 0x#...: file main.zig, line 4.
+(gdb) run
+#...
+Breakpoint 1, main.first (x=5) at main.zig:4
+4	    return total;
+(gdb) backtrace
+#0  main.first (x=5) at main.zig:4
+#1  0x#... in main.main () at main.zig:7
+#}

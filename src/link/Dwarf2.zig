@@ -2150,10 +2150,7 @@ pub fn genDebugInfoHeader(
 ) link.EmitError!void {
     const comp = zcu.comp;
     const dih_w = &dih_nw.interface;
-    if (!unit.alive) {
-        try dwarf.genDebugInfoUnitPadding(dih_nw);
-        return dwarf.finishDebugInfoUnitPadding(dih_w);
-    }
+    assert(unit.alive);
     try dwarf.genUnitLength(dih_w);
     try dih_w.writeInt(u16, 5, dwarf.endian);
     try dih_w.writeAll(&.{ DW.UT.compile, @backingInt(dwarf.address_size) });

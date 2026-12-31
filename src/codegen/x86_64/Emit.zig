@@ -610,16 +610,11 @@ fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
                             },
                             .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => {
                                 const reg_off = emit.lower.mir.resolveFrameAddr(mir_inst.data.fa);
-                                break :loc .{ .plus = .{
-                                    reg: {
-                                        loc_buf[0] = .{ .breg = reg_off.reg.dwarfNum() };
-                                        break :reg &loc_buf[0];
-                                    },
-                                    off: {
-                                        loc_buf[1] = .{ .consts = reg_off.off };
-                                        break :off &loc_buf[1];
-                                    },
-                                } };
+                                loc_buf[0] = .{ .breg = reg_off.reg.dwarfNum() };
+                                loc_buf[1] = .{ .consts = reg_off.off };
+                                loc_buf[2] = .{ .plus = .{ &loc_buf[0], &loc_buf[1] } };
+                                // The variable is a pointer, and this address is its value.
+                                break :loc .{ .stack_value = &loc_buf[2] };
                             },
                             .pseudo_dbg_arg_pfa, .pseudo_dbg_var_pfa => {
                                 const reg_off = emit.lower.mir.resolveFrameAddr(mir_inst.data.fa);

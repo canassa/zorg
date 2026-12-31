@@ -1,0 +1,49 @@
+#todo {
+gdb shows no arguments of inlined calls with the new linker
+#}
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+#skip x86_64-linux-none-incremental-selfhosted-new-nopic
+#skip x86_64-linux-none-incremental-selfhosted-new-pic
+
+#exe {
+--name address_of_local_inline
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const Item = struct {
+    id: u32,
+    size: u32,
+
+    inline fn total(item: *const Item, number: *const u32) u32 {
+        stop();
+        return item.size + number.*;
+    }
+};
+var count: u32 = 3;
+noinline fn stop() void {
+    count += 1;
+}
+pub fn main() void {
+    var item: Item = .{ .id = 11, .size = 12 };
+    item.id += count;
+    count += item.total(&item.id);
+}
+#}
+#update
+#check gdb {
+(gdb) break main.stop
+Breakpoint 1 at 0x#...: file main.zig, line 12.
+(gdb) run
+#...
+Breakpoint 1, main.stop () at main.zig:12
+12	    count += 1;
+(gdb) up
+#1  0x#... in total (item=0x7f#..., number=0x7f#...) at main.zig:6
+6	        stop();
+(gdb) print *item
+$1 = {id = 14, size = 12}
+(gdb) print *number
+$2 = 14
+#}

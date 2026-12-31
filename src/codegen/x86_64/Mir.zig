@@ -1571,7 +1571,7 @@ pub const Inst = struct {
         /// Local argument.
         /// Uses `ro` payload.
         pseudo_dbg_arg_ro,
-        /// Local argument.
+        /// Local argument that is a pointer. `fa` is the address it holds.
         /// Uses `fa` payload.
         pseudo_dbg_arg_fa,
         /// Local argument behind a pointer. `fa` is the place of the address of its value.
@@ -1599,7 +1599,7 @@ pub const Inst = struct {
         /// Local variable.
         /// Uses `ro` payload.
         pseudo_dbg_var_ro,
-        /// Local variable.
+        /// Local variable that is a pointer. `fa` is the address it holds.
         /// Uses `fa` payload.
         pseudo_dbg_var_fa,
         /// Local variable behind a pointer. `fa` is the place of the address of its value.

@@ -1,0 +1,102 @@
+#exe {
+--name address_of_local_safe
+-Osafe
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const Item = struct {
+    id: u32,
+    size: u32,
+    list: [4]u32,
+
+    inline fn total(item: *const Item) u32 {
+        stop();
+        return item.size + item.list[2];
+    }
+};
+const Pair = struct { left: *u32, right: *const Item };
+var count: usize = 3;
+noinline fn stop() void {
+    count += 1;
+}
+noinline fn argument(item: *Item) void {
+    stop();
+    item.id += 1;
+}
+fn locals() void {
+    var item: Item = .{ .id = 11, .size = 12, .list = .{ 13, 14, 15, 16 } };
+    var number: u32 = 17;
+    const to_number = &number;
+    const whole = &item;
+    const first_field = &item.id;
+    const field: *const u32 = &item.size;
+    const element = &item.list[2];
+    const array = &item.list;
+    const part = item.list[1..3];
+    const slice: []u32 = item.list[1..count];
+    const many: [*]u32 = &item.list;
+    const c_pointer: [*c]u32 = &item.list[3];
+    const optional: ?*u32 = &item.size;
+    const optional_slice: ?[]const u32 = item.list[0..count];
+    const bytes: *const [8]u8 = @ptrCast(&item.size);
+    const pair: Pair = .{ .left = &item.list[1], .right = &item };
+    const pointer = &field;
+    stop();
+    argument(&item);
+    number += item.total();
+    _ = .{ to_number, whole, first_field, field, element, array, part, slice, many, c_pointer, optional, optional_slice, bytes, pair, pointer };
+}
+pub fn main() void {
+    locals();
+}
+#}
+#update
+#check gdb {
+(gdb) break main.stop
+Breakpoint 1 at 0x#...: file main.zig, line 14.
+(gdb) run
+#...
+Breakpoint 1, main.stop () at main.zig:14
+14	    count += 1;
+(gdb) up
+#1  0x#... in main.locals () at main.zig:38
+38	    stop();
+(gdb) print to_number
+$1 = <optimized out>
+(gdb) print whole
+$2 = <optimized out>
+(gdb) print first_field
+$3 = <optimized out>
+(gdb) print field
+$4 = <optimized out>
+(gdb) print element
+$5 = <optimized out>
+(gdb) print array
+$6 = <optimized out>
+(gdb) print part
+$7 = <optimized out>
+(gdb) print slice
+$8 = <optimized out>
+(gdb) print many
+$9 = <optimized out>
+(gdb) print c_pointer
+$10 = <optimized out>
+(gdb) print optional
+$11 = <optimized out>
+(gdb) print optional_slice
+$12 = <optimized out>
+(gdb) print bytes
+$13 = <optimized out>
+(gdb) print pair
+$14 = <optimized out>
+(gdb) print pointer
+$15 = <optimized out>
+(gdb) continue
+
+Breakpoint 1, main.stop () at main.zig:14
+14	    count += 1;
+(gdb) up
+#1  0x#... in main.argument (item=<optimized out>) at main.zig:17
+17	    stop();
+#}

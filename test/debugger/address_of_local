@@ -1,0 +1,115 @@
+#exe {
+--name address_of_local
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const Item = struct {
+    id: u32,
+    size: u32,
+    list: [4]u32,
+
+    inline fn total(item: *const Item) u32 {
+        stop();
+        return item.size + item.list[2];
+    }
+};
+const Pair = struct { left: *u32, right: *const Item };
+var count: usize = 3;
+noinline fn stop() void {
+    count += 1;
+}
+noinline fn argument(item: *Item) void {
+    stop();
+    item.id += 1;
+}
+fn locals() void {
+    var item: Item = .{ .id = 11, .size = 12, .list = .{ 13, 14, 15, 16 } };
+    var number: u32 = 17;
+    const to_number = &number;
+    const whole = &item;
+    const first_field = &item.id;
+    const field: *const u32 = &item.size;
+    const element = &item.list[2];
+    const array = &item.list;
+    const part = item.list[1..3];
+    const slice: []u32 = item.list[1..count];
+    const many: [*]u32 = &item.list;
+    const c_pointer: [*c]u32 = &item.list[3];
+    const optional: ?*u32 = &item.size;
+    const optional_slice: ?[]const u32 = item.list[0..count];
+    const bytes: *const [8]u8 = @ptrCast(&item.size);
+    const pair: Pair = .{ .left = &item.list[1], .right = &item };
+    const pointer = &field;
+    stop();
+    argument(&item);
+    number += item.total();
+    _ = .{ to_number, whole, first_field, field, element, array, part, slice, many, c_pointer, optional, optional_slice, bytes, pair, pointer };
+}
+pub fn main() void {
+    locals();
+}
+#}
+#update
+#check gdb {
+(gdb) break main.stop
+Breakpoint 1 at 0x#...: file main.zig, line 14.
+(gdb) run
+#...
+Breakpoint 1, main.stop () at main.zig:14
+14	    count += 1;
+(gdb) up
+#1  0x#... in main.locals () at main.zig:38
+38	    stop();
+(gdb) print *to_number
+$1 = 17
+(gdb) print to_number == &number
+$2 = 1
+(gdb) print whole == &item
+$3 = 1
+(gdb) print whole.size
+$4 = 12
+(gdb) print first_field == &item.id
+$5 = 1
+(gdb) print *field
+$6 = 12
+(gdb) print field == &item.size
+$7 = 1
+(gdb) print *element
+$8 = 15
+(gdb) print element == &item.list[2]
+$9 = 1
+(gdb) print *array
+$10 = {13, 14, 15, 16}
+(gdb) print *part
+$11 = {14, 15}
+(gdb) print slice
+$12 = {ptr = 0x7f#..., len = 2}
+(gdb) print *many
+$13 = 13
+(gdb) print many == &item.list[0]
+$14 = 1
+(gdb) print *c_pointer
+$15 = 16
+(gdb) print optional
+$16 = {has_value = 14#..., null = <incomplete type>, ? = 0x7f#...}
+(gdb) print optional_slice
+$17 = {has_value = 14#..., null = <incomplete type>, ? = {ptr = 0x7f#..., len = 3}}
+(gdb) print *bytes
+$18 = "\f\000\000\000\r\000\000"
+(gdb) print *pair.left
+$19 = 14
+(gdb) print pair.right == &item
+$20 = 1
+(gdb) print **pointer
+$21 = 12
+(gdb) continue
+
+Breakpoint 1, main.stop () at main.zig:14
+14	    count += 1;
+(gdb) up
+#1  0x#... in main.argument (item=0x7f#...) at main.zig:17
+17	    stop();
+(gdb) print item.size
+$22 = 12
+#}

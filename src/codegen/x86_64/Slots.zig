@@ -459,7 +459,11 @@ fn reuse(slots: *Slots, dead: *DeadMoves) Allocator.Error!void {
                 reachable = true;
             },
         }
-        if (!reachable) continue;
+        if (!reachable) {
+            // The passes behind this take what is not added for something that changes every register.
+            if (isDebugMarker(slots.ops[index])) dead.add(@intCast(index), .none);
+            continue;
+        }
         slots.useRegister(@intCast(index), &state);
         if (state.slot_copies.len > 0 and slots.useSource(@intCast(index), &state)) slots.useRegister(@intCast(index), &state);
         const tag = slots.tags[index];
@@ -665,6 +669,12 @@ pub const Effect = enum {
     /// Can write everything.
     unknown,
 };
+
+/// Makes no code.
+fn isDebugMarker(op: Mir.Inst.Ops) bool {
+    return @backingInt(op) >= @backingInt(Mir.Inst.Ops.pseudo_dbg_prologue_end_none) and
+        @backingInt(op) <= @backingInt(Mir.Inst.Ops.pseudo_dbg_var_none);
+}
 
 pub fn effectOf(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) Effect {
     switch (op) {

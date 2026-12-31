@@ -2052,6 +2052,8 @@ pub const Test = struct {
         /// Aligns rsp to this.
         align_stack: u32,
         cfi,
+        /// A debug marker that makes no code.
+        marker,
         ret,
     };
 
@@ -2103,6 +2105,7 @@ pub const Test = struct {
             .cpuid => .{ .tag = .cpuid, .ops = .none, .data = .{ .none = .{} } },
             .variable => |reg| .{ .tag = .pseudo, .ops = .pseudo_dbg_var_ro, .data = .{ .ro = .{ .reg = reg, .off = 0 } } },
             .dead => .{ .tag = .pseudo, .ops = .pseudo_dead_none, .data = .{ .none = .{} } },
+            .marker => .{ .tag = .pseudo, .ops = .pseudo_dbg_leave_block_none, .data = .{ .none = .{} } },
             .restore => .{ .tag = .pseudo, .ops = .pseudo_pop_reg_list, .data = .{ .reg_list = .{ .bitset = .{ .mask = 1 } } } },
             .push_all => |mask| .{ .tag = .pseudo, .ops = .pseudo_push_reg_list, .data = .{ .reg_list = .{ .bitset = .{ .mask = mask } } } },
             .pop_all => |mask| .{ .tag = .pseudo, .ops = .pseudo_pop_reg_list, .data = .{ .reg_list = .{ .bitset = .{ .mask = mask } } } },

@@ -1040,6 +1040,9 @@ test "slots move to free registers" {
         // The register that the inner loop changes shows only in the third round over the code.
         .{ "around an inner loop", 0, sse2, &.{ .{ .number = .{ .mov, .eax, 0 } }, store, .{ .add_load = .{ .rax, cell } }, .{ .two = .{ .sub, .rsi, .rdi } }, .{ .jump = .{ ._z, 8 } }, .{ .number = .{ .mov, .ecx, 1 } }, .{ .two = .{ .add, .rdi, .rcx } }, .{ .jump = .{ ._mp, 3 } }, .{ .number = .{ .sub, .edi, 1 } }, .{ .jump = .{ ._nz, 2 } }, .ret } },
         .{ "around a loop with a call", 3, sse2, &.{ .{ .number = .{ .mov, .eax, 0 } }, store, .call, .{ .add_load = .{ .rax, cell } }, .{ .add_store = .{ ._, cell, .rsi } }, .{ .jump = .{ ._nz, 2 } }, .ret } },
+        // Nothing runs the third one.
+        .{ "a debug marker behind a jump", 0, sse2, &.{ store, change, .{ .jump = .{ ._mp, 4 } }, .marker, load, sum, .ret } },
+        .{ "an instruction behind a jump", 2, sse2, &.{ store, change, .{ .jump = .{ ._mp, 4 } }, .cpuid, load, sum, .ret } },
         .{ "only one side of a branch stores", 0, sse2, &.{ .{ .jump = .{ ._z, 3 } }, store, change, load, sum, .ret } },
         .{ "4 bytes of a float without a move that clears the others", 2, sse2, &.{ .{ .vector_store = .{ .mov, ._ss, single, .xmm1 } }, .{ .load_fixed = .{ .mov, ._ss, .xmm0, single } }, .ret } },
         .{ "4 bytes of a vector without that move", 2, sse2, &.{ .{ .vector_store = .{ .mova, ._ps, whole, .xmm1 } }, .{ .load_fixed = .{ .mov, ._ss, .xmm0, single } }, .ret } },

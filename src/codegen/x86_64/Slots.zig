@@ -290,7 +290,7 @@ fn excludeAddressed(slots: *Slots) Allocator.Error!bool {
     var any = false;
     for (slots.tags, slots.ops, slots.datas, 0..) |tag, op, data, index| {
         switch (op) {
-            .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => slots.excluded.set(@backingInt(data.fa.index)),
+            .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa, .pseudo_dbg_arg_pfa, .pseudo_dbg_var_pfa => slots.excluded.set(@backingInt(data.fa.index)),
             .rr => switch (tag) {
                 .mov, .movzx, .movsx => any = true,
                 else => {},
@@ -695,6 +695,7 @@ pub fn effectOf(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) Effect
         .pseudo_dbg_arg_i_64,
         .pseudo_dbg_arg_ro,
         .pseudo_dbg_arg_fa,
+        .pseudo_dbg_arg_pfa,
         .pseudo_dbg_arg_m,
         .pseudo_dbg_arg_val,
         .pseudo_dbg_arg_none,
@@ -704,6 +705,7 @@ pub fn effectOf(tag: Mir.Inst.Tag, op: Mir.Inst.Ops, data: Mir.Inst.Data) Effect
         .pseudo_dbg_var_i_64,
         .pseudo_dbg_var_ro,
         .pseudo_dbg_var_fa,
+        .pseudo_dbg_var_pfa,
         .pseudo_dbg_var_m,
         .pseudo_dbg_var_val,
         .pseudo_dbg_var_none,

@@ -32,6 +32,7 @@ pub fn isEmpty(op: Mir.Inst.Ops) bool {
         .pseudo_dbg_var_i_64,
         .pseudo_dbg_var_ro,
         .pseudo_dbg_var_fa,
+        .pseudo_dbg_var_pfa,
         .pseudo_dbg_var_m,
         .pseudo_dbg_var_val,
         .pseudo_dbg_var_none,

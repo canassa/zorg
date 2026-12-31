@@ -566,6 +566,7 @@ fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
                 .pseudo_dbg_arg_i_64,
                 .pseudo_dbg_arg_ro,
                 .pseudo_dbg_arg_fa,
+                .pseudo_dbg_arg_pfa,
                 .pseudo_dbg_arg_m,
                 .pseudo_dbg_arg_none,
                 .pseudo_dbg_var_i_s,
@@ -573,6 +574,7 @@ fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
                 .pseudo_dbg_var_i_64,
                 .pseudo_dbg_var_ro,
                 .pseudo_dbg_var_fa,
+                .pseudo_dbg_var_pfa,
                 .pseudo_dbg_var_m,
                 .pseudo_dbg_var_none,
                 => switch (emit.debug_output) {
@@ -582,7 +584,7 @@ fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
                             .dwarf2 => .{ link.File.Dwarf2.Loc, "addrx_sym" },
                             .eh_frame, .none => comptime unreachable,
                         };
-                        var loc_buf: [2]DwarfLoc = undefined;
+                        var loc_buf: [3]DwarfLoc = undefined;
                         const loc: DwarfLoc = loc: switch (mir_inst.ops) {
                             else => unreachable,
                             .pseudo_dbg_arg_none, .pseudo_dbg_var_none => .empty,
@@ -618,6 +620,13 @@ fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
                                         break :off &loc_buf[1];
                                     },
                                 } };
+                            },
+                            .pseudo_dbg_arg_pfa, .pseudo_dbg_var_pfa => {
+                                const reg_off = emit.lower.mir.resolveFrameAddr(mir_inst.data.fa);
+                                loc_buf[0] = .{ .breg = reg_off.reg.dwarfNum() };
+                                loc_buf[1] = .{ .consts = reg_off.off };
+                                loc_buf[2] = .{ .plus = .{ &loc_buf[0], &loc_buf[1] } };
+                                break :loc .{ .deref = &loc_buf[2] };
                             },
                             .pseudo_dbg_arg_m, .pseudo_dbg_var_m => {
                                 const mem = emit.lower.mir.resolveMemoryExtra(mir_inst.data.x.payload).decode();
@@ -667,6 +676,7 @@ fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
                                 .pseudo_dbg_arg_i_64,
                                 .pseudo_dbg_arg_ro,
                                 .pseudo_dbg_arg_fa,
+                                .pseudo_dbg_arg_pfa,
                                 .pseudo_dbg_arg_m,
                                 .pseudo_dbg_arg_none,
                                 => .arg,
@@ -675,6 +685,7 @@ fn emitMirInner(emit: *Emit, comptime is_late: bool) Error!void {
                                 .pseudo_dbg_var_i_64,
                                 .pseudo_dbg_var_ro,
                                 .pseudo_dbg_var_fa,
+                                .pseudo_dbg_var_pfa,
                                 .pseudo_dbg_var_m,
                                 .pseudo_dbg_var_none,
                                 => .local_var,

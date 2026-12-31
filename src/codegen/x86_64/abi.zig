@@ -597,6 +597,14 @@ pub const RegisterClass = struct {
         for (allocatable_regs, 0..) |reg, index| if (reg.isClass(.general_purpose)) set.set(index);
         break :blk set;
     };
+    /// General purpose registers that no call and no string instruction writes, whatever the convention.
+    pub const gp_kept: RegisterBitSet = blk: {
+        var set = RegisterBitSet.empty;
+        for (allocatable_regs, 0..) |reg, index| if (reg.isClass(.general_purpose) and
+            std.mem.findScalar(Register, zigcc.callee_preserved_regs, reg) != null and
+            std.mem.findScalar(Register, &SysV.callee_preserved_regs, reg) != null) set.set(index);
+        break :blk set;
+    };
     pub const gphi: RegisterBitSet = blk: {
         var set = RegisterBitSet.empty;
         for (allocatable_regs, 0..) |reg, index| if (reg.isClass(.gphi)) set.set(index);

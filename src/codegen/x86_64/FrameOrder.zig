@@ -31,7 +31,7 @@ pub noinline fn run(
     @memset(counts, .{ .uses = 0, .is_named = false });
     for (insts.items(.ops), insts.items(.data)) |op, data| switch (op) {
         // These are no instructions of the program, but the debugger looks at the place.
-        .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => counts[@backingInt(data.fa.index)].is_named = true,
+        .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa, .pseudo_dbg_arg_pfa, .pseudo_dbg_var_pfa => counts[@backingInt(data.fa.index)].is_named = true,
         else => {
             // This loop is most of the time of this pass, and most instructions have no memory operand.
             const payload = @call(.always_inline, Slots.memoryPayload, .{ op, data }) orelse continue;

@@ -1,0 +1,70 @@
+#exe {
+--name arguments_by_pointer
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const Point = struct { x: u64, y: u64, name: [2]u32 };
+var global: Point = .{ .x = 1, .y = 2, .name = .{ 3, 4 } };
+var total: u64 = 0;
+noinline fn use(x: u64) void {
+    total = total *% 31 +% x;
+}
+noinline fn inner(p: Point, a: u64) void {
+    global = .{ .x = 100, .y = 200, .name = .{ 300, 400 } };
+    use(p.x + a);
+    use(p.y);
+    use(7);
+}
+noinline fn outer(p: Point) void {
+    const copy = p;
+    inner(p, 9);
+    use(copy.y);
+}
+pub fn main() void {
+    outer(global);
+}
+#}
+#update
+#check gdb {
+(gdb) break main.use
+Breakpoint 1 at 0x#...: file main.zig, line 5.
+(gdb) run
+#...
+Breakpoint 1, main.use (x=10) at main.zig:5
+5	    total = total *% 31 +% x;
+(gdb) up
+#1  0x#... in main.inner (p=..., a=9) at main.zig:9
+9	    use(p.x + a);
+(gdb) print p
+$1 = {x = 1, y = 2, name = {3, 4}}
+(gdb) up
+#2  0x#... in main.outer (p=...) at main.zig:15
+15	    inner(p, 9);
+(gdb) print p
+$2 = {x = 1, y = 2, name = {3, 4}}
+(gdb) print copy
+$3 = {x = 1, y = 2, name = {3, 4}}
+(gdb) continue
+
+Breakpoint 1, main.use (x=2) at main.zig:5
+5	    total = total *% 31 +% x;
+(gdb) continue
+
+Breakpoint 1, main.use (x=7) at main.zig:5
+5	    total = total *% 31 +% x;
+(gdb) up
+#1  0x#... in main.inner (p=..., a=9) at main.zig:11
+11	    use(7);
+(gdb) print p
+$4 = {x = 1, y = 2, name = {3, 4}}
+(gdb) continue
+
+Breakpoint 1, main.use (x=2) at main.zig:5
+5	    total = total *% 31 +% x;
+(gdb) up
+#1  0x#... in main.outer (p=...) at main.zig:16
+16	    use(copy.y);
+(gdb) print p
+$5 = {x = 1, y = 2, name = {3, 4}}
+#}

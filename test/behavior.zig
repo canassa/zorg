@@ -7,6 +7,7 @@ test {
     _ = @import("behavior/aggregate_layouts.zig");
     _ = @import("behavior/align.zig");
     _ = @import("behavior/alignof.zig");
+    _ = @import("behavior/arguments_by_pointer.zig");
     _ = @import("behavior/array.zig");
     _ = @import("behavior/array_vector.zig");
     _ = @import("behavior/atomics.zig");

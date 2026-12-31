@@ -1909,7 +1909,7 @@ fn findUses(check: *SlotCheck) Error!void {
     for (insts.items(.ops), insts.items(.data), 0..) |op, data, index| {
         check.first_uses[index] = @intCast(check.uses.items.len);
         switch (op) {
-            .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => {
+            .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa, .pseudo_dbg_arg_pfa, .pseudo_dbg_var_pfa => {
                 try check.addRead(.{ .frame = @backingInt(data.fa.index), .off = 0, .size = 0 });
                 continue;
             },

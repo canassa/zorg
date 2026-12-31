@@ -320,7 +320,7 @@ fn findMoved(check: *RegistersCheck) SlotCheck.Error!void {
         const op = check.code.before.instructions.items(.ops)[index];
         const data = check.code.before.instructions.items(.data)[index];
         switch (op) {
-            .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => for (check.moved.items) |mem| {
+            .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa, .pseudo_dbg_arg_pfa, .pseudo_dbg_var_pfa => for (check.moved.items) |mem| {
                 if (mem.frame == @backingInt(data.fa.index)) return check.fail(index, "a variable in a slot that is gone");
             },
             else => if (Slots.memoryPayload(op, data)) |payload| {

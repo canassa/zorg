@@ -1574,6 +1574,9 @@ pub const Inst = struct {
         /// Local argument.
         /// Uses `fa` payload.
         pseudo_dbg_arg_fa,
+        /// Local argument behind a pointer. `fa` is the place of the address of its value.
+        /// Uses `fa` payload.
+        pseudo_dbg_arg_pfa,
         /// Local argument.
         /// Uses `x` payload with extra data of type `Memory`.
         pseudo_dbg_arg_m,
@@ -1599,6 +1602,9 @@ pub const Inst = struct {
         /// Local variable.
         /// Uses `fa` payload.
         pseudo_dbg_var_fa,
+        /// Local variable behind a pointer. `fa` is the place of the address of its value.
+        /// Uses `fa` payload.
+        pseudo_dbg_var_pfa,
         /// Local variable.
         /// Uses `x` payload with extra data of type `Memory`.
         pseudo_dbg_var_m,

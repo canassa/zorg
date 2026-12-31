@@ -1,0 +1,42 @@
+#exe {
+--name arguments_by_pointer_cold
+-Osafe
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const Point = struct { x: u64, y: u64, name: [2]u32 };
+var global: Point = .{ .x = 1, .y = 2, .name = .{ 3, 4 } };
+var total: u64 = 0;
+noinline fn report(x: u64) void {
+    total +%= x;
+}
+noinline fn work(p: Point, a: u64) void {
+    if (p.x < a) {
+        @branchHint(.cold);
+        report(p.y);
+    }
+    total *%= p.x +% a;
+}
+pub fn main() void {
+    work(global, 9);
+}
+#}
+#update
+#check gdb {
+(gdb) break main.report
+Breakpoint 1 at 0x#...: file main.zig, line 5.
+(gdb) run
+#...
+Breakpoint 1, main.report (x=<optimized out>) at main.zig:5
+5	    total +%= x;
+(gdb) backtrace 3
+#0  main.report (x=<optimized out>) at main.zig:5
+#1  0x#... in main.work (p=..., a=<optimized out>) at main.zig:10
+#2  0x#... in main.main () at #...main.zig:15
+(gdb) up
+#1  0x#... in main.work (p=..., a=<optimized out>) at main.zig:10
+10	        report(p.y);
+(gdb) print p
+$1 = <optimized out>
+#}

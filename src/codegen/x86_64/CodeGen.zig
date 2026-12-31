@@ -363,6 +363,7 @@ pub const MCValue = union(enum) {
         return switch (mcv) {
             .memory,
             .indirect,
+            .indirect_load_frame,
             .load_frame,
             .load_nav,
             .load_uav,
@@ -1453,7 +1454,7 @@ fn formatWipMir(data: FormatWipMirData, w: *Writer) Writer.Error!void {
                 }) };
                 try w.print(" {f}", .{mem_op.fmt(.m)});
             },
-            .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => {
+            .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa, .pseudo_dbg_arg_pfa, .pseudo_dbg_var_pfa => {
                 const mem_op: encoder.Instruction.Operand = .{ .mem = .initSib(.qword, .{
                     .base = .{ .frame = mir_inst.data.fa.index },
                     .disp = mir_inst.data.fa.off,
@@ -174702,6 +174703,7 @@ fn finishAirResult(self: *CodeGen, inst: Air.Inst.Index, result: MCValue) void {
         else => unreachable, // Why didn't the result die?
     } else {
         tracking_log.debug("{f} => {f} (birth)", .{ inst, result });
+        assert(result != .indirect); // see `Temp.finish`
         self.inst_tracking.putAssumeCapacityNoClobber(inst, .init(result));
         // In some cases, an operand may be reused as the result.
         // If that operand died and was a register, it was freed by
@@ -175006,6 +175008,8 @@ fn saveRetroactiveState(self: *CodeGen, state: *State) !void {
         const tracked_inst = self.register_manager.registers[index];
         state.registers[index] = tracked_inst;
         state.reg_tracking[index] = self.inst_tracking.get(tracked_inst).?;
+        // `spillAddress` can move the address, and going back to this state would then copy the value over itself.
+        assert(state.reg_tracking[index].short != .indirect);
     }
     state.free_registers = free_registers;
 }
@@ -175076,6 +175080,7 @@ fn restoreState(self: *CodeGen, state: State, deaths: []const Air.Inst.Index, co
         if (opts.emit_instructions and current_maybe_inst != target_maybe_inst) {
             if (current_maybe_inst) |current_inst| {
                 const tracking = self.inst_tracking.getPtr(current_inst).?;
+                assert(tracking.short != .indirect);
                 // One spill stores all registers of the value, so only the first register that changes needs it.
                 for (tracking.getRegs()) |source_reg| {
                     const source_index = RegisterManager.indexOfRegIntoTracked(source_reg).?;
@@ -175120,8 +175125,39 @@ pub fn spillInstruction(self: *CodeGen, reg: Register, inst: Air.Inst.Index) !vo
     for (tracking.getRegs()) |tracked_reg| {
         if (tracked_reg.id() == reg.id()) break;
     } else unreachable; // spilled reg not tracked with spilled instruction
+    if (tracking.short == .indirect and tracking.long == .none)
+        return self.spillAddress(tracking, inst);
     try tracking.spill(self, inst);
     try tracking.trackSpill(self, inst);
+}
+
+/// Makes the register free that has the address of a value in memory. A copy of the value is the last resort.
+/// Only temporaries of one instruction are such values, see `Temp.finish`, so no other branch expects the address.
+fn spillAddress(cg: *CodeGen, tracking: *InstTracking, inst: Air.Inst.Index) !void {
+    const address = tracking.short.address();
+    if (cg.register_manager.tryAllocReg(inst, abi.RegisterClass.gp_kept)) |new_reg| {
+        try cg.genSetReg(new_reg, .usize, address, .{});
+        tracking.short = .{ .indirect = .{ .reg = new_reg } };
+        return;
+    }
+    const ty = cg.typeOfIndex(inst);
+    const frame_index = try cg.allocFrameIndex(.initSpill(ty, cg.pt.zcu));
+    const copy: MCValue = .{ .load_frame = .{ .index = frame_index } };
+    // This allocates no register, that could spill again. The address can be in one of these, and the code for which
+    // it is spilled can have looked at the others before, so all of them keep their values.
+    const regs = [_]Register{ .rsi, .rdi, .rcx };
+    var saved: [regs.len]MCValue = undefined;
+    for (regs, &saved) |reg, *slot| {
+        slot.* = .{ .load_frame = .{ .index = try cg.allocFrameIndex(.initSpill(.usize, cg.pt.zcu)) } };
+        try cg.genCopy(.usize, slot.*, .{ .register = reg }, .{});
+    }
+    try cg.genSetReg(.rsi, .usize, address, .{});
+    try cg.genSetReg(.rdi, .usize, copy.address(), .{});
+    try cg.genSetReg(.rcx, .usize, .{ .immediate = ty.abiSize(cg.pt.zcu) }, .{});
+    try cg.asmOpOnly(.{ .@"rep _sb", .mov });
+    for (regs, saved) |reg, slot| try cg.genSetReg(reg, .usize, slot, .{});
+    tracking.long = copy;
+    try tracking.trackSpill(cg, inst);
 }
 
 pub fn spillEflagsIfOccupied(self: *CodeGen) !void {
@@ -175199,6 +175235,17 @@ fn genUnwrapErrUnionPayloadMir(
                 .index = frame_addr.index,
                 .off = frame_addr.off + payload_off,
             } },
+            .indirect_load_frame => {
+                const addr_reg = try self.copyToTmpRegister(.usize, err_union.address());
+                const addr_lock = self.register_manager.lockRegAssumeUnused(addr_reg);
+                defer self.register_manager.unlockReg(addr_lock);
+                const result_mcv = if (maybe_inst) |inst|
+                    try self.allocRegOrMem(inst, true)
+                else
+                    try self.allocTempRegOrMem(payload_ty, true);
+                try self.genCopy(payload_ty, result_mcv, .{ .indirect = .{ .reg = addr_reg, .off = payload_off } }, .{});
+                break :result result_mcv;
+            },
             .register => |reg| {
                 // TODO reuse operand
                 const eu_lock = self.register_manager.lockReg(reg);
@@ -176188,7 +176235,6 @@ fn genBinOpMir(
                     .register_overflow,
                     .register_pair_overflow,
                     .register_mask,
-                    .indirect_load_frame,
                     .indirect_mask,
                     .register_tee,
                     .elementwise_gpr,
@@ -176248,6 +176294,7 @@ fn genBinOpMir(
                     .register_offset,
                     .memory,
                     .indirect,
+                    .indirect_load_frame,
                     .load_frame,
                     .lea_frame,
                     .load_nav,
@@ -176306,6 +176353,7 @@ fn genBinOpMir(
                                 );
                             },
                             .memory,
+                            .indirect_load_frame,
                             .load_nav,
                             .load_uav,
                             .load_lazy_sym,
@@ -176367,7 +176415,6 @@ fn genBinOpMir(
                 .register_overflow,
                 .register_pair_overflow,
                 .register_mask,
-                .indirect_load_frame,
                 .indirect_mask,
                 .register_tee,
                 .elementwise_gpr,
@@ -176394,6 +176441,7 @@ fn genBinOpMir(
                 .lea_extern_func,
                 => null,
                 .memory,
+                .indirect_load_frame,
                 .load_nav,
                 .load_uav,
                 .load_lazy_sym,
@@ -176403,7 +176451,7 @@ fn genBinOpMir(
                         .memory => |addr| if (std.math.cast(i32, @as(i64, @bitCast(addr))) != null and
                             std.math.cast(i32, @as(i64, @bitCast(addr)) + abi_size - limb_abi_size) != null)
                             break :src null,
-                        .load_nav, .load_uav, .load_lazy_sym, .load_extern_func => {},
+                        .indirect_load_frame, .load_nav, .load_uav, .load_lazy_sym, .load_extern_func => {},
                         else => unreachable,
                     }
 
@@ -176478,7 +176526,6 @@ fn genBinOpMir(
                     .register_overflow,
                     .register_pair_overflow,
                     .register_mask,
-                    .indirect_load_frame,
                     .indirect_mask,
                     .register_tee,
                     .elementwise_gpr,
@@ -176544,6 +176591,7 @@ fn genBinOpMir(
                     .eflags,
                     .memory,
                     .indirect,
+                    .indirect_load_frame,
                     .load_frame,
                     .lea_frame,
                     .load_nav,
@@ -176597,6 +176645,31 @@ fn genBinOpMir(
             }
         },
     }
+}
+
+/// The address of a value for a parameter that is passed by pointer. With our own convention the callee writes
+/// nothing there, so it can be where the caller has the value, if nothing else writes there either until the call
+/// returns: the slot of an instruction, a constant, or the memory behind a parameter of the caller.
+fn immutableArgAddress(
+    cg: *CodeGen,
+    cc: std.lang.CallingConvention.Tag,
+    arg_ty: Type,
+    arg: MCValue,
+    opts: CopyOptions,
+) !MCValue {
+    const mcv = switch (arg) {
+        else => arg,
+        .air_ref => |ref| try cg.resolveInst(ref),
+    };
+    if (cc == .auto) switch (mcv) {
+        .load_frame => |frame_addr| if (cg.getFrameAddrAlignment(frame_addr).compare(.gte, arg_ty.abiAlignment(cg.pt.zcu)))
+            return mcv.address(),
+        .indirect_load_frame, .load_uav => return mcv.address(),
+        else => {},
+    };
+    const frame_index = try cg.allocFrameIndex(.initType(arg_ty, cg.pt.zcu));
+    try cg.genSetMem(.{ .frame = frame_index }, 0, arg_ty, mcv, opts);
+    return .{ .lea_frame = .{ .index = frame_index } };
 }
 
 /// The address of an argument, which is copied to memory first if it is in registers.
@@ -176665,6 +176738,13 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
             },
             .indirect => |reg_off| {
                 cg.register_manager.getRegAssumeFree(reg_off.reg, null);
+                if (zcu.typeToFunc(cg.fn_type).?.cc == .auto) {
+                    // The value stays where the caller has it. Nothing may write to it, nor to the slot of its address.
+                    const frame_index = try cg.allocFrameIndex(.initSpill(.usize, zcu));
+                    try cg.genSetMem(.{ .frame = frame_index }, 0, .usize, .{ .register = reg_off.reg }, .{});
+                    cg.frame_allocs.items(.is_home)[@backingInt(frame_index)] = true;
+                    break :result .{ .indirect_load_frame = .{ .index = frame_index } };
+                }
                 const dst_mcv = try cg.allocRegOrMem(inst, false);
                 try cg.genCopy(arg_ty, dst_mcv, src_mcv, .{});
                 break :result dst_mcv;
@@ -176686,6 +176766,7 @@ fn airArg(cg: *CodeGen, inst: Air.Inst.Index) !void {
                 break :result .{ .register_mask = .{ .reg = dst_reg, .info = reg_mask.info } };
             },
             .indirect_load_frame => |frame_addr| {
+                if (zcu.typeToFunc(cg.fn_type).?.cc == .auto) break :result src_mcv;
                 const dst_mcv = try cg.allocRegOrMem(inst, false);
                 const ptr_reg = try cg.register_manager.allocReg(null, abi.RegisterClass.gp);
                 const ptr_lock = cg.register_manager.lockRegAssumeUnused(ptr_reg);
@@ -176981,6 +177062,15 @@ fn genLocalDebugInfo(
                     else => unreachable,
                     .arg, .dbg_arg_inline => .pseudo_dbg_arg_fa,
                     .dbg_var_val => .pseudo_dbg_var_fa,
+                },
+                .data = .{ .fa = frame_addr },
+            }),
+            .indirect_load_frame => |frame_addr| try cg.addInst(.{
+                .tag = .pseudo,
+                .ops = switch (air_tag) {
+                    else => unreachable,
+                    .arg, .dbg_arg_inline => .pseudo_dbg_arg_pfa,
+                    .dbg_var_val => .pseudo_dbg_var_pfa,
                 },
                 .data = .{ .fa = frame_addr },
             }),
@@ -177402,7 +177492,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
 
     const ExpectedContents = extern struct {
         var_args: [32][@sizeOf(Type)]u8 align(@alignOf(Type)),
-        frame_indices: [32]FrameIndex,
+        arg_addrs: [32][@sizeOf(MCValue)]u8 align(@alignOf(MCValue)),
         reg_locks: [32][@sizeOf(?RegisterLock)]u8 align(@alignOf(?RegisterLock)),
     };
     var bfa_buf: ExpectedContents = undefined;
@@ -177413,8 +177503,8 @@ fn genCall(cg: *CodeGen, info: union(enum) {
     defer allocator.free(var_args);
     @memcpy(var_args, arg_types[fn_info.param_types.len..]);
 
-    const frame_indices = try allocator.alloc(FrameIndex, args.len);
-    defer allocator.free(frame_indices);
+    const arg_addrs = try allocator.alloc(MCValue, args.len);
+    defer allocator.free(arg_addrs);
 
     var reg_locks: std.ArrayList(?RegisterLock) = .empty;
     defer reg_locks.deinit(allocator);
@@ -177455,7 +177545,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
         .indirect => |reg_off| try cg.register_manager.getReg(reg_off.reg, null),
         else => unreachable,
     }
-    for (call_info.args, arg_types, args, frame_indices) |dst_arg, arg_ty, src_arg, *frame_index| switch (dst_arg) {
+    for (call_info.args, arg_types, args, arg_addrs) |dst_arg, arg_ty, src_arg, *arg_addr| switch (dst_arg) {
         .none => {},
         .register => |reg| {
             if (!cg.isArgPlaced(placed_regs, reg, src_arg)) try cg.register_manager.getReg(reg, null);
@@ -177470,21 +177560,13 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             try reg_locks.append(allocator, cg.register_manager.lockReg(reg_mask.reg));
         },
         .indirect => |reg_off| {
-            frame_index.* = try cg.allocFrameIndex(.initType(arg_ty, zcu));
-            try cg.genSetMem(.{ .frame = frame_index.* }, 0, arg_ty, src_arg, opts);
+            arg_addr.* = try cg.immutableArgAddress(fn_info.cc, arg_ty, src_arg, opts);
             try cg.register_manager.getReg(reg_off.reg, null);
             try reg_locks.append(allocator, cg.register_manager.lockReg(reg_off.reg));
         },
         .indirect_load_frame => |frame_addr| {
-            frame_index.* = try cg.allocFrameIndex(.initType(arg_ty, zcu));
-            try cg.genSetMem(.{ .frame = frame_index.* }, 0, arg_ty, src_arg, opts);
-            try cg.genSetMem(
-                .{ .frame = frame_addr.index },
-                frame_addr.off,
-                .usize,
-                .{ .lea_frame = .{ .index = frame_index.* } },
-                opts,
-            );
+            arg_addr.* = try cg.immutableArgAddress(fn_info.cc, arg_ty, src_arg, opts);
+            try cg.genSetMem(.{ .frame = frame_addr.index }, frame_addr.off, .usize, arg_addr.*, opts);
         },
         .indirect_mask => |reg_mask| {
             var src = switch (src_arg) {
@@ -177507,14 +177589,15 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             const mask_size: u32 = @intCast(
                 @divExact(reg_mask.info.scalar.bitSize(cg.target), 8) * arg_ty.vectorLen(zcu),
             );
-            frame_index.* = try cg.allocFrameIndex(.init(.{
+            const frame_index = try cg.allocFrameIndex(.init(.{
                 .size = mask_size,
                 .alignment = .fromByteUnits(std.math.ceilPowerOfTwoAssert(u32, mask_size)),
             }));
+            arg_addr.* = .{ .lea_frame = .{ .index = frame_index } };
             try cg.asmMemoryRegister(
                 .{ if (cg.hasFeature(.avx)) .v_dqa else ._dqa, .mov },
                 .{
-                    .base = .{ .frame = frame_index.* },
+                    .base = .{ .frame = frame_index },
                     .mod = .{ .rm = .{ .size = .fromSize(mask_size) } },
                 },
                 registerAlias(dst.tracking(cg).short.register_mask.reg, mask_size),
@@ -177633,8 +177716,9 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             const param_gpr_len: u31 =
                 @intCast(@min(param_gpr_regs.len - regs_frame_addr.info.reg_index, len));
 
-            frame_index.* = try cg.allocFrameIndex(.initType(arg_ty, zcu));
-            try cg.genSetMem(.{ .frame = frame_index.* }, 0, arg_ty, src_arg, opts);
+            const frame_index = try cg.allocFrameIndex(.initType(arg_ty, zcu));
+            arg_addr.* = .{ .lea_frame = .{ .index = frame_index } };
+            try cg.genSetMem(.{ .frame = frame_index }, 0, arg_ty, src_arg, opts);
 
             var frame_offset: i32 = regs_frame_addr.info.frame_off;
             var arg_offset = elem_size * param_gpr_len;
@@ -177645,7 +177729,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
                 .{ .frame = regs_frame_addr.frame_index },
                 frame_offset,
                 .usize,
-                .{ .lea_frame = .{ .index = frame_index.*, .off = arg_offset } },
+                arg_addr.offset(arg_offset),
                 opts,
             );
 
@@ -177690,7 +177774,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
         else => unreachable,
     }
 
-    for (call_info.args, arg_types, args, frame_indices) |dst_arg, arg_ty, src_arg, frame_index| switch (dst_arg) {
+    for (call_info.args, arg_types, args, arg_addrs) |dst_arg, arg_ty, src_arg, arg_addr| switch (dst_arg) {
         .none, .load_frame, .indirect_load_frame => {},
         .register => |dst_reg| switch (fn_info.cc) {
             else => try cg.genSetReg(registerAlias(
@@ -177727,12 +177811,11 @@ fn genCall(cg: *CodeGen, info: union(enum) {
             try src.die(cg);
             try dst.die(cg);
         },
-        .indirect => |dst_reg_off| try cg.genSetReg(dst_reg_off.reg, .usize, .{
-            .lea_frame = .{ .index = frame_index, .off = -dst_reg_off.off },
-        }, opts),
-        .indirect_mask => |dst_reg_mask| try cg.genSetReg(dst_reg_mask.reg, .usize, .{
-            .lea_frame = .{ .index = frame_index },
-        }, opts),
+        .indirect => |dst_reg_off| {
+            assert(dst_reg_off.off == 0);
+            try cg.genSetReg(dst_reg_off.reg, .usize, arg_addr, opts);
+        },
+        .indirect_mask => |dst_reg_mask| try cg.genSetReg(dst_reg_mask.reg, .usize, arg_addr, opts),
         .register_tee => |dst_regs| {
             try cg.genSetReg(dst_regs[0], arg_ty, src_arg, opts);
             for (dst_regs[1..]) |dst_reg| if (dst_reg != .none) try cg.genSetReg(dst_reg, arg_ty, .{
@@ -177797,7 +177880,7 @@ fn genCall(cg: *CodeGen, info: union(enum) {
                 try cg.genSetReg(
                     dst_reg,
                     .usize,
-                    .{ .lea_frame = .{ .index = frame_index, .off = arg_offset } },
+                    arg_addr.offset(arg_offset),
                     opts,
                 );
                 arg_offset += elem_size;
@@ -178278,6 +178361,15 @@ fn isErr(self: *CodeGen, maybe_inst: ?Air.Inst.Index, eu_ty: Type, eu_mcv: MCVal
             } },
             .{ .immediate = 0 },
         ),
+        .indirect_load_frame => {
+            const addr_reg = try self.copyToTmpRegister(.usize, eu_mcv.address());
+            const addr_lock = self.register_manager.lockRegAssumeUnused(addr_reg);
+            defer self.register_manager.unlockReg(addr_lock);
+            try self.asmMemoryImmediate(.{ ._, .cmp }, .{
+                .base = .{ .reg = addr_reg },
+                .mod = .{ .rm = .{ .size = self.memSize(.anyerror, .general_purpose), .disp = err_off } },
+            }, .u(0));
+        },
         else => return self.fail("TODO implement isErr for {f}", .{eu_mcv}),
     }
 
@@ -179679,7 +179771,7 @@ fn airAsm(self: *CodeGen, inst: Air.Inst.Index) !void {
                 .memory => |addr| if (std.math.cast(i32, @as(i64, @bitCast(addr)))) |_|
                     break :arg input_mcv,
                 .indirect, .load_frame => break :arg try self.asmMemoryOperand(input_mcv, named_regs),
-                .load_nav, .load_uav, .load_lazy_sym, .load_extern_func => {},
+                .indirect_load_frame, .load_nav, .load_uav, .load_lazy_sym, .load_extern_func => {},
                 else => {
                     const temp_mcv = try self.allocTempRegOrMem(ty, false);
                     try self.genCopy(ty, temp_mcv, input_mcv, .{});
@@ -180946,7 +181038,7 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
                     }
                     return;
                 },
-                .load_nav, .load_uav, .load_lazy_sym, .load_extern_func => {
+                .indirect_load_frame, .load_nav, .load_uav, .load_lazy_sym, .load_extern_func => {
                     // Not one of `dst_regs` from the allocator: they can belong to an instruction already,
                     // see `airBr`, and it would be spilled here before it has its value.
                     const src_addr_reg = switch (dst_regs[0].class()) {
@@ -180984,6 +181076,7 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
                         .undef => if (opts.safety and part_i > 0) .{ .register = dst_regs[0] } else .undef,
                         dst_tag => |src_regs| .{ .register = src_regs[part_i] },
                         .memory, .indirect, .load_frame => src_mcv.address().offset(part_disp).deref(),
+                        .indirect_load_frame,
                         .load_nav,
                         .load_uav,
                         .load_lazy_sym,
@@ -181060,7 +181153,6 @@ fn genSetReg(
         .none,
         .unreach,
         .dead,
-        .indirect_load_frame,
         .indirect_mask,
         .register_tee,
         .elementwise_gpr,
@@ -181680,7 +181772,7 @@ fn genSetReg(
             if (src_reg_mask.info.inverted) try cg.asmRegister(.{ ._, .not }, registerAlias(bits_reg, abi_size));
             try cg.genSetReg(dst_reg, ty, .{ .register = bits_reg }, .{});
         },
-        .memory, .load_nav, .load_uav, .load_lazy_sym, .load_extern_func => {
+        .memory, .indirect_load_frame, .load_nav, .load_uav, .load_lazy_sym, .load_extern_func => {
             const dst_rc = dst_reg.class();
             switch (src_mcv) {
                 .memory => |addr| if (std.math.cast(i32, @as(i64, @bitCast(addr)))) |small_addr|
@@ -181739,6 +181831,7 @@ fn genSetReg(
                     .segment, .mmx, .ip, .cr, .dr => unreachable,
                     .x87, .sse => {},
                 },
+                .indirect_load_frame => {},
                 else => unreachable,
             }
 
@@ -181851,7 +181944,6 @@ fn genSetMem(
         .none,
         .unreach,
         .dead,
-        .indirect_load_frame,
         .indirect_mask,
         .register_tee,
         .elementwise_gpr,
@@ -182087,6 +182179,7 @@ fn genSetMem(
         },
         .memory,
         .indirect,
+        .indirect_load_frame,
         .load_frame,
         .lea_frame,
         .load_nav,
@@ -185322,14 +185415,23 @@ fn resolveCallingConventionValues(
                             continue;
                         },
                     };
-                    const param_align = param_ty.abiAlignment(zcu);
+                    // The caller passes the address of memory that nothing writes until the call returns.
+                    const by_pointer = param_size > 16;
+                    if (by_pointer and param_gpr.len >= 1) {
+                        arg.* = .{ .indirect = .{ .reg = param_gpr[0] } };
+                        param_gpr = param_gpr[1..];
+                        continue;
+                    }
+                    const stack_ty: Type = if (by_pointer) .usize else param_ty;
+                    const param_align = stack_ty.abiAlignment(zcu);
                     result.stack_byte_count = @intCast(param_align.forward(result.stack_byte_count));
                     result.stack_align = result.stack_align.max(param_align);
-                    arg.* = .{ .load_frame = .{
+                    const frame_addr: bits.FrameAddr = .{
                         .index = stack_frame_base,
                         .off = result.stack_byte_count,
-                    } };
-                    result.stack_byte_count += param_size;
+                    };
+                    arg.* = if (by_pointer) .{ .indirect_load_frame = frame_addr } else .{ .load_frame = frame_addr };
+                    result.stack_byte_count += @intCast(stack_ty.abiSize(zcu));
                 },
                 .fully_comptime => unreachable,
             };
@@ -186014,6 +186116,19 @@ const Temp = struct {
                 assert(limb_index == 0);
                 new_temp_index.tracking(cg).* = .init(.{ .lea_frame = frame_addr });
             },
+            .indirect_load_frame => |frame_addr| {
+                const new_reg =
+                    try cg.register_manager.allocReg(new_temp_index.toIndex(), abi.RegisterClass.gp);
+                new_temp_index.tracking(cg).* = .init(.{ .register = new_reg });
+                try cg.genSetReg(new_reg, .usize, .{ .load_frame = frame_addr }, .{});
+                try cg.asmRegisterMemory(.{ ._, .mov }, new_reg.to64(), .{
+                    .base = .{ .reg = new_reg.to64() },
+                    .mod = .{ .rm = .{
+                        .size = .qword,
+                        .disp = @as(u31, limb_index) * 8,
+                    } },
+                });
+            },
             .load_nav => |nav| {
                 const new_reg =
                     try cg.register_manager.allocReg(new_temp_index.toIndex(), abi.RegisterClass.gp);
@@ -186660,7 +186775,7 @@ const Temp = struct {
                     );
                 },
                 .lea_frame, .lea_nav, .lea_uav, .lea_lazy_sym => continue :val_to_gpr,
-                .memory, .indirect, .load_frame, .load_nav, .load_uav, .load_lazy_sym => {
+                .memory, .indirect, .indirect_load_frame, .load_frame, .load_nav, .load_uav, .load_lazy_sym => {
                     var val_ptr = try cg.tempInit(.usize, val_mcv.address());
                     try ptr.memcpy(&val_ptr, val_ty.abiSize(zcu), val_ty, cg);
                     try val_ptr.die(cg);
@@ -186727,10 +186842,20 @@ const Temp = struct {
                 else => unreachable,
             },
             .memory, .indirect, .load_frame, .load_nav, .load_uav, .load_lazy_sym => {
+                const val_size = val_ty.abiSize(cg.pt.zcu);
+                const src_addr = src.tracking(cg).short.address().offset(opts.disp);
+                // The register of an address stays with `src`. A pointer that takes it would first spill all of `src`.
+                if (val_size > 0 and cg.useConstMemcpyForSize(val_size) and
+                    try cg.genConstMemcpy(val_mcv.address(), src_addr, val_size, val_ty)) return;
                 var val_ptr = try cg.tempInit(.usize, val_mcv.address());
-                var src_ptr =
-                    try cg.tempInit(.usize, src.tracking(cg).short.address().offset(opts.disp));
-                try val_ptr.memcpy(&src_ptr, val_ty.abiSize(cg.pt.zcu), val_ty, cg);
+                var src_ptr = if (src_addr.getReg()) |src_reg| src_ptr: {
+                    const src_lock = cg.register_manager.lockReg(src_reg);
+                    defer if (src_lock) |lock| cg.register_manager.unlockReg(lock);
+                    const src_ptr = try cg.tempAllocReg(.usize, abi.RegisterClass.gp);
+                    try cg.genSetReg(src_ptr.tracking(cg).short.register, .usize, src_addr, .{});
+                    break :src_ptr src_ptr;
+                } else try cg.tempInit(.usize, src_addr);
+                try val_ptr.memcpy(&src_ptr, val_size, val_ty, cg);
                 try val_ptr.die(cg);
                 try src_ptr.die(cg);
             },
@@ -186830,7 +186955,7 @@ const Temp = struct {
                     );
                 },
                 .lea_frame, .lea_nav, .lea_uav, .lea_lazy_sym => continue :val_to_gpr,
-                .memory, .indirect, .load_frame, .load_nav, .load_uav, .load_lazy_sym => {
+                .memory, .indirect, .indirect_load_frame, .load_frame, .load_nav, .load_uav, .load_lazy_sym => {
                     var dst_ptr =
                         try cg.tempInit(.usize, dst.tracking(cg).short.address().offset(opts.disp));
                     var val_ptr = try cg.tempInit(.usize, val_mcv.address());
@@ -192967,7 +193092,6 @@ const Temp = struct {
                         .none,
                         .unreach,
                         .dead,
-                        .indirect_load_frame,
                         .indirect_mask,
                         .register_tee,
                         .elementwise_gpr,
@@ -192978,7 +193102,7 @@ const Temp = struct {
                         .reserved_frame,
                         .air_ref,
                         => unreachable,
-                        .undef, .immediate, .lea_frame => temp_mcv,
+                        .undef, .immediate, .lea_frame, .indirect_load_frame => temp_mcv,
                         .eflags,
                         .register,
                         .register_pair,
@@ -193008,7 +193132,14 @@ const Temp = struct {
                     tracking_log.debug("{f} => {f} (birth)", .{ inst, result });
                     cg.inst_tracking.putAssumeCapacityNoClobber(inst, .init(result));
                 },
-                .temp => |temp_index| {
+                .temp => |temp_index| if (temp_index.tracking(cg).short == .indirect) {
+                    // The address of a value is only for the time of one instruction.
+                    const result = try cg.allocRegOrMem(inst, true);
+                    try cg.genCopy(cg.typeOfIndex(inst), result, temp_index.tracking(cg).short, .{});
+                    tracking_log.debug("{f} => {f} (birth)", .{ inst, result });
+                    cg.inst_tracking.putAssumeCapacityNoClobber(inst, .init(result));
+                    try temp.die(cg);
+                } else {
                     const temp_tracking = temp_index.tracking(cg);
                     tracking_log.debug("{f} => {f} (birth)", .{ inst, temp_tracking.short });
                     cg.inst_tracking.putAssumeCapacityNoClobber(inst, .init(temp_tracking.short));

@@ -1,0 +1,161 @@
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const State = @import("state.zig").State;
+const callee = @import("callee.zig");
+const caller = @import("caller.zig");
+
+pub fn main() !void {
+    var s: State = .init(5);
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.File.stdout().writer(io, &buffer);
+    const direct = caller.direct(&s);
+    const pointer = caller.throughPointer(&s, &callee.sum);
+    s = callee.next(s, &s);
+    try writer.interface.print("{} {} {} {}\n", .{ direct, pointer, s.sum(), @sizeOf(State) });
+    try writer.interface.flush();
+}
+#}
+#write state.zig {
+pub const State = struct {
+    values: [2]u64,
+    pub fn init(x: u64) State {
+        var s: State = undefined;
+        for (&s.values, 0..) |*v, i| v.* = x + i;
+        return s;
+    }
+    pub fn sum(s: State) u64 {
+        var result: u64 = 0;
+        for (s.values) |v| result += v;
+        return result;
+    }
+};
+#}
+#write callee.zig {
+const State = @import("state.zig").State;
+pub noinline fn sum(a: State, target: *State, b: State) u64 {
+    target.values[0] = 100;
+    return a.sum() + b.values[1];
+}
+pub noinline fn next(s: State, target: *State) State {
+    target.values[1] = 100;
+    var result = s;
+    result.values[0] += s.values[1];
+    return result;
+}
+#}
+#write caller.zig {
+const State = @import("state.zig").State;
+const callee = @import("callee.zig");
+pub noinline fn direct(s: *State) u64 {
+    defer s.* = .init(5);
+    return callee.sum(s.*, s, s.*);
+}
+pub noinline fn throughPointer(s: *State, f: *const fn (State, *State, State) u64) u64 {
+    defer s.* = .init(5);
+    return f(s.*, s, s.*);
+}
+#}
+#update {
+16 bytes, not behind a pointer#}
+#check stdout {
+17 17 17 16
+#}
+
+#write state.zig {
+pub const State = struct {
+    values: [3]u64,
+    pub fn init(x: u64) State {
+        var s: State = undefined;
+        for (&s.values, 0..) |*v, i| v.* = x + i;
+        return s;
+    }
+    pub fn sum(s: State) u64 {
+        var result: u64 = 0;
+        for (s.values) |v| result += v;
+        return result;
+    }
+};
+#}
+#update {
+24 bytes#}
+#check stdout {
+24 24 24 24
+#}
+
+#write callee.zig {
+const State = @import("state.zig").State;
+pub noinline fn sum(a: State, target: *State, b: State) u64 {
+    target.* = .init(1000);
+    return a.sum() + b.values[1] + 1;
+}
+pub noinline fn next(s: State, target: *State) State {
+    target.* = .init(1000);
+    var result = s;
+    result.values[0] += s.values[1] + 1;
+    return result;
+}
+#}
+#update {
+only the functions that are called change#}
+#check stdout {
+25 25 25 24
+#}
+
+#write caller.zig {
+const State = @import("state.zig").State;
+const callee = @import("callee.zig");
+pub noinline fn direct(s: *State) u64 {
+    defer s.* = .init(5);
+    const copy = s.*;
+    return callee.sum(copy, s, .init(9)) + copy.values[0];
+}
+pub noinline fn throughPointer(s: *State, f: *const fn (State, *State, State) u64) u64 {
+    defer s.* = .init(5);
+    const copy = s.*;
+    return f(copy, s, .init(9)) + copy.values[0];
+}
+#}
+#update {
+only the functions that call change#}
+#check stdout {
+34 34 25 24
+#}
+
+#write callee.zig {
+const State = @import("state.zig").State;
+pub noinline fn sum(a: State, target: *State, b: State) u64 {
+    target.values[0] = 100;
+    return a.sum() + b.values[1];
+}
+pub noinline fn next(s: State, target: *State) State {
+    target.values[1] = 100;
+    var result = s;
+    result.values[0] += s.values[1];
+    return result;
+}
+#}
+#write state.zig {
+pub const State = struct {
+    values: [2]u64,
+    pub fn init(x: u64) State {
+        var s: State = undefined;
+        for (&s.values, 0..) |*v, i| v.* = x + i;
+        return s;
+    }
+    pub fn sum(s: State) u64 {
+        var result: u64 = 0;
+        for (s.values) |v| result += v;
+        return result;
+    }
+};
+#}
+#update {
+16 bytes again#}
+#check stdout {
+26 26 17 16
+#}

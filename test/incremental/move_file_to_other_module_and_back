@@ -1,0 +1,141 @@
+#exe {
+--dep module --dep inner -Mroot=main.zig
+-Mmodule=module/module.zig
+-Minner=module/sub/inner.zig
+#}
+
+#write main.zig {
+const std = @import("std");
+
+/// Prints the file and the line of the caller. The path starts at the folder of this file.
+pub noinline fn where() !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const gpa = std.heap.page_allocator;
+    var self_info: std.debug.SelfInfo = .init;
+    var symbols: std.ArrayList(std.debug.Symbol) = .empty;
+    try self_info.getSymbols(io, gpa, gpa, @returnAddress() - 1, false, &symbols);
+    const location = symbols.items[0].source_location orelse return error.NoLine;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    const path = location.file_name[(std.mem.find(u8, location.file_name, "module/") orelse 0)..];
+    try w.interface.print("{s}:{d}\n", .{ path, location.line });
+}
+
+pub fn main() !void {
+    openable();
+    try @import("module").file.call(&where);
+}
+
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+#}
+#write module/module.zig {
+pub const file = @import("sub/file.zig");
+pub const other = @import("sub/other.zig");
+#}
+#write module/sub/inner.zig {
+pub const file = @import("file.zig");
+#}
+#write module/sub/file.zig {
+pub noinline fn call(callback: *const fn () anyerror!void) !void {
+    try callback();
+}
+#}
+#write module/sub/other.zig {
+pub noinline fn call(callback: *const fn () anyerror!void) !void {
+    try callback();
+}
+#}
+#update
+#check stdout {
+module/sub/file.zig:2
+#}
+
+#write main.zig {
+const std = @import("std");
+
+/// Prints the file and the line of the caller. The path starts at the folder of this file.
+pub noinline fn where() !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const gpa = std.heap.page_allocator;
+    var self_info: std.debug.SelfInfo = .init;
+    var symbols: std.ArrayList(std.debug.Symbol) = .empty;
+    try self_info.getSymbols(io, gpa, gpa, @returnAddress() - 1, false, &symbols);
+    const location = symbols.items[0].source_location orelse return error.NoLine;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    const path = location.file_name[(std.mem.find(u8, location.file_name, "module/") orelse 0)..];
+    try w.interface.print("{s}:{d}\n", .{ path, location.line });
+}
+
+pub fn main() !void {
+    openable();
+    try @import("module").other.call(&where);
+}
+
+comptime {
+    _ = @import("inner").file;
+}
+
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+#}
+#write module/module.zig {
+pub const other = @import("sub/other.zig");
+#}
+#update {
+move the file to another module, and use another file
+#}
+#check stdout {
+module/sub/other.zig:2
+#}
+
+#write main.zig {
+const std = @import("std");
+
+/// Prints the file and the line of the caller. The path starts at the folder of this file.
+pub noinline fn where() !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const gpa = std.heap.page_allocator;
+    var self_info: std.debug.SelfInfo = .init;
+    var symbols: std.ArrayList(std.debug.Symbol) = .empty;
+    try self_info.getSymbols(io, gpa, gpa, @returnAddress() - 1, false, &symbols);
+    const location = symbols.items[0].source_location orelse return error.NoLine;
+    var w = std.Io.File.stdout().writerStreaming(io, &.{});
+    const path = location.file_name[(std.mem.find(u8, location.file_name, "module/") orelse 0)..];
+    try w.interface.print("{s}:{d}\n", .{ path, location.line });
+}
+
+pub fn main() !void {
+    openable();
+    try @import("module").file.call(&where);
+}
+
+/// The test runner executes a file descriptor, whose name is no use for finding the debug info (31 is AT_EXECFN).
+fn openable() void {
+    const linux = std.os.linux;
+    const name: [*:0]const u8 = @ptrFromInt(linux.getauxval(31));
+    if (!std.mem.startsWith(u8, std.mem.span(name), "/dev/fd/")) return;
+    const none = [_:null]?[*:0]const u8{};
+    _ = linux.execve("/proc/self/exe", &none, &none);
+}
+#}
+#write module/module.zig {
+pub const file = @import("sub/file.zig");
+#}
+#update {
+move the file back
+#}
+#check stdout {
+module/sub/file.zig:2
+#}

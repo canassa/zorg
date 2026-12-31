@@ -827,6 +827,10 @@ fn handleCommand(
             error.ReadFailed => return error.ContentsReadFailed,
         },
         .write => {
+            if (std.fs.path.dirname(arg.?)) |dir_path| update.src_dir.createDirPath(runner.io, dir_path) catch |err| switch (err) {
+                error.Canceled => |e| return e,
+                else => |e| return update.manifest_sr.fail(arg.?, "unable to create directory: {t}", .{e}),
+            };
             const file = update.src_dir.createFile(runner.io, arg.?, .{}) catch |err| switch (err) {
                 error.Canceled => |e| return e,
                 else => |e| return update.manifest_sr.fail(arg.?, "unable to create file: {t}", .{e}),

@@ -32,7 +32,9 @@ pub const AddressSize = enum(u8) { @"32" = 4, @"64" = 8, _ };
 pub const Unit = struct {
     alive: bool,
     dirs: std.array_hash_map.Auto(Unit.Index, void),
-    files: std.array_hash_map.Auto(Zcu.File.Index, void),
+    /// The value is the directory of the file in the header of the line table. It is `null` if the header
+    /// has no right one, because the file is in a module now which the unit does not know.
+    files: std.array_hash_map.Auto(Zcu.File.Index, ?DirIndex),
     frame_ni: link.MappedFile.Node.Index.Optional,
     cie_ni: link.MappedFile.Node.Index.Optional,
     debug_info_ni: link.MappedFile.Node.Index.Optional,
@@ -91,9 +93,13 @@ pub const Unit = struct {
         try unit.dirs.ensureUnusedCapacity(gpa, 1);
         try unit.files.ensureUnusedCapacity(gpa, 1);
         const dir_gop = unit.dirs.getOrPutAssumeCapacity(ui);
+        const di: DirIndex = @fromBackingInt(@intCast(dir_gop.index));
         const file_gop = unit.files.getOrPutAssumeCapacity(zfi);
-        if (!dir_gop.found_existing or !file_gop.found_existing) unit.debug_line_header_changed = true;
-        return .{ @fromBackingInt(@intCast(dir_gop.index)), @fromBackingInt(@intCast(file_gop.index)) };
+        if (!file_gop.found_existing or file_gop.value_ptr.* != di) {
+            file_gop.value_ptr.* = di;
+            unit.debug_line_header_changed = true;
+        }
+        return .{ di, @fromBackingInt(@intCast(file_gop.index)) };
     }
 
     pub fn cleanDebugLineHeaderChanged(unit: *Unit) bool {
@@ -2307,11 +2313,10 @@ pub fn genDebugLineHeader(
         const zfi = unit.files.keys()[@min(entry_index, file_count - 1)];
         const zf = zcu.fileByIndex(zfi);
         try dwarf.strp(&dwarf.debug_line_str, dlh_nw, zf.sub_file_path);
-        // A file that is gone or that moved to another module stays in the list, but nothing refers to it.
-        const di: usize = if (zcu.alive_files.contains(zfi))
-            unit.dirs.getIndex(dwarf.getUnit(zf.mod.?)) orelse 0
-        else
-            0;
+        // A file that moved to another module stays in the list, but nothing refers to it until it is back.
+        const known_di = unit.dirs.getIndex(dwarf.getUnit(zf.mod.?));
+        unit.files.getPtr(zfi).?.* = if (known_di) |di| @fromBackingInt(@intCast(di)) else null;
+        const di = known_di orelse 0;
         switch (directory_index_form) {
             else => unreachable,
             .data1 => try dlh_w.writeByte(@intCast(di)),

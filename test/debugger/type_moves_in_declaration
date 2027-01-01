@@ -1,0 +1,85 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+-Mroot=main.zig
+#}
+#write main.zig {
+pub fn main() void {
+    const o = @import("o.zig");
+    o.call(.{ .a = 5 }, .{ .a = 7 });
+}
+#}
+#write o.zig {
+pub const S = struct { a: u32 };
+pub const R = @Struct(.auto, null, &.{"a"}, &.{u32}, &@splat(.{}));
+pub noinline fn call(s: S, r: R) void {
+    _ = .{ &s, &r };
+}
+#}
+#update
+#check gdb {
+(gdb) break o.call
+#...
+(gdb) run
+#...
+(gdb) print s
+$1 = {a = 5}
+(gdb) print r
+$2 = {a = 7}
+(gdb) ptype s
+type = struct S {
+    u32 a;
+}
+#}
+
+#write o.zig {
+const Value = struct { type: type, n: u32 };
+pub const S: Value = .{ .type = struct { a: u8 }, .n = 3 };
+pub const R = .{ @Struct(.auto, null, &.{"a"}, &.{u32}, &@splat(.{})), 3 };
+pub noinline fn call(s: S.type, r: R[0]) void {
+    _ = .{ &s, &r };
+}
+#}
+#update {
+the declarations are not the types any more#}
+#check gdb {
+(gdb) break o.call
+#...
+(gdb) run
+#...
+(gdb) print s
+$1 = {a = 5 '\005'}
+(gdb) print r
+$2 = {a = 7}
+(gdb) ptype s
+type = struct S__struct_#...
+    u8 a;
+}
+#}
+
+#write o.zig {
+pub const S = struct { a: u32 };
+pub const R = @Struct(.auto, null, &.{"a"}, &.{u32}, &@splat(.{}));
+pub noinline fn call(s: S, r: R) void {
+    _ = .{ &s, &r };
+}
+#}
+#update {
+they are the types again#}
+#check gdb {
+(gdb) break o.call
+#...
+(gdb) run
+#...
+(gdb) print s
+$1 = {a = 5}
+(gdb) print r
+$2 = {a = 7}
+(gdb) ptype s
+type = struct S {
+    u32 a;
+}
+#}

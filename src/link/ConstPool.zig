@@ -23,6 +23,9 @@ container_deps: std.array_hash_map.Auto(InternPool.Index, ContainerDepEntry.Inde
 container_dep_entries: std.ArrayList(ContainerDepEntry),
 /// Updated in this incremental update, or in an earlier one that failed. See `flushContainerTypes`.
 changed_containers: std.array_hash_map.Auto(InternPool.Index, void),
+/// Functions and types from `markChanged`, also those of files that were not alive since then. See
+/// `flushContainerTypes`.
+changed_decls: std.array_hash_map.Auto(Index, void),
 
 pub const empty: ConstPool = .{
     .values = .empty,
@@ -31,6 +34,7 @@ pub const empty: ConstPool = .{
     .container_deps = .empty,
     .container_dep_entries = .empty,
     .changed_containers = .empty,
+    .changed_decls = .empty,
 };
 
 pub fn deinit(pool: *ConstPool, gpa: Allocator) void {
@@ -40,6 +44,7 @@ pub fn deinit(pool: *ConstPool, gpa: Allocator) void {
     pool.container_deps.deinit(gpa);
     pool.container_dep_entries.deinit(gpa);
     pool.changed_containers.deinit(gpa);
+    pool.changed_decls.deinit(gpa);
 }
 
 pub const Index = enum(u32) {
@@ -175,12 +180,12 @@ pub fn updateContainerType(
     }
 }
 
-/// Emits the information for constants whose types have changed in an incremental update. Call this
-/// after all types were analyzed.
+/// Emits the information for constants whose types or declarations have changed in an incremental
+/// update. Call this after all types were analyzed.
 pub fn flushContainerTypes(pool: *ConstPool, pt: Zcu.PerThread, user: User) link.Error!void {
-    if (pool.changed_containers.count() == 0) return;
+    if (pool.changed_containers.count() + pool.changed_decls.count() == 0) return;
     const gpa = pt.zcu.comp.gpa;
-    var outdated: std.array_hash_map.Auto(Index, void) = .empty;
+    var outdated = try pool.changed_decls.clone(gpa);
     defer outdated.deinit(gpa);
     for (pool.changed_containers.keys()) |container_ty| {
         var opt_dep = pool.container_deps.get(container_ty);
@@ -188,9 +193,103 @@ pub fn flushContainerTypes(pool: *ConstPool, pt: Zcu.PerThread, user: User) link
             try outdated.put(gpa, dep.ptr(pool).depender, {});
         }
     }
-    for (outdated.keys()) |index| try pool.update(pt, user, index);
+    var waiting: std.array_hash_map.Auto(Index, void) = .empty;
+    defer waiting.deinit(gpa);
+    for (outdated.keys()) |index| {
+        const val = index.val(pool);
+        const state: DeclState = switch (user) {
+            .elf2 => .init(pt.zcu, val),
+            // `Dwarf.zig` has the same problem, but there, more changes of an entry can break other ones.
+            .elf, .macho => .current,
+            .c, .llvm => .current, // one place for each constant
+        };
+        switch (state) {
+            .current => try pool.update(pt, user, index),
+            .lost => try user.updateConstIncomplete(pt, index, val),
+            .replaced => {},
+            .file_not_alive => try waiting.put(gpa, index, {}),
+        }
+    }
     try pool.flushPending(pt, user);
     pool.changed_containers.clearRetainingCapacity();
+    std.mem.swap(@TypeOf(waiting), &pool.changed_decls, &waiting);
+}
+
+/// Functions and named types have their information in the place of their declaration. What changed in an
+/// update that failed can be different or gone in the one that writes it.
+const DeclState = enum {
+    current,
+    /// The source does not have the type any more, but nothing else uses its place.
+    lost,
+    /// The place has other information now, or the information there stays right.
+    replaced,
+    /// If the file becomes alive again, it can be as it is now. Then nothing in it is analyzed again.
+    file_not_alive,
+
+    fn init(zcu: *const Zcu, val: InternPool.Index) DeclState {
+        const ip = &zcu.intern_pool;
+        switch (ip.indexToKey(val)) {
+            .func => |func| {
+                // The source has the parameters of the generic function.
+                const decl_func = switch (func.generic_owner) {
+                    .none => val,
+                    else => |generic_owner| generic_owner,
+                };
+                const nav_index = zcu.funcInfo(decl_func).owner_nav;
+                const nav = ip.getNav(nav_index);
+                const inst = nav.srcInst(ip);
+                if (!zcu.alive_files.contains(inst.resolveFile(ip))) return .file_not_alive;
+                if (inst.resolve(ip) == null or func.zir_body_inst.resolve(ip) == null) return .replaced;
+                const resolved = nav.resolved orelse return .replaced;
+                if (resolved.value != decl_func) return .replaced;
+                // If the analysis failed, the value is from before, and the source has something else.
+                const unit: InternPool.AnalUnit = .wrap(.{ .nav_val = nav_index });
+                if (zcu.failed_analysis.contains(unit) or zcu.transitive_failed_analysis.contains(unit))
+                    return .replaced;
+                return .current;
+            },
+            .struct_type, .union_type, .enum_type, .opaque_type => {
+                const inst = Type.fromInterned(val).typeDeclInstAllowGeneratedTag(zcu).?;
+                if (!zcu.alive_files.contains(inst.resolveFile(ip))) return .file_not_alive;
+                if (isReplaced(ip, val)) return .replaced;
+                return if (inst.resolve(ip) == null) .lost else .current;
+            },
+            else => return .current,
+        }
+    }
+
+    /// If a type changes, for example the number of its fields, it becomes a new type, which is named after
+    /// the same declaration.
+    fn isReplaced(ip: *const InternPool, ty: InternPool.Index) bool {
+        const name_nav = switch (ip.indexToKey(ty)) {
+            .struct_type => ip.loadStructType(ty).name_nav,
+            .union_type => ip.loadUnionType(ty).name_nav,
+            .enum_type => ip.loadEnumType(ty).name_nav,
+            .opaque_type => ip.loadOpaqueType(ty).name_nav,
+            else => unreachable,
+        }.unwrap() orelse return false;
+        const resolved = ip.getNav(name_nav).resolved orelse return false;
+        if (resolved.value == .none or declaredType(ip, resolved.value) == ty) return false;
+        return switch (ip.indexToKey(resolved.value)) {
+            .func => |func| func.owner_nav != name_nav, // a function has its own place
+            else => true,
+        };
+    }
+};
+
+/// Returns what `const T = ...` declares if its value is `val`, without the optionals and error unions around
+/// it: `const T: ?type = struct {}` also names the struct.
+pub fn declaredType(ip: *const InternPool, val: InternPool.Index) InternPool.Index {
+    var inner = val;
+    while (inner != .none) inner = switch (ip.indexToKey(inner)) {
+        .opt => |opt| opt.val,
+        .error_union => |error_union| switch (error_union.val) {
+            .err_name => .none,
+            .payload => |payload| payload,
+        },
+        else => return inner,
+    };
+    return .none;
 }
 
 /// After this is called, there may be a constant for which debug information (complete or not) has
@@ -211,6 +310,14 @@ pub fn get(pool: *ConstPool, pt: Zcu.PerThread, user: User, val: InternPool.Inde
         try user.addConst(pt, index, val);
     }
     return index;
+}
+/// Emits the information of a function or a type again in `flushContainerTypes`, if the pool has it. Call this
+/// when the declaration that it belongs to was analyzed: its information is in the place of the declaration,
+/// so it may be out of date, or that of something else which the declaration had in an earlier update.
+pub fn markChanged(pool: *ConstPool, pt: Zcu.PerThread, val: InternPool.Index) Allocator.Error!void {
+    if (pt.zcu.generation == 0) return;
+    const index = pool.getIfExists(val) orelse return;
+    try pool.changed_decls.put(pt.zcu.comp.gpa, index, {});
 }
 pub fn getIfExists(pool: *ConstPool, val: InternPool.Index) ?ConstPool.Index {
     return @fromBackingInt(@intCast(pool.values.getIndex(val) orelse return null));

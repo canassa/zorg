@@ -10807,10 +10807,8 @@ fn updateConstInner(
                     // have for it remains right.
                     if (func.zir_body_inst.resolve(&pt.zcu.intern_pool) == null) return;
                     const fi = try elf.dwarf.getFunc(func.owner_nav);
-                    switch (fi.get(&elf.dwarf).state) {
-                        .unresolved => {},
-                        .resolved => return,
-                    }
+                    if (fi.get(&elf.dwarf).code == val) return; // `updateFunc` writes it
+                    try elf.dwarf.removeFuncCode(fi);
                 },
             }
             {
@@ -10972,7 +10970,7 @@ fn updateFuncInner(
 
             const debug = &debug_output_buf;
             debug.init(pt, dwarf_fi);
-            dwarf_func.state = .resolved;
+            dwarf_func.code = func_index;
 
             const debug_info_ni = dwarf_func.debug_info_ni.unwrap().?;
             try debug_info_ni.moved(gpa, &elf.mf);

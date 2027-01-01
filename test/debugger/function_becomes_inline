@@ -1,0 +1,126 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+var total: u32 = 0;
+noinline fn add(x: u32) u32 {
+    total += x;
+    return total;
+}
+pub fn main() void {
+    _ = add(5);
+}
+#}
+#update
+#check gdb {
+(gdb) break main.zig:3
+Breakpoint 1 at 0x#...: file main.zig, line 3.
+(gdb) run
+#...
+(gdb) backtrace
+#0  main.add (x=5) at main.zig:3
+#1  0x#... in main.main () at main.zig:7
+(gdb) info args
+x = 5
+#}
+
+#write main.zig {
+var total: u32 = 0;
+inline fn add(x: u32) u32 {
+    total += x;
+    return total;
+}
+pub fn main() void {
+    _ = add(5);
+}
+#}
+#update
+#check gdb {
+(gdb) break main.zig:3
+Breakpoint 1 at 0x#...: file main.zig, line 3.
+(gdb) run
+#...
+(gdb) backtrace
+#0  add (x=<optimized out>#...) at main.zig:3
+#1  main.main () at main.zig:7
+(gdb) info args
+x = <optimized out>
+#}
+
+#write main.zig {
+var total: u32 = 0;
+inline fn add(y: u32) u32 {
+    total += y;
+    return total;
+}
+pub fn main() void {
+    _ = add(5);
+}
+#}
+#update {
+rename the parameter#}
+#check gdb {
+(gdb) break main.zig:3
+Breakpoint 1 at 0x#...: file main.zig, line 3.
+(gdb) run
+#...
+(gdb) backtrace
+#0  add (y=<optimized out>#...) at main.zig:3
+#1  main.main () at main.zig:7
+(gdb) info args
+y = <optimized out>
+#}
+
+#write main.zig {
+var total: u32 = 0;
+noinline fn add(y: u32, z: u32) u32 {
+    total += y + z;
+    return total;
+}
+pub fn main() void {
+    _ = add(5, 6);
+}
+#}
+#update
+#check gdb {
+(gdb) break main.zig:3
+Breakpoint 1 at 0x#...: file main.zig, line 3.
+(gdb) run
+#...
+(gdb) backtrace
+#0  main.add (y=5, z=6) at main.zig:3
+#1  0x#... in main.main () at main.zig:7
+(gdb) info args
+y = 5
+z = 6
+#}
+
+#write main.zig {
+var total: u32 = 0;
+inline fn add(x: u32) u32 {
+    total += x;
+    return total;
+}
+pub fn main() void {
+    _ = add(7);
+}
+#}
+#update {
+back to a type that the function had before#}
+#check gdb {
+(gdb) break main.zig:3
+Breakpoint 1 at 0x#...: file main.zig, line 3.
+(gdb) run
+#...
+(gdb) backtrace
+#0  add (x=<optimized out>#...) at main.zig:3
+#1  main.main () at main.zig:7
+(gdb) info args
+x = <optimized out>
+#}

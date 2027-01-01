@@ -133,7 +133,9 @@ pub const Global = struct {
 };
 
 pub const Func = struct {
-    state: State,
+    /// The function whose code the debug information describes. If this is `.none`, it only describes the
+    /// signature, for example because the function is inline.
+    code: InternPool.Index,
     fde_ni: link.MappedFile.Node.Index.Optional,
     debug_info_ni: link.MappedFile.Node.Index.Optional,
     debug_line_ni: link.MappedFile.Node.Index.Optional,
@@ -146,8 +148,6 @@ pub const Func = struct {
     inline_origin_ni: link.MappedFile.Node.Index.Optional,
     /// Only populated for incremental compilation.
     line_refs: std.ArrayList(LineRefs.Ref),
-
-    pub const State = enum { unresolved, resolved };
 
     pub const Index = enum(u32) {
         _,
@@ -1717,7 +1717,7 @@ pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
     const gpa = comp.gpa;
     const func_gop = try dwarf.funcs.getOrPut(gpa, nav);
     if (!func_gop.found_existing) func_gop.value_ptr.* = .{
-        .state = .unresolved,
+        .code = .none,
         .fde_ni = .none,
         .debug_info_ni = .none,
         .debug_line_ni = .none,
@@ -1763,6 +1763,24 @@ pub fn getFunc(dwarf: *Dwarf, nav: InternPool.Nav.Index) link.Error!Func.Index {
 }
 pub fn getFuncIfExists(dwarf: *Dwarf, nav: InternPool.Nav.Index) ?Func.Index {
     return @fromBackingInt(@intCast(dwarf.funcs.getIndex(nav) orelse return null));
+}
+/// Call this before only the signature of a function is written again, for example because it is inline now.
+/// The code of an earlier update is still in the program, so this removes its line numbers.
+pub fn removeFuncCode(dwarf: *Dwarf, fi: Func.Index) link.Error!void {
+    const func = fi.get(dwarf);
+    func.code = .none;
+    func.line_refs.clearRetainingCapacity();
+    const debug_line_ni = func.debug_line_ni.unwrap() orelse return;
+    const gpa = dwarf.lf.comp.gpa;
+    var dl_nw: link.MappedFile.Node.Writer = undefined;
+    if (dwarf.lf.cast(.elf2)) |elf| {
+        debug_line_ni.writer(gpa, &elf.mf, &dl_nw);
+        elf.resetNodeRelocs(debug_line_ni);
+    } else unreachable;
+    defer dl_nw.deinit();
+    genDebugLinePadding(&dl_nw.interface, dl_nw.interface.unusedCapacityLen()) catch |err| switch (err) {
+        error.WriteFailed => return dwarf.reportWriteError(&dl_nw),
+    };
 }
 
 /// The abstract origin for calls of `func` that are inlined although the function also has code of its own, where cold
@@ -2648,47 +2666,56 @@ pub fn updateComptimeGlobal(
         .simple_value,
         .int,
         .err,
-        .error_union,
         .enum_literal,
         .enum_tag,
         .float,
         .ptr,
         .slice,
-        .opt,
         .aggregate,
         .un,
         .bitpack,
         => try dwarf.genComptimeGlobal(pt, global, &decl),
+        .opt, .error_union => {
+            try dwarf.genComptimeGlobal(pt, global, &decl);
+            // If there is a type in it that is named after the declaration, it has the same place, and comes last.
+            const declared = link.ConstPool.declaredType(ip, nav_val.toIntern());
+            if (declared != .none) try dwarf.const_pool.markChanged(pt, declared);
+        },
         .struct_type => {
             const loaded_struct = ip.loadStructType(nav_val.toIntern());
             if (loaded_struct.name_nav == global.toOptional()) {
-                _ = try dwarf.const_pool.get(pt, dwarf.constPoolUser(), nav_val.toIntern());
+                try dwarf.updateDeclaredConst(pt, nav_val);
             } else try dwarf.genComptimeGlobal(pt, global, &decl);
         },
         .enum_type => {
             const loaded_enum = ip.loadEnumType(nav_val.toIntern());
             if (loaded_enum.name_nav == global.toOptional()) {
-                _ = try dwarf.const_pool.get(pt, dwarf.constPoolUser(), nav_val.toIntern());
+                try dwarf.updateDeclaredConst(pt, nav_val);
             } else try dwarf.genComptimeGlobal(pt, global, &decl);
         },
         .union_type => {
             const loaded_union = ip.loadUnionType(nav_val.toIntern());
             if (loaded_union.name_nav == global.toOptional()) {
-                _ = try dwarf.const_pool.get(pt, dwarf.constPoolUser(), nav_val.toIntern());
+                try dwarf.updateDeclaredConst(pt, nav_val);
             } else try dwarf.genComptimeGlobal(pt, global, &decl);
         },
         .opaque_type => {
             const loaded_opaque = ip.loadOpaqueType(nav_val.toIntern());
             if (loaded_opaque.name_nav == global.toOptional()) {
-                _ = try dwarf.const_pool.get(pt, dwarf.constPoolUser(), nav_val.toIntern());
+                try dwarf.updateDeclaredConst(pt, nav_val);
             } else try dwarf.genComptimeGlobal(pt, global, &decl);
         },
         .@"extern" => unreachable,
         .func => |func| if (func.owner_nav == global) {
-            _ = try dwarf.const_pool.get(pt, dwarf.constPoolUser(), nav_val.toIntern());
+            try dwarf.updateDeclaredConst(pt, nav_val);
         } else try dwarf.genComptimeGlobal(pt, global, &decl),
         .memoized_call => unreachable, // not a value
     }
+}
+/// `val` is the value of a declaration that was analyzed, and has the same place.
+fn updateDeclaredConst(dwarf: *Dwarf, pt: Zcu.PerThread, val: Value) link.Error!void {
+    try dwarf.const_pool.markChanged(pt, val.toIntern());
+    _ = try dwarf.const_pool.get(pt, dwarf.constPoolUser(), val.toIntern());
 }
 fn genComptimeGlobal(
     dwarf: *Dwarf,
@@ -3700,10 +3727,7 @@ fn updateConstInner(
             try dwarf.refType(pt, di_nw, switch (ies: {
                 const fi = dwarf.getFuncIfExists(ip.indexToKey(func).func.owner_nav) orelse
                     break :ies .none;
-                break :ies switch (fi.get(dwarf).state) {
-                    .unresolved => .none,
-                    .resolved => ip.funcIesResolvedUnordered(func),
-                };
+                break :ies if (fi.get(dwarf).code == func) ip.funcIesResolvedUnordered(func) else .none;
             }) {
                 .none => .anyerror,
                 else => |ies| .fromInterned(ies),

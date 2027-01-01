@@ -1,0 +1,123 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+-Mroot=main.zig
+#}
+#write main.zig {
+pub fn main() void {
+    @import("types.zig").start();
+}
+#}
+#write types.zig {
+const B = struct { v: u32 = 2 };
+var x: struct { b: B } = .{ .b = .{} };
+const y = struct { b: B }{ .b = .{} };
+const P = ?struct { b: B };
+const Q = *const struct { b: B };
+const A = [2]struct { b: B };
+fn Wrap(comptime T: type) type {
+    return struct { w: T };
+}
+const W = Wrap(struct { b: B });
+const O: ?type = struct { b: B };
+const V: anyerror!type = struct { b: B };
+const D: ??type = union { b: B };
+const N = struct { b: B };
+var sum: u32 = 0;
+pub noinline fn call(p: P, q: Q, a: A, w: W, o: O.?, v: (V catch unreachable), d: D.?.?, n: N) void {
+    var copy = .{ x, y, p.?, q, a, w, o, v, d, n };
+    _ = &copy;
+    const g = copy[0];
+    const h = copy[1];
+    const r = copy[2];
+    sum += g.b.v + h.b.v + r.b.v;
+}
+pub fn start() void {
+    call(.{ .b = .{} }, &.{ .b = .{} }, .{ .{ .b = .{} }, .{ .b = .{} } }, .{ .w = .{ .b = .{} } }, .{ .b = .{} }, .{ .b = .{} }, .{ .b = .{} }, .{ .b = .{} });
+}
+#}
+#update
+#check gdb {
+(gdb) break types.zig:22
+#...
+(gdb) run
+#...
+(gdb) print g
+$1 = {b = {v = 2}}
+(gdb) print h
+$2 = {b = {v = 2}}
+(gdb) print r
+$3 = {b = {v = 2}}
+(gdb) print *q
+$4 = {b = {v = 2}}
+(gdb) print a
+$5 = {{b = {v = 2}}, {b = {v = 2}}}
+(gdb) print w
+$6 = {w = {b = {v = 2}}}
+(gdb) print o
+$7 = {b = {v = 2}}
+(gdb) print v
+$8 = {b = {v = 2}}
+(gdb) print d
+$9 = {b = {v = 2}}
+(gdb) print n
+$10 = {b = {v = 2}}
+#}
+#write types.zig {
+const B = struct { v: u32 = 2, u: u32 = 7 };
+var x: struct { b: B } = .{ .b = .{} };
+const y = struct { b: B }{ .b = .{} };
+const P = ?struct { b: B };
+const Q = *const struct { b: B };
+const A = [2]struct { b: B };
+fn Wrap(comptime T: type) type {
+    return struct { w: T };
+}
+const W = Wrap(struct { b: B });
+const O: ?type = struct { b: B };
+const V: anyerror!type = struct { b: B };
+const D: ??type = union { b: B };
+const N = struct { b: B };
+var sum: u32 = 0;
+pub noinline fn call(p: P, q: Q, a: A, w: W, o: O.?, v: (V catch unreachable), d: D.?.?, n: N) void {
+    var copy = .{ x, y, p.?, q, a, w, o, v, d, n };
+    _ = &copy;
+    const g = copy[0];
+    const h = copy[1];
+    const r = copy[2];
+    sum += g.b.v + h.b.v + r.b.v;
+}
+pub fn start() void {
+    call(.{ .b = .{} }, &.{ .b = .{} }, .{ .{ .b = .{} }, .{ .b = .{} } }, .{ .w = .{ .b = .{} } }, .{ .b = .{} }, .{ .b = .{} }, .{ .b = .{} }, .{ .b = .{} });
+}
+#}
+#update
+#check gdb {
+(gdb) break types.zig:22
+#...
+(gdb) run
+#...
+(gdb) print g
+$1 = {b = {v = 2, u = 7}}
+(gdb) print h
+$2 = {b = {v = 2, u = 7}}
+(gdb) print r
+$3 = {b = {v = 2, u = 7}}
+(gdb) print *q
+$4 = {b = {v = 2, u = 7}}
+(gdb) print a
+$5 = {{b = {v = 2, u = 7}}, {b = {v = 2, u = 7}}}
+(gdb) print w
+$6 = {w = {b = {v = 2, u = 7}}}
+(gdb) print o
+$7 = {b = {v = 2, u = 7}}
+(gdb) print v
+$8 = {b = {v = 2, u = 7}}
+(gdb) print d
+$9 = {b = {v = 2, u = 7}}
+(gdb) print n
+$10 = {b = {v = 2, u = 7}}
+#}

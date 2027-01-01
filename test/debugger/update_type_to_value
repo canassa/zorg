@@ -1,0 +1,64 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+-Mroot=main.zig
+#}
+#write types.zig {
+const Q = struct { a: u32 = 1 };
+pub const Constant = struct { q: Q = .{} };
+pub const ToFunction = struct { q: Q = .{} };
+pub noinline fn call(c: Constant, f: ToFunction) u32 {
+    return c.q.a + f.q.a;
+}
+#}
+#write main.zig {
+pub fn main() void {
+    const t = @import("types.zig");
+    _ = t.call(.{}, .{});
+}
+#}
+#update
+#check gdb {
+(gdb) break types.zig:5
+#...
+(gdb) run
+#...
+(gdb) print c
+$1 = {q = {a = 1}}
+(gdb) print f
+$2 = {q = {a = 1}}
+#}
+#write types.zig {
+const Q = struct { a: u32 = 1, b: u32 = 2 };
+pub const Constant: u32 = 5;
+pub noinline fn ToFunction(q: Q) u32 {
+    return q.a;
+}
+pub noinline fn call(c: u32) u32 {
+    return c + ToFunction(.{});
+}
+#}
+#write main.zig {
+pub fn main() void {
+    const t = @import("types.zig");
+    _ = t.call(t.Constant);
+}
+#}
+#update
+#check gdb {
+(gdb) break types.zig:4
+#...
+(gdb) run
+#...
+(gdb) print q
+$1 = {a = 1, b = 2}
+(gdb) print 'types.Constant'
+$2 = 5
+(gdb) info types ToFunction
+All types matching regular expression "ToFunction":
+(gdb) print q.b
+$3 = 2
+#}

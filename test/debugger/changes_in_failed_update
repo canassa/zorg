@@ -1,0 +1,179 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write f.zig {
+var total: u32 = 0;
+pub const x: u32 = 1;
+pub const S = struct { a: u32, v: u32 };
+pub const R = @Struct(.auto, null, &.{"a"}, &.{u32}, &@splat(.{}));
+pub inline fn add(a: u32, b: u32) void {
+    total += a + b;
+}
+pub inline fn generic(comptime T: type, a: T, b: T) void {
+    total += a + b;
+}
+pub inline fn field(s: S, a: u32) void {
+    total += s.v + a;
+}
+#}
+#write main.zig {
+pub fn main() void {
+    const f = @import("f.zig");
+    f.add(5, 6);
+    f.generic(u32, 5, 6);
+    f.field(.{ .a = 5, .v = 6 }, 7);
+    _ = f.R{ .a = 8 };
+}
+#}
+#update
+#check gdb {
+(gdb) break f.zig:6
+#...
+(gdb) break f.zig:9
+#...
+(gdb) break f.zig:12
+#...
+(gdb) run
+#...
+Breakpoint 1, add (a=<optimized out>, b=<optimized out>#...
+(gdb) continue
+#...
+Breakpoint 2, generic (a=<optimized out>, b=<optimized out>#...
+(gdb) continue
+#...
+Breakpoint 3, field (s=..., a=<optimized out>#...
+(gdb) ptype s
+type = struct S {
+    u32 a;
+    u32 v;
+}
+#}
+
+#write f.zig {
+var total: u32 = 0;
+pub const x: u32 = 1;
+pub const S = struct { d: u32, v: u32 };
+pub const R = @Struct(.auto, null, &.{ "a", "b" }, &.{ u32, u32 }, &@splat(.{}));
+pub inline fn add(c: u32, b: u32) void {
+    total += c + b;
+}
+pub inline fn generic(comptime T: type, c: T, b: T) void {
+    total += c + b;
+}
+pub inline fn field(s: S, c: u32) void {
+    total += s.v + c;
+}
+#}
+#write main.zig {
+pub fn main() void {
+    const f = @import("f.zig");
+    f.add(5, 6);
+    f.generic(u32, 5, 6);
+    f.field(.{ .d = 5, .v = 6 }, 7);
+    _ = f.R{ .a = 8, .b = 9 };
+    @compileError("stop");
+}
+#}
+#update {
+change everything in an update that fails#}
+#check errors {
+main.zig:7:5: error: stop
+#}
+
+#write f.zig {
+var total: u32 = 0;
+pub const x: u32 = 1;
+pub const S = struct { a: u16, v: u32 };
+pub const R = @compileError("gone");
+pub fn add() @compileError("gone") {}
+pub fn generic() @compileError("gone") {}
+pub fn field() @compileError("gone") {}
+#}
+#write main.zig {
+pub fn main() void {
+    _ = @import("f.zig").x;
+}
+#}
+#update {
+nothing uses the functions now, so the errors in them do not matter#}
+#check exit {
+0#}
+
+#write f.zig {
+var total: u32 = 0;
+pub const x: u32 = 1;
+pub const S = struct { e: u32, v: u32 };
+pub const R = @Struct(.auto, null, &.{ "a", "b" }, &.{ u32, u32 }, &@splat(.{}));
+pub inline fn add(e: u32, b: u32) void {
+    total += e + b;
+}
+pub inline fn generic(comptime T: type, e: T, b: T) void {
+    total += e + b;
+}
+pub inline fn field(s: S, e: u32) void {
+    total += s.v + e;
+}
+#}
+#write main.zig {
+pub fn main() void {
+    const f = @import("f.zig");
+    f.add(5, 6);
+    f.generic(u32, 5, 6);
+    f.field(.{ .e = 5, .v = 6 }, 7);
+    _ = f.R{ .a = 8, .b = 9 };
+    @compileError("stop");
+}
+#}
+#update {
+change everything in an update that fails#}
+#check errors {
+main.zig:7:5: error: stop
+#}
+
+#write main.zig {
+pub fn main() void {}
+#}
+#update {
+remove the only import of the file#}
+#check exit {
+0#}
+
+#write main.zig {
+pub fn main() void {
+    const f = @import("f.zig");
+    f.add(5, 6);
+    f.generic(u32, 5, 6);
+    f.field(.{ .e = 5, .v = 6 }, 7);
+    _ = f.R{ .a = 8, .b = 9 };
+}
+#}
+#update {
+use them again, as they were in the update that failed#}
+#check gdb {
+(gdb) break f.zig:6
+#...
+(gdb) break f.zig:9
+#...
+(gdb) break f.zig:12
+#...
+(gdb) run
+#...
+Breakpoint 1, add (e=<optimized out>, b=<optimized out>#...
+(gdb) continue
+#...
+Breakpoint 2, generic (e=<optimized out>, b=<optimized out>#...
+(gdb) continue
+#...
+Breakpoint 3, field (s=..., e=<optimized out>#...
+(gdb) ptype s
+type = struct S {
+    u32 e;
+    u32 v;
+}
+#}

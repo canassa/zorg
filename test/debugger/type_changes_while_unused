@@ -1,0 +1,243 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+-Mroot=main.zig
+#}
+
+#write main.zig {
+pub fn main() void {
+    _ = @import("o.zig").call(.{}, .b, .{ .b = .{} }, .{}, .{ .x = 5 }, .{ .a = 7 }, .{});
+}
+#}
+#write o.zig {
+pub const S = struct { a: u32 = 1, v: u32 = 2 };
+pub const E = enum { a, b, c };
+pub const T = union(enum) { a: u32, b: S };
+pub const N = struct {
+    i: Inner = .{},
+    pub const Inner = struct { a: u32 = 3, b: u32 = 4 };
+};
+pub fn G(comptime X: type) type {
+    return struct { x: X, y: X = 6 };
+}
+const wide = false;
+pub const R = @Struct(.auto, null, &.{"a"}, &.{if (wide) u64 else u8}, &@splat(.{}));
+pub const O: ?type = struct { a: u32 = 8, b: u32 = 9 };
+pub noinline fn call(s: S, e: E, t: T, n: N, g: G(u32), w: R, o: O.?) u32 {
+    _ = .{ &e, &t, &n, &g, &w, &o };
+    return s.v;
+}
+#}
+#update
+#check gdb {
+(gdb) break o.call
+#...
+(gdb) run
+#...
+(gdb) print s
+$1 = {a = 1, v = 2}
+(gdb) print n
+$2 = {i = {a = 3, b = 4}}
+(gdb) print g
+$3 = {x = 5, y = 6}
+(gdb) print w
+$4 = {a = 7 '\a'}
+(gdb) print o
+$5 = {a = 8, b = 9}
+(gdb) ptype e
+type = enum E {a, b, c}
+(gdb) ptype t
+type = union T {
+    u32 a;
+    struct S b;
+}
+#}
+
+#write main.zig {
+pub fn main() void {}
+#}
+#write o.zig {
+pub const S = struct { v: u32 = 2 };
+pub const E = enum { b, c };
+pub const T = union(enum) { b: S };
+pub const N = struct {
+    i: Inner = .{},
+    pub const Inner = struct { b: u32 = 4 };
+};
+pub fn G(comptime X: type) type {
+    return struct { x: X };
+}
+const wide = true;
+pub const R = @Struct(.auto, null, &.{"a"}, &.{if (wide) u64 else u8}, &@splat(.{}));
+pub const O: ?type = struct { b: u32 = 9 };
+pub noinline fn call(s: S, e: E, t: T, n: N, g: G(u32), w: R, o: O.?) u32 {
+    _ = .{ &e, &t, &n, &g, &w, &o };
+    return s.v;
+}
+#}
+#update {
+remove the only use of the types, and change them#}
+#check exit {
+0#}
+
+#write main.zig {
+pub fn main() void {
+    // changed
+}
+#}
+#update
+#check exit {
+0#}
+
+#write main.zig {
+pub fn main() void {
+    _ = @import("o.zig").call(.{}, .b, .{ .b = .{} }, .{}, .{ .x = 5 }, .{ .a = 7 }, .{});
+}
+#}
+#update {
+use them again#}
+#check gdb {
+(gdb) break o.call
+#...
+(gdb) run
+#...
+(gdb) print s
+$1 = {v = 2}
+(gdb) print n
+$2 = {i = {b = 4}}
+(gdb) print g
+$3 = {x = 5}
+(gdb) print w
+$4 = {a = 7}
+(gdb) print o
+$5 = {b = 9}
+(gdb) ptype e
+type = enum E {b, c}
+(gdb) ptype t
+type = union T {
+    struct S b;
+}
+#}
+
+#write o.zig {
+pub const S = struct { a: u32 = 1, v: u32 = 2 };
+pub const E = enum { a, b, c };
+pub const T = union(enum) { a: u32, b: S };
+pub const N = struct {
+    i: Inner = .{},
+    pub const Inner = struct { a: u32 = 3, b: u32 = 4 };
+};
+pub fn G(comptime X: type) type {
+    return struct { x: X, y: X = 6 };
+}
+const wide = false;
+pub const R = @Struct(.auto, null, &.{"a"}, &.{if (wide) u64 else u8}, &@splat(.{}));
+pub const O: ?type = struct { a: u32 = 8, b: u32 = 9 };
+pub noinline fn call(s: S, e: E, t: T, n: N, g: G(u32), w: R, o: O.?) u32 {
+    _ = .{ &e, &t, &n, &g, &w, &o };
+    return s.v;
+}
+#}
+#update {
+change them while they are used#}
+#check gdb {
+(gdb) break o.call
+#...
+(gdb) run
+#...
+(gdb) print s
+$1 = {a = 1, v = 2}
+(gdb) print n
+$2 = {i = {a = 3, b = 4}}
+(gdb) print g
+$3 = {x = 5, y = 6}
+(gdb) print w
+$4 = {a = 7 '\a'}
+(gdb) print o
+$5 = {a = 8, b = 9}
+(gdb) ptype e
+type = enum E {a, b, c}
+(gdb) ptype t
+type = union T {
+    u32 a;
+    struct S b;
+}
+#}
+
+#write main.zig {
+pub fn main() void {}
+#}
+#write o.zig {
+pub const S = struct { v: u32 = 2 };
+pub const E = enum { b, c };
+pub const T = union(enum) { b: S };
+pub const N = struct {
+    i: Inner = .{},
+    pub const Inner = struct { b: u32 = 4 };
+};
+pub fn G(comptime X: type) type {
+    return struct { x: X };
+}
+const wide = true;
+pub const R = @Struct(.auto, null, &.{"a"}, &.{if (wide) u64 else u8}, &@splat(.{}));
+pub const O: ?type = struct { b: u32 = 9 };
+pub noinline fn call(s: S, e: E, t: T, n: N, g: G(u32), w: R, o: O.?) u32 {
+    _ = .{ &e, &t, &n, &g, &w, &o };
+    return s.v;
+}
+#}
+#update
+#check exit {
+0#}
+#write main.zig {
+pub fn main() void {
+    _ = @import("o.zig").call(.{}, .b, .{ .b = .{} }, .{}, .{ .x = 5 }, .{ .a = 7 }, .{});
+}
+#}
+#write o.zig {
+pub const S = struct { a: u32 = 1, v: u32 = 2 };
+pub const E = enum { a, b, c };
+pub const T = union(enum) { a: u32, b: S };
+pub const N = struct {
+    i: Inner = .{},
+    pub const Inner = struct { a: u32 = 3, b: u32 = 4 };
+};
+pub fn G(comptime X: type) type {
+    return struct { x: X, y: X = 6 };
+}
+const wide = false;
+pub const R = @Struct(.auto, null, &.{"a"}, &.{if (wide) u64 else u8}, &@splat(.{}));
+pub const O: ?type = struct { a: u32 = 8, b: u32 = 9 };
+pub noinline fn call(s: S, e: E, t: T, n: N, g: G(u32), w: R, o: O.?) u32 {
+    _ = .{ &e, &t, &n, &g, &w, &o };
+    return s.v;
+}
+#}
+#update {
+change them in the update that uses them again#}
+#check gdb {
+(gdb) break o.call
+#...
+(gdb) run
+#...
+(gdb) print s
+$1 = {a = 1, v = 2}
+(gdb) print n
+$2 = {i = {a = 3, b = 4}}
+(gdb) print g
+$3 = {x = 5, y = 6}
+(gdb) print w
+$4 = {a = 7 '\a'}
+(gdb) print o
+$5 = {a = 8, b = 9}
+(gdb) ptype e
+type = enum E {a, b, c}
+(gdb) ptype t
+type = union T {
+    u32 a;
+    struct S b;
+}
+#}

@@ -3619,7 +3619,8 @@ pub fn mapOldZirToNew(
         // There are some properties of type declarations which cannot change across incremental
         // updates. If they have, we need to ignore this mapping. These properties are essentially
         // everything passed into `InternPool.getDeclaredStructType` (likewise for unions, enums,
-        // and opaques).
+        // and opaques), and how the type gets its name: it keeps its name, and the declaration that
+        // it is named after.
         const old_tag = old_zir.instructions.items(.data)[@backingInt(match_item.old_inst)].extended.opcode;
         const new_tag = new_zir.instructions.items(.data)[@backingInt(match_item.new_inst)].extended.opcode;
         if (old_tag != new_tag) continue;
@@ -3627,6 +3628,7 @@ pub fn mapOldZirToNew(
             .struct_decl => {
                 const old = old_zir.getStructDecl(match_item.old_inst);
                 const new = new_zir.getStructDecl(match_item.new_inst);
+                if (old.name_strategy != new.name_strategy) continue;
                 if (old.captures.len != new.captures.len) continue;
                 if (old.field_names.len != new.field_names.len) continue;
                 if (old.layout != new.layout) continue;
@@ -3646,6 +3648,7 @@ pub fn mapOldZirToNew(
             .union_decl => {
                 const old = old_zir.getUnionDecl(match_item.old_inst);
                 const new = new_zir.getUnionDecl(match_item.new_inst);
+                if (old.name_strategy != new.name_strategy) continue;
                 if (old.captures.len != new.captures.len) continue;
                 if (old.field_names.len != new.field_names.len) continue;
                 if (old.kind != new.kind) continue;
@@ -3656,6 +3659,7 @@ pub fn mapOldZirToNew(
             .enum_decl => {
                 const old = old_zir.getEnumDecl(match_item.old_inst);
                 const new = new_zir.getEnumDecl(match_item.new_inst);
+                if (old.name_strategy != new.name_strategy) continue;
                 if (old.captures.len != new.captures.len) continue;
                 if (old.field_names.len != new.field_names.len) continue;
                 if (old.nonexhaustive != new.nonexhaustive) continue;
@@ -3666,6 +3670,7 @@ pub fn mapOldZirToNew(
             .opaque_decl => {
                 const old = old_zir.getOpaqueDecl(match_item.old_inst);
                 const new = new_zir.getOpaqueDecl(match_item.new_inst);
+                if (old.name_strategy != new.name_strategy) continue;
                 if (old.captures.len != new.captures.len) continue;
             },
             else => unreachable,
@@ -3715,6 +3720,13 @@ pub fn mapOldZirToNew(
                 {
                     continue;
                 }
+                if (old_inst.tag == .extended) switch (old_inst.data.extended.opcode) {
+                    // The name strategy, see above.
+                    .reify_enum, .reify_struct, .reify_union => {
+                        if (old_inst.data.extended.small != new_inst.data.extended.small) continue;
+                    },
+                    else => {},
+                };
 
                 inst_map.putAssumeCapacity(old_inst_index, new_inst_index);
             }
@@ -3822,6 +3834,13 @@ pub fn mapOldZirToNew(
                 {
                     continue;
                 }
+                if (old_inst.tag == .extended) switch (old_inst.data.extended.opcode) {
+                    // The name strategy, see above.
+                    .reify_enum, .reify_struct, .reify_union => {
+                        if (old_inst.data.extended.small != new_inst.data.extended.small) continue;
+                    },
+                    else => {},
+                };
 
                 inst_map.putAssumeCapacity(old_inst_index, new_inst_index);
             }

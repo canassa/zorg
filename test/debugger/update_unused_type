@@ -1,0 +1,80 @@
+#skip x86_64-linux-none-whole-selfhosted-old-nopic
+#skip x86_64-linux-none-whole-selfhosted-old-pic
+#skip x86_64-linux-none-whole-selfhosted-new-nopic
+#skip x86_64-linux-none-whole-selfhosted-new-pic
+
+#exe {
+-Mroot=main.zig
+#}
+#write types.zig {
+pub const S = struct { a: u32 = 1, v: u32 = 2 };
+pub const U = extern union { a: u32, v: u32 };
+pub const E = enum { a, v };
+pub const K = struct { v: u32 = 2 };
+var sum: u32 = 0;
+pub noinline fn call(s: S, u: U, e: E, k: K) void {
+    var copy = .{ s, u, e, k };
+    _ = &copy;
+    sum += copy[0].v + copy[1].v + @backingInt(copy[2]);
+}
+#}
+#write main.zig {
+pub fn main() void {
+    const t = @import("types.zig");
+    t.call(.{}, .{ .v = 3 }, .v, .{});
+}
+#}
+#update
+#check gdb {
+(gdb) break types.zig:9
+#...
+(gdb) run
+#...
+(gdb) print s
+$1 = {a = 1, v = 2}
+(gdb) print u
+$2 = {a = 3, v = 3}
+(gdb) print e
+$3 = v
+(gdb) print k
+$4 = {v = 2}
+#}
+#write main.zig {
+pub fn main() void {}
+#}
+#update
+#check exit {
+0#}
+#write types.zig {
+pub const S = struct { v: u32 = 2 };
+pub const U = extern union { v: u32 };
+pub const E = enum { v, w };
+pub const K = enum { x, y };
+var sum: u32 = 0;
+pub noinline fn call(s: S, u: U, e: E, k: K) void {
+    var copy = .{ s, u, e, k };
+    _ = &copy;
+    sum += copy[0].v + copy[1].v + @backingInt(copy[2]);
+}
+#}
+#write main.zig {
+pub fn main() void {
+    const t = @import("types.zig");
+    t.call(.{}, .{ .v = 3 }, .w, .y);
+}
+#}
+#update
+#check gdb {
+(gdb) break types.zig:9
+#...
+(gdb) run
+#...
+(gdb) print s
+$1 = {v = 2}
+(gdb) print u
+$2 = {v = 3}
+(gdb) print e
+$3 = w
+(gdb) print k
+$4 = y
+#}

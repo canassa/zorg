@@ -1,0 +1,67 @@
+#exe {
+--name results_in_place_safe
+-Osafe
+-Mroot=main.zig
+#}
+
+#write main.zig {
+const Part = struct { a: u64, b: u64, c: u64 };
+const Outer = struct { id: u64, first: Part, second: Part };
+var state: Outer = .{ .id = 1, .first = .{ .a = 2, .b = 3, .c = 4 }, .second = .{ .a = 8, .b = 9, .c = 10 } };
+var total: u64 = 0;
+noinline fn use(x: u64) void {
+    total = total *% 31 +% x;
+}
+noinline fn make(x: u64) Outer {
+    const early = Outer{ .id = state.first.c, .first = state.first, .second = .{ .a = x, .b = 5, .c = 6 } };
+    use(state.id);
+    if (state.id == x) return early;
+    const late = Outer{ .id = state.first.b, .first = .{ .a = state.id, .b = x, .c = 7 }, .second = state.first };
+    use(state.id + 1);
+    return late;
+}
+pub fn main() void {
+    state = make(1);
+    state = make(1);
+    use(state.id);
+}
+#}
+#update
+#check gdb {
+(gdb) break main.use
+Breakpoint 1 at 0x#...: file main.zig, line 6.
+(gdb) run
+#...
+Breakpoint 1, main.use (x=<optimized out>) at main.zig:6
+6	    total = total *% 31 +% x;
+(gdb) up
+#1  0x#... in main.make (x=<optimized out>) at main.zig:10
+10	    use(state.id);
+(gdb) print early
+$1 = <optimized out>
+(gdb) print 'main.state'
+$2 = {id = 1, first = {a = 2, b = 3, c = 4}, second = {a = 8, b = 9, c = 10}}
+(gdb) continue
+
+Breakpoint 1, main.use (x=<optimized out>) at main.zig:6
+6	    total = total *% 31 +% x;
+(gdb) print 'main.state'
+$3 = {id = 4, first = {a = 2, b = 3, c = 4}, second = {a = 1, b = 5, c = 6}}
+(gdb) continue
+
+Breakpoint 1, main.use (x=<optimized out>) at main.zig:6
+6	    total = total *% 31 +% x;
+(gdb) up
+#1  0x#... in main.make (x=<optimized out>) at main.zig:13
+13	    use(state.id + 1);
+(gdb) print early
+$4 = <optimized out>
+(gdb) print late
+$5 = <optimized out>
+(gdb) continue
+
+Breakpoint 1, main.use (x=<optimized out>) at main.zig:6
+6	    total = total *% 31 +% x;
+(gdb) print 'main.state'
+$6 = {id = 3, first = {a = 4, b = 1, c = 7}, second = {a = 2, b = 3, c = 4}}
+#}

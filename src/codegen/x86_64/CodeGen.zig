@@ -26,6 +26,7 @@ const Mir = @import("Mir.zig");
 const CopyLayout = @import("CopyLayout.zig");
 const InlineDebug = @import("InlineDebug.zig");
 const Promotion = @import("Promotion.zig");
+const ResultPlaces = @import("ResultPlaces.zig");
 const SlotRegisters = @import("SlotRegisters.zig");
 const Slots = @import("Slots.zig");
 const StoreBorders = @import("StoreBorders.zig");
@@ -191,6 +192,7 @@ blocks: std.AutoHashMapUnmanaged(Air.Inst.Index, BlockData) = .empty,
 
 register_manager: RegisterManager = .{},
 promotion: Promotion = .{},
+results: ResultPlaces = .{},
 /// The stack slots `InlineDebug` gave to `dbg_arg_inline` instructions not yet reached.
 inlined_args: std.array_hash_map.Auto(Air.Inst.Index, bits.FrameAddr) = .empty,
 
@@ -1098,6 +1100,7 @@ fn generateInner(
         if (function.finished_condition) |*block| block.deinit(gpa);
         function.inst_tracking.deinit(gpa);
         function.promotion.deinit(gpa);
+        function.results.deinit(gpa);
         function.inlined_args.deinit(gpa);
         function.epilogue_relocs.deinit(gpa);
         function.mir_instructions.deinit(gpa);
@@ -1173,6 +1176,7 @@ fn generateInner(
         );
     }
 
+    try function.results.analyze(&function);
     if (passes.promotion and fn_info.cc != .naked) {
         try function.promotion.analyze(&function);
         for (function.promotion.locals.values()) |local| function.register_manager.reserveReg(local.reg);
@@ -2375,6 +2379,8 @@ fn gen(
                     .{},
                 );
                 self.ret_mcv.long = .{ .load_frame = .{ .index = frame_index } };
+                // `Aggregate` loads the address again and again.
+                if (self.results.places.count() > 0) self.frame_allocs.items(.is_home)[@backingInt(frame_index)] = true;
                 tracking_log.debug("spill {f} to {f}", .{ self.ret_mcv.long, frame_index });
             },
             else => unreachable,
@@ -89495,6 +89501,16 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     try cg.finishAir(inst, .none, .{ pl_op.operand, .none, .none });
                     break :dbg_var;
                 }
+                if (cg.results.isBuilt(pl_op.operand)) {
+                    // The next result could be written over it while the debugger still knows the name.
+                    try cg.mir_locals.append(cg.gpa, .{
+                        .name = if (air_name == .none) .none else try cg.addString(air_name.toSlice(cg.air)),
+                        .type = local_ty.toIntern(),
+                    });
+                    try cg.asmPseudo(if (air_tag == .dbg_var_val) .pseudo_dbg_var_none else .pseudo_dbg_arg_none);
+                    try cg.finishAir(inst, .none, .{ pl_op.operand, .none, .none });
+                    break :dbg_var;
+                }
                 const ops = try cg.tempsFromOperands(inst, .{pl_op.operand});
                 try cg.mir_locals.append(cg.gpa, .{
                     .name = switch (air_name) {
@@ -104238,11 +104254,17 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 }
                 try ops[0].finish(inst, &.{ty_op.operand}, &ops, cg);
             },
-            .wrap_optional => {
+            .wrap_optional => wrap_optional: {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
                 const opt_ty = ty_op.ty;
                 const opt_pl_ty = cg.typeOf(ty_op.operand);
                 const opt_pl_abi_size: u31 = @intCast(opt_pl_ty.abiSize(zcu));
+                if (cg.results.build(cg, inst)) |off| {
+                    var res = try cg.resultInit(off);
+                    try res.writeRef(ty_op.operand, cg.liveness.operandDies(inst, 0), 0, cg);
+                    if (!opt_ty.optionalReprIsPayload(zcu)) try res.writeImmediate(.bool, 1, opt_pl_abi_size, cg);
+                    break :wrap_optional try res.finish(inst, cg);
+                }
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 const opt = (if (opt_ty.optionalReprIsPayload(zcu))
                     null
@@ -104315,13 +104337,19 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 try ops[0].toOffset(eu_pl_off - eu_err_off, cg);
                 try ops[0].finish(inst, &.{ty_op.operand}, &ops, cg);
             },
-            .wrap_errunion_payload => {
+            .wrap_errunion_payload => wrap_payload: {
                 const ty_op = air_datas[@backingInt(inst)].ty_op;
                 const eu_ty = ty_op.ty;
                 const eu_err_ty = eu_ty.errorUnionSet(zcu);
                 const eu_pl_ty = cg.typeOf(ty_op.operand);
                 const eu_err_off: u31 = @intCast(codegen.errUnionErrorOffset(eu_pl_ty, zcu));
                 const eu_pl_off: u31 = @intCast(codegen.errUnionPayloadOffset(eu_pl_ty, zcu));
+                if (cg.results.build(cg, inst)) |off| {
+                    var res = try cg.resultInit(off);
+                    try res.writeRef(ty_op.operand, cg.liveness.operandDies(inst, 0), eu_pl_off, cg);
+                    try res.writeImmediate(eu_err_ty, 0, eu_err_off, cg);
+                    break :wrap_payload try res.finish(inst, cg);
+                }
                 var ops = try cg.tempsFromOperands(inst, .{ty_op.operand});
                 const eu = try cg.tempTryTagged(eu_ty, &ops[0], eu_pl_off, null) orelse eu: {
                     var eu = try cg.tempAlloc(eu_ty);
@@ -172126,7 +172154,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                     break :fallback try cg.airAggregateInitBoolVec(inst);
                 }
                 if (try cg.airAggregateInitVec(inst)) break :fallback;
-                var res = try cg.tempAllocMem(agg_ty);
+                var res: Aggregate = if (cg.results.build(cg, inst)) |off| try cg.resultInit(off) else .{ .slot = try cg.tempAllocMem(agg_ty) };
                 const reset_index = cg.next_temp_index;
                 var bt = cg.liveness.iterateBigTomb(inst);
                 switch (ip.indexToKey(agg_ty.toIntern())) {
@@ -172135,15 +172163,13 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         const elem_size = Type.fromInterned(sequence_type.child).abiSize(zcu);
                         var elem_disp: u31 = 0;
                         for (elems) |elem_ref| {
-                            var elem = try cg.tempFromOperand(elem_ref, bt.feed());
-                            try res.write(&elem, .{ .disp = elem_disp }, cg);
-                            try elem.die(cg);
+                            try res.writeRef(elem_ref, bt.feed(), elem_disp, cg);
                             try cg.resetTemps(reset_index);
                             elem_disp += @intCast(elem_size);
                         }
                         if (@hasField(@TypeOf(sequence_type), "sentinel") and sequence_type.sentinel != .none) {
                             var sentinel = try cg.tempFromValue(.fromInterned(sequence_type.sentinel));
-                            try res.write(&sentinel, .{ .disp = elem_disp }, cg);
+                            try res.write(&sentinel, elem_disp, cg);
                             try sentinel.die(cg);
                         }
                     },
@@ -172156,9 +172182,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                                     const elem_dies = bt.feed();
                                     if (loaded_struct.field_is_comptime_bits.get(ip, field_index)) continue;
                                     if (!hack_around_sema_opv_bugs or Type.fromInterned(loaded_struct.field_types.get(ip)[field_index]).hasRuntimeBits(zcu)) {
-                                        var elem = try cg.tempFromOperand(elem_ref, elem_dies);
-                                        try res.write(&elem, .{ .disp = @intCast(loaded_struct.field_offsets.get(ip)[field_index]) }, cg);
-                                        try elem.die(cg);
+                                        try res.writeRef(elem_ref, elem_dies, @intCast(loaded_struct.field_offsets.get(ip)[field_index]), cg);
                                         try cg.resetTemps(reset_index);
                                     }
                                 }
@@ -172175,9 +172199,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                             const field_type = Type.fromInterned(tuple_type.types.get(ip)[field_index]);
                             if (!hack_around_sema_opv_bugs or field_type.hasRuntimeBits(zcu)) {
                                 elem_disp = @intCast(field_type.abiAlignment(zcu).forward(elem_disp));
-                                var elem = try cg.tempFromOperand(elem_ref, elem_dies);
-                                try res.write(&elem, .{ .disp = elem_disp }, cg);
-                                try elem.die(cg);
+                                try res.writeRef(elem_ref, elem_dies, elem_disp, cg);
                                 try cg.resetTemps(reset_index);
                                 elem_disp += @intCast(field_type.abiSize(zcu));
                             }
@@ -172188,12 +172210,23 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                         agg_ty.fmt(zcu),
                     }),
                 }
-                try res.finish(inst, &.{}, &.{}, cg);
+                try res.finish(inst, cg);
             },
-            .union_init => {
+            .union_init => union_init: {
                 const ty_pl = air_datas[@backingInt(inst)].ty_pl;
                 const union_init = cg.air.extraData(Air.UnionInit, ty_pl.payload).data;
                 const union_ty = ty_pl.ty;
+                if (cg.results.build(cg, inst)) |off| {
+                    var res = try cg.resultInit(off);
+                    const layout = union_ty.unionGetLayout(zcu);
+                    if (layout.tag_size > 0) {
+                        var tag = try cg.tempFromValue(try pt.enumValueFieldIndex(union_ty.unionTagTypeRuntime(zcu).?, union_init.field_index));
+                        try res.write(&tag, @intCast(layout.tagOffset()), cg);
+                        try tag.die(cg);
+                    }
+                    try res.writeRef(union_init.init, cg.liveness.operandDies(inst, 0), @intCast(layout.payloadOffset()), cg);
+                    break :union_init try res.finish(inst, cg);
+                }
                 var ops = try cg.tempsFromOperands(inst, .{union_init.init});
                 var res = try cg.tempAllocMem(union_ty);
                 const union_layout = union_ty.unionGetLayout(zcu);
@@ -177788,7 +177821,11 @@ fn genCall(cg: *CodeGen, info: union(enum) {
         .none, .unreach => {},
         .indirect => |reg_off| {
             const ret_ty: Type = .fromInterned(fn_info.return_type);
+            // `ResultPlaces` needs memory here that nothing else can reach, also if the result goes to a local or
+            // a global next: the callee writes to it while it still reads its arguments and calls other functions.
+            const old_frames_len = cg.frame_allocs.len;
             const frame_index = try cg.allocFrameIndex(.initSpill(ret_ty, zcu));
+            assert(@backingInt(frame_index) == old_frames_len);
             try cg.genSetReg(reg_off.reg, .usize, .{
                 .lea_frame = .{ .index = frame_index, .off = -reg_off.off },
             }, opts);
@@ -178009,7 +178046,7 @@ fn airRet(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) !void {
             defer cg.register_manager.unlockReg(lock);
 
             try cg.genSetReg(reg_off.reg, .usize, cg.ret_mcv.long, .{});
-            try cg.genSetMem(
+            if (!cg.results.isBuilt(un_op)) try cg.genSetMem(
                 .{ .reg = reg_off.reg },
                 reg_off.off,
                 ret_ty,
@@ -193416,6 +193453,85 @@ fn tempAllocMem(cg: *CodeGen, ty: Type) InnerError!Temp {
     cg.temp_type[@backingInt(temp_index)] = ty;
     cg.next_temp_index = @fromBackingInt(@intCast(@backingInt(temp_index) + 1));
     return .{ .index = temp_index.toIndex() };
+}
+
+/// A value that is made from parts, in a slot or in the memory of the caller.
+const Aggregate = union(enum) {
+    slot: Temp,
+    /// See `ResultPlaces`.
+    result: struct {
+        /// Holds the address of the whole result if it is alive, which can end with each part.
+        ptr: Temp.Index,
+        off: u31,
+    },
+
+    fn writeRef(agg: *Aggregate, ref: Air.Inst.Ref, dies: bool, disp: u31, cg: *CodeGen) InnerError!void {
+        if (cg.results.isBuilt(ref)) {
+            assert(agg.result.off + disp == cg.results.places.get(ref.toIndex().?).?.off);
+            if (dies) try cg.processDeath(ref.toIndex().?, .{});
+            return;
+        }
+        var val = try cg.tempFromOperand(ref, dies);
+        try agg.write(&val, disp, cg);
+        try val.die(cg);
+    }
+
+    fn writeImmediate(agg: *Aggregate, ty: Type, imm: u64, disp: u31, cg: *CodeGen) InnerError!void {
+        var val = try cg.tempInit(ty, .{ .immediate = imm });
+        try agg.write(&val, disp, cg);
+        try val.die(cg);
+    }
+
+    fn write(agg: *Aggregate, val: *Temp, disp: u31, cg: *CodeGen) InnerError!void {
+        const result = switch (agg.*) {
+            .slot => |*slot| return slot.write(val, .{ .disp = disp }, cg),
+            .result => |*result| result,
+        };
+        if (!val.typeOf(cg).hasRuntimeBits(cg.pt.zcu)) return;
+        // The register with the address stays for the next part, unless something else took it.
+        const tracking = result.ptr.tracking(cg);
+        switch (tracking.short) {
+            .register => {},
+            else => {
+                const reg = try cg.register_manager.allocReg(result.ptr.toIndex(), abi.RegisterClass.gp);
+                try cg.genSetReg(reg, .usize, cg.ret_mcv.long, .{});
+                tracking.* = .{ .long = cg.ret_mcv.long, .short = .{ .register = reg } };
+            },
+        }
+        const size = val.typeOf(cg).abiSize(cg.pt.zcu);
+        const is_move = size <= 8 and std.math.isPowerOfTwo(size) and switch (val.tracking(cg).short) {
+            .register, .immediate => true,
+            else => false,
+        };
+        var ptr: Temp = .{ .index = result.ptr.toIndex() };
+        try ptr.store(val, .{ .disp = cg.ret_mcv.short.indirect.off + result.off + disp }, cg);
+        if (is_move and ptr.index == result.ptr.toIndex()) switch (tracking.short) {
+            .register => return,
+            .register_offset => |reg_off| {
+                tracking.* = .{ .long = cg.ret_mcv.long, .short = .{ .register = reg_off.reg } };
+                return;
+            },
+            else => {},
+        };
+        // Larger copies can change the register.
+        try ptr.die(cg);
+    }
+
+    fn finish(agg: *Aggregate, inst: Air.Inst.Index, cg: *CodeGen) InnerError!void {
+        const res = switch (agg.*) {
+            .slot => |slot| slot,
+            .result => |result| res: {
+                try result.ptr.tracking(cg).die(cg, result.ptr.toIndex(), .{});
+                break :res try cg.tempInit(.void, .none);
+            },
+        };
+        try res.finish(inst, &.{}, &.{}, cg);
+    }
+};
+
+fn resultInit(cg: *CodeGen, off: u31) InnerError!Aggregate {
+    const ptr = try cg.tempInit(.usize, cg.ret_mcv.long);
+    return .{ .result = .{ .ptr = ptr.unwrap(cg).temp, .off = off } };
 }
 
 fn tempInit(cg: *CodeGen, ty: Type, value: MCValue) InnerError!Temp {

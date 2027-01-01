@@ -1,0 +1,36 @@
+#exe {
+-Mroot=main.zig
+-Osafe
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const Part = struct { a: u64, b: u64, c: u64 };
+const Big = struct { first: Part, list: [2]Part, last: ?Part };
+var big: Big = .{ .first = .{ .a = 1, .b = 2, .c = 3 }, .list = @splat(.{ .a = 4, .b = 5, .c = 6 }), .last = null };
+var index: usize = 2;
+
+pub const panic = std.debug.FullPanic(struct {
+    fn panic(message: []const u8, _: ?usize) noreturn {
+        var buffer: [128]u8 = undefined;
+        var writer = std.Io.File.stdout().writer(io, &buffer);
+        writer.interface.print("{s}: {} {} {}\n", .{ message, big.first.a, big.list[1].b, big.last == null }) catch {};
+        writer.interface.flush() catch {};
+        std.process.exit(0);
+    }
+}.panic);
+
+noinline fn next(b: *const Big, i: usize) Big {
+    const first = Part{ .a = b.list[0].a + 10, .b = 11, .c = 12 };
+    return Big{ .first = first, .list = .{ .{ .a = 13, .b = 14, .c = 15 }, b.list[i] }, .last = b.first };
+}
+pub fn main() void {
+    big = next(&big, index);
+}
+#}
+#update {
+the global is still whole#}
+#check stdout {
+index out of bounds: index 2, len 2: 1 5 true
+#}

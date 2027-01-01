@@ -1,0 +1,66 @@
+#exe {
+-Mroot=main.zig
+-Osafe
+#}
+
+#write main.zig {
+const std = @import("std");
+const io = std.Io.Threaded.global_single_threaded.io();
+const Big = @import("big.zig").Big;
+const callee = @import("callee.zig");
+const caller = @import("caller.zig");
+
+pub fn main() !void {
+    var b: Big = .{ .part = .{ 1, 2, 3 }, .last = .{ 4, 5, 6 }, .n = 7 };
+    var buffer: [64]u8 = undefined;
+    var writer = std.Io.File.stdout().writer(io, &buffer);
+    caller.direct(&b);
+    try writer.interface.print("{any} {any} {}\n", .{ b.part, b.last, b.n });
+    caller.throughPointer(&b, &callee.next);
+    try writer.interface.print("{any} {any} {}\n", .{ b.part, b.last, b.n });
+    try writer.interface.flush();
+}
+#}
+#write big.zig {
+pub const Big = struct { part: [3]u64, last: [3]u64, n: u64 };
+#}
+#write caller.zig {
+const Big = @import("big.zig").Big;
+const callee = @import("callee.zig");
+pub noinline fn direct(b: *Big) void {
+    b.* = callee.next(b);
+}
+pub noinline fn throughPointer(b: *Big, f: *const fn (*Big) Big) void {
+    b.* = f(b);
+}
+#}
+#write callee.zig {
+const Big = @import("big.zig").Big;
+pub noinline fn next(b: *Big) Big {
+    var result: Big = undefined;
+    const pointer = &result;
+    pointer.part = b.last;
+    pointer.last = b.part;
+    pointer.n = b.n + 1;
+    return pointer.*;
+}
+#}
+#update {
+result by a copy#}
+#check stdout {
+{ 4, 5, 6 } { 1, 2, 3 } 8
+{ 1, 2, 3 } { 4, 5, 6 } 9
+#}
+
+#write callee.zig {
+const Big = @import("big.zig").Big;
+pub noinline fn next(b: *Big) Big {
+    return Big{ .part = .{ b.last[2], b.part[0], b.n }, .last = b.part, .n = b.part[2] };
+}
+#}
+#update {
+result in parts#}
+#check stdout {
+{ 6, 1, 7 } { 1, 2, 3 } 3
+{ 3, 6, 3 } { 6, 1, 7 } 7
+#}

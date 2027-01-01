@@ -14,7 +14,6 @@ const windows = std.os.windows;
 io: Io,
 flags: packed struct {
     block_size: Alignment,
-    copy_file_range_unsupported: bool,
     fallocate_punch_hole_unsupported: bool,
     fallocate_insert_range_unsupported: bool,
 },
@@ -179,7 +178,6 @@ pub fn init(file: Io.File, gpa: Allocator, io: Io) (Allocator.Error || Io.Cancel
     };
     mf.flags = .{
         .block_size = .fromByteUnits(std.math.ceilPowerOfTwoAssert(usize, block_size)),
-        .copy_file_range_unsupported = false,
         .fallocate_insert_range_unsupported = false,
         .fallocate_punch_hole_unsupported = false,
     };
@@ -918,41 +916,11 @@ pub const Node = extern struct {
             const additional = if (file_reader.getSize()) |size| size - pos else |_| std.atomic.cache_line;
             if (additional == 0) return error.EndOfStream;
             try growingRebase(interface, interface.end, limit.minInt64(additional));
-            switch (file_reader.mode) {
-                .positional => {
-                    const fr_buf = file_reader.interface.buffered();
-                    if (fr_buf.len > 0) {
-                        const n = interface.write(fr_buf) catch unreachable;
-                        file_reader.interface.toss(n);
-                        return n;
-                    }
-                    const w: *Writer = @fieldParentPtr("interface", interface);
-                    const n: usize = @intCast(w.mf.copyFileRange(
-                        file_reader.file,
-                        file_reader.pos,
-                        w.ni.fileLocation(w.mf, true).offset + interface.end,
-                        limit.minInt(interface.unusedCapacityLen()),
-                    ) catch |err| {
-                        w.err = err;
-                        return error.WriteFailed;
-                    });
-                    if (n == 0) return error.Unimplemented;
-                    file_reader.pos += n;
-                    interface.end += n;
-                    return n;
-                },
-                .streaming,
-                .streaming_simple,
-                .positional_simple,
-                .failure,
-                => {
-                    const dest = limit.slice(interface.unusedCapacitySlice());
-                    const n = try file_reader.interface.readSliceShort(dest);
-                    if (n == 0) return error.EndOfStream;
-                    interface.end += n;
-                    return n;
-                },
-            }
+            const dest = limit.slice(interface.unusedCapacitySlice());
+            const n = try file_reader.interface.readSliceShort(dest);
+            if (n == 0) return error.EndOfStream;
+            interface.end += n;
+            return n;
         }
 
         fn growingRebase(
@@ -2408,24 +2376,11 @@ fn moveRange(mf: *MappedFile, old_file_offset: u64, new_file_offset: u64, size: 
     if (old_file_offset >= new_file_offset + size or
         new_file_offset >= old_file_offset + size)
     {
-        const n = try mf.copyFileRange(
-            mf.memory_map.file,
-            old_file_offset,
-            new_file_offset,
-            size,
-        );
-        @memcpy(
-            mf.memory_map.memory[@intCast(new_file_offset + n)..][0..@intCast(size - n)],
-            mf.memory_map.memory[@intCast(old_file_offset + n)..][0..@intCast(size - n)],
-        );
-
+        mf.copyRange(old_file_offset, new_file_offset, size);
         try mf.zeroRange(old_file_offset, size);
 
         return;
     }
-
-    // TODO: if the non-overlapping region is greater than or equal to a filesystem block, is it
-    // ever worth doing multiple `copyFileRange` calls instead of a big `@memmove`?
 
     @memmove(
         mf.memory_map.memory[@intCast(new_file_offset)..][0..@intCast(size)],
@@ -2440,6 +2395,21 @@ fn moveRange(mf: *MappedFile, old_file_offset: u64, new_file_offset: u64, size: 
         const clear_size = old_file_offset - new_file_offset;
         assert(clear_size < size);
         try mf.zeroRange(new_file_offset + size, clear_size);
+    }
+}
+/// Copies through the mapping, because `copy_file_range` can bring back old contents on ZFS. Up to OpenZFS 2.4.4, it
+/// clones the blocks that were in a punched hole until the hole is on disk, which can also damage the file system.
+fn copyRange(mf: *MappedFile, old_file_offset: u64, new_file_offset: u64, size: u64) void {
+    const memory = mf.memory_map.memory;
+    const end = new_file_offset + size;
+    var offset = new_file_offset;
+    while (offset < end) {
+        const block_end = @min(end, mf.flags.block_size.forward(offset + 1));
+        const new = memory[@intCast(offset)..@intCast(block_end)];
+        const old = memory[@intCast(offset - new_file_offset + old_file_offset)..][0..new.len];
+        // Nodes have a lot of unused space, which takes no space on disk as long as nothing writes to it.
+        if (!std.mem.allEqual(u8, old, 0) or !std.mem.allEqual(u8, new, 0)) @memcpy(new, old);
+        offset = block_end;
     }
 }
 fn zeroRange(mf: *MappedFile, file_offset: u64, size: u64) Error!void {
@@ -2478,74 +2448,6 @@ fn zeroRange(mf: *MappedFile, file_offset: u64, size: u64) Error!void {
         };
     }
     @memset(mf.memory_map.memory[@intCast(file_offset)..][0..@intCast(size)], 0);
-}
-fn copyFileRange(
-    mf: *MappedFile,
-    old_file: Io.File,
-    old_file_offset: u64,
-    new_file_offset: u64,
-    size: u64,
-) Error!u64 {
-    if (!is_linux or mf.flags.copy_file_range_unsupported) {
-        return 0;
-    }
-
-    const min_size = mf.flags.block_size.toByteUnits() * 2 - 1;
-    if (size < min_size) return 0;
-
-    const io = mf.io;
-    mf.memory_map.write(io) catch |err| {
-        mf.io_err = switch (err) {
-            error.Canceled => |e| return e,
-            error.WouldBlock => error.Unexpected, // file was not opened as non-blocking
-            error.NotOpenForWriting => error.Unexpected, // we definitely opened the file for writing
-            else => |e| e,
-        };
-        return error.MappedFileIo;
-    };
-    var remaining_size = size;
-    var old_file_offset_mut: i64 = @intCast(old_file_offset);
-    var new_file_offset_mut: i64 = @intCast(new_file_offset);
-    while (remaining_size >= min_size) {
-        const copy_len = linux.copy_file_range(
-            old_file.handle,
-            &old_file_offset_mut,
-            mf.memory_map.file.handle,
-            &new_file_offset_mut,
-            @intCast(remaining_size),
-            0,
-        );
-        switch (linux.errno(copy_len)) {
-            .SUCCESS => {
-                if (copy_len == 0) break;
-                remaining_size -= copy_len;
-                if (remaining_size == 0) break;
-            },
-            .INTR => continue,
-            .NOSYS, .OPNOTSUPP, .XDEV => {
-                mf.flags.copy_file_range_unsupported = true;
-                break;
-            },
-            else => |e| {
-                mf.io_err = switch (e) {
-                    .SUCCESS, .INTR, .NOSYS, .OPNOTSUPP, .XDEV => unreachable, // handled above
-                    .BADF => unreachable,
-                    .FBIG => unreachable,
-                    .INVAL => unreachable,
-                    .OVERFLOW => unreachable,
-                    .IO => error.InputOutput,
-                    .ISDIR => error.IsDir,
-                    .NOMEM => error.SystemResources,
-                    .NOSPC => error.NoSpaceLeft,
-                    .PERM => error.PermissionDenied,
-                    .TXTBSY => error.FileBusy,
-                    else => std.posix.unexpectedErrno(e),
-                };
-                return error.MappedFileIo;
-            },
-        }
-    }
-    return size - remaining_size;
 }
 
 pub fn ensureTotalCapacity(mf: *MappedFile, new_capacity: usize) Error!void {

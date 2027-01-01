@@ -143,10 +143,10 @@ pub fn load(
     // `loadInner` did most of the work, but we might need to load an external debug info file
 
     const di_mapped_mem: ?[]align(std.heap.page_size_min) const u8 = load_di: {
-        if (result.sections.get(.debug_info) != null and
-            result.sections.get(.debug_abbrev) != null and
-            result.sections.get(.debug_str) != null and
-            result.sections.get(.debug_line) != null)
+        if (result.sections.getPtrConst(.debug_info).* != null and
+            result.sections.getPtrConst(.debug_abbrev).* != null and
+            result.sections.getPtrConst(.debug_str).* != null and
+            result.sections.getPtrConst(.debug_line).* != null)
         {
             // The info is already loaded from this file alone!
             break :load_di null;
@@ -176,7 +176,7 @@ pub fn load(
         }
 
         debug_link: {
-            const section = result.sections.get(.gnu_debuglink) orelse break :debug_link;
+            const section = result.sections.getPtrConst(.gnu_debuglink).* orelse break :debug_link;
             const debug_filename = std.mem.sliceTo(section.bytes, 0);
             const crc_offset = std.mem.alignForward(usize, debug_filename.len + 1, 4);
             if (section.bytes.len < crc_offset + 4) break :debug_link;
@@ -211,33 +211,33 @@ pub fn load(
         .is_64 = result.is_64,
         .endian = result.endian,
         .dwarf = dwarf: {
-            if (result.sections.get(.debug_info) == null or
-                result.sections.get(.debug_abbrev) == null or
-                result.sections.get(.debug_str) == null or
-                result.sections.get(.debug_line) == null)
+            if (result.sections.getPtrConst(.debug_info).* == null or
+                result.sections.getPtrConst(.debug_abbrev).* == null or
+                result.sections.getPtrConst(.debug_str).* == null or
+                result.sections.getPtrConst(.debug_line).* == null)
             {
                 break :dwarf null; // debug info not present
             }
             var sections: Dwarf.SectionArray = @splat(null);
             const info = @typeInfo(Dwarf.Section.Id).@"enum";
             inline for (info.field_names, info.field_values) |f_name, f_value| {
-                if (result.sections.get(@field(Section.Id, f_name))) |s| {
+                if (result.sections.getPtrConst(@field(Section.Id, f_name)).*) |s| {
                     sections[f_value] = .{ .data = s.bytes, .owned = false };
                 }
             }
             break :dwarf .{ .sections = sections };
         },
-        .eh_frame = if (result.sections.get(.eh_frame)) |s| .{
-            .vaddr = s.header.sh_addr,
+        .eh_frame = if (result.sections.getPtrConst(.eh_frame).*) |s| .{
+            .vaddr = s.vaddr,
             .bytes = s.bytes,
         } else null,
-        .debug_frame = if (result.sections.get(.debug_frame)) |s| .{
-            .vaddr = s.header.sh_addr,
+        .debug_frame = if (result.sections.getPtrConst(.debug_frame).*) |s| .{
+            .vaddr = s.vaddr,
             .bytes = s.bytes,
         } else null,
-        .strtab = if (result.sections.get(.strtab)) |s| s.bytes else null,
-        .symtab = if (result.sections.get(.symtab)) |s| .{
-            .entry_size = s.header.sh_entsize,
+        .strtab = if (result.sections.getPtrConst(.strtab).*) |s| s.bytes else null,
+        .symtab = if (result.sections.getPtrConst(.symtab).*) |s| .{
+            .entry_size = s.entry_size,
             .bytes = s.bytes,
         } else null,
         .symbol_search_table = null,
@@ -345,7 +345,8 @@ fn buildSymbolSearchTable(gpa: Allocator, endian: Endian, comptime Sym: type, sy
 
 /// Only used locally, during `load`.
 const Section = struct {
-    header: elf.Elf64_Shdr,
+    vaddr: u64,
+    entry_size: u64,
     bytes: []const u8,
     const Id = enum {
         // DWARF sections: see `Dwarf.Section.Id`.
@@ -367,6 +368,8 @@ const Section = struct {
         symtab,
         strtab,
     };
+    /// Use `getPtrConst`, not `get`: `get` takes the whole array by value, and without optimization each call keeps
+    /// a copy of it on the stack. Crash handlers often have a small one.
     const Array = std.enums.EnumArray(Section.Id, ?Section);
 };
 
@@ -396,7 +399,7 @@ fn loadSeparateDebugFile(
         "debug_line",
     })) |name| {
         const s = @field(Section.Id, name);
-        if (main_loaded.sections.get(s) == null and result.sections.get(s) == null) {
+        if (main_loaded.sections.getPtrConst(s).* == null and result.sections.getPtrConst(s).* == null) {
             break false;
         }
     } else true;
@@ -411,8 +414,8 @@ fn loadSeparateDebugFile(
 
     inline for (@typeInfo(Dwarf.Section.Id).@"enum".field_names) |f_name| {
         const id = @field(Section.Id, f_name);
-        if (main_loaded.sections.get(id) == null) {
-            main_loaded.sections.set(id, result.sections.get(id));
+        if (main_loaded.sections.getPtrConst(id).* == null) {
+            main_loaded.sections.set(id, result.sections.getPtrConst(id).*);
         }
     }
 
@@ -508,41 +511,18 @@ fn loadInner(
             }
         } else continue;
 
-        if (sections.get(section_id) != null) continue;
+        if (sections.getPtrConst(section_id).* != null) continue;
 
         if (shdr.sh_offset + shdr.sh_size > mapped_mem.len) return error.TruncatedElfFile;
         const raw_section_bytes = mapped_mem[@intCast(shdr.sh_offset)..][0..@intCast(shdr.sh_size)];
         const section_bytes: []const u8 = bytes: {
             if ((shdr.sh_flags & elf.SHF_COMPRESSED) == 0) break :bytes raw_section_bytes;
 
-            var section_reader: std.Io.Reader = .fixed(raw_section_bytes);
-            const ch_type: elf.COMPRESS, const ch_size: u64 = if (header.is_64) ch: {
-                const chdr = section_reader.takeStruct(elf.Elf64_Chdr, endian) catch return error.InvalidCompressedSection;
-                break :ch .{ chdr.ch_type, chdr.ch_size };
-            } else ch: {
-                const chdr = section_reader.takeStruct(elf.Elf32_Chdr, endian) catch return error.InvalidCompressedSection;
-                break :ch .{ chdr.ch_type, chdr.ch_size };
-            };
-            if (ch_type != .ZLIB) {
-                // The compression algorithm is unsupported, but don't make that a hard error; the
-                // file might still be valid, and we might still be okay without this section.
-                continue;
-            }
-
-            const buf = try arena.alloc(u8, std.math.cast(usize, ch_size) orelse return error.Overflow);
-            var fw: std.Io.Writer = .fixed(buf);
-            var decompress: std.compress.flate.Decompress = .init(&section_reader, .zlib, &.{});
-            const n = decompress.reader.streamRemaining(&fw) catch |err| switch (err) {
-                // If a write failed, then `buf` filled up, so `ch_size` was incorrect
-                error.WriteFailed => return error.InvalidCompressedSection,
-                // If a read failed, flate expected the section to have more data
-                error.ReadFailed => return error.InvalidCompressedSection,
-            };
-            // It's also an error if the data is shorter than expected.
-            if (n != buf.len) return error.InvalidCompressedSection;
-            break :bytes buf;
+            // The compression algorithm can be unsupported, but don't make that a hard error; the
+            // file might still be valid, and we might still be okay without this section.
+            break :bytes try decompressSection(arena, raw_section_bytes, header.is_64, endian) orelse continue;
         };
-        sections.set(section_id, .{ .header = shdr, .bytes = section_bytes });
+        sections.set(section_id, .{ .vaddr = shdr.sh_addr, .entry_size = shdr.sh_entsize, .bytes = section_bytes });
     }
 
     return .{
@@ -551,4 +531,37 @@ fn loadInner(
         .sections = sections,
         .mapped_mem = mapped_mem,
     };
+}
+
+/// Returns `null` if the compression algorithm is unsupported.
+/// Not a part of `loadInner`, because the state of the decompression would be in its stack frame even without
+/// compressed sections, and crash handlers often have a small stack.
+noinline fn decompressSection(
+    arena: Allocator,
+    raw_section_bytes: []const u8,
+    is_64: bool,
+    endian: Endian,
+) error{ OutOfMemory, Overflow, InvalidCompressedSection }!?[]const u8 {
+    var section_reader: std.Io.Reader = .fixed(raw_section_bytes);
+    const ch_type: elf.COMPRESS, const ch_size: u64 = if (is_64) ch: {
+        const chdr = section_reader.takeStruct(elf.Elf64_Chdr, endian) catch return error.InvalidCompressedSection;
+        break :ch .{ chdr.ch_type, chdr.ch_size };
+    } else ch: {
+        const chdr = section_reader.takeStruct(elf.Elf32_Chdr, endian) catch return error.InvalidCompressedSection;
+        break :ch .{ chdr.ch_type, chdr.ch_size };
+    };
+    if (ch_type != .ZLIB) return null;
+
+    const buf = try arena.alloc(u8, std.math.cast(usize, ch_size) orelse return error.Overflow);
+    var fw: std.Io.Writer = .fixed(buf);
+    var decompress: std.compress.flate.Decompress = .init(&section_reader, .zlib, &.{});
+    const n = decompress.reader.streamRemaining(&fw) catch |err| switch (err) {
+        // If a write failed, then `buf` filled up, so `ch_size` was incorrect
+        error.WriteFailed => return error.InvalidCompressedSection,
+        // If a read failed, flate expected the section to have more data
+        error.ReadFailed => return error.InvalidCompressedSection,
+    };
+    // It's also an error if the data is shorter than expected.
+    if (n != buf.len) return error.InvalidCompressedSection;
+    return buf;
 }

@@ -115,4 +115,11 @@ const cases = [_]Case{
         .os_filter = .windows,
         .link_libc = true,
     },
+    .{
+        .src_path = "small_signal_stack.zig",
+        .all_modes = true,
+        .is_exe = false,
+        .is_test = true,
+        .os_filter = .linux,
+    },
 };

@@ -1451,3 +1451,111 @@ test "values that live over calls of the runtime library" {
     _ = &divisor;
     try expectEqual([6]u64{ 35433670073, 7516540675, 23622668065, 45097244922, 61203605478, 68719911197 }, S.divide(6, divisor));
 }
+
+test "small structs of all sizes with the calling convention of C" {
+    inline for (.{
+        [1]u8,  [2]u8,  [3]u8,  [4]u8,  [5]u8,  [6]u8,  [7]u8,  [8]u8,
+        [9]u8,  [10]u8, [11]u8, [12]u8, [13]u8, [14]u8, [15]u8, [16]u8,
+        [1]u16, [2]u16, [3]u16, [4]u16, [5]u16, [6]u16, [7]u16, [8]u16,
+    }) |Array| {
+        const S = struct {
+            const T = @typeInfo(Array).array.child;
+            const Bytes = extern struct { b: Array };
+            const Two = struct { x: u64, bytes: Bytes };
+
+            fn of(x: T) Bytes {
+                var bytes: Bytes = undefined;
+                for (&bytes.b, 0..) |*b, i| b.* = x +% @as(T, @intCast(i));
+                return bytes;
+            }
+            noinline fn result(x: T) callconv(.c) Bytes {
+                return of(x);
+            }
+            noinline fn all(x: T) callconv(.c) Bytes {
+                return .{ .b = @splat(x) };
+            }
+            noinline fn pointer(p: *const Bytes) callconv(.c) Bytes {
+                return p.*;
+            }
+            noinline fn field(p: *const Two) callconv(.c) Bytes {
+                return p.bytes;
+            }
+            noinline fn parameter(a: u64, x: Bytes, b: u32) callconv(.c) Bytes {
+                return if (a == b) x else of(0);
+            }
+            noinline fn both(x: Bytes, y: Bytes, z: Bytes) callconv(.c) u32 {
+                var sum: u32 = 0;
+                for (x.b, y.b, z.b) |a, b, c| sum = sum *% 7 +% a +% @as(u32, b) * 2 +% @as(u32, c) * 3;
+                return sum;
+            }
+            noinline fn forward(p: *const Bytes, x: Bytes) callconv(.c) u32 {
+                return both(p.*, x, result(5));
+            }
+        };
+        var x: S.T = 3;
+        _ = &x;
+        const expected = S.of(x);
+        const two: S.Two = .{ .x = 1, .bytes = expected };
+        try expectEqual(expected, S.result(x));
+        try expectEqual(@as(Array, @splat(x)), S.all(x).b);
+        try expectEqual(expected, S.pointer(&expected));
+        try expectEqual(expected, S.field(&two));
+        try expectEqual(expected, S.parameter(x, expected, x));
+        var sum: u32 = 0;
+        for (0..expected.b.len) |i| {
+            const b: S.T = @intCast(i);
+            sum = sum *% 7 +% (x + b) +% @as(u32, x + 1 + b) * 2 +% @as(u32, 5 + b) * 3;
+        }
+        try expectEqual(sum, S.forward(&expected, S.of(x + 1)));
+    }
+}
+
+test "small structs of integers and floats with the calling convention of C" {
+    const S = struct {
+        const IntFloat = extern struct { a: [4]u16, b: [2]f32 };
+        const FloatInt = extern struct { a: [2]f32, b: [4]u16 };
+        const IntShortFloat = extern struct { a: [8]u8, b: f32 };
+        const FloatShortInt = extern struct { a: [2]f32, b: [3]u8, c: u8 };
+        const Mixed = extern struct { a: f32, b: [6]u8, c: u16 };
+
+        noinline fn intFloat(x: u8) callconv(.c) IntFloat {
+            return .{ .a = @splat(x), .b = @splat(@floatFromInt(x)) };
+        }
+        noinline fn floatInt(x: u8) callconv(.c) FloatInt {
+            return .{ .a = @splat(@floatFromInt(x)), .b = @splat(x) };
+        }
+        noinline fn intShortFloat(x: u8) callconv(.c) IntShortFloat {
+            return .{ .a = @splat(x), .b = @floatFromInt(x) };
+        }
+        noinline fn floatShortInt(x: u8) callconv(.c) FloatShortInt {
+            return .{ .a = @splat(@floatFromInt(x)), .b = @splat(x), .c = x };
+        }
+        noinline fn mixed(x: u8) callconv(.c) Mixed {
+            return .{ .a = @floatFromInt(x), .b = @splat(x), .c = x };
+        }
+        fn Same(comptime T: type) type {
+            return struct {
+                noinline fn get(p: *const T) callconv(.c) T {
+                    return p.*;
+                }
+            };
+        }
+        noinline fn check(a: IntFloat, b: FloatInt, c: IntShortFloat, d: FloatShortInt, e: Mixed) callconv(.c) bool {
+            return std.meta.eql(a, .{ .a = @splat(3), .b = @splat(3) }) and
+                std.meta.eql(b, .{ .a = @splat(3), .b = @splat(3) }) and
+                std.meta.eql(c, .{ .a = @splat(3), .b = 3 }) and
+                std.meta.eql(d, .{ .a = @splat(3), .b = @splat(3), .c = 3 }) and
+                std.meta.eql(e, .{ .a = 3, .b = @splat(3), .c = 3 });
+        }
+    };
+    var x: u8 = 3;
+    _ = &x;
+    try expect(S.check(S.intFloat(x), S.floatInt(x), S.intShortFloat(x), S.floatShortInt(x), S.mixed(x)));
+    try expect(S.check(
+        S.Same(S.IntFloat).get(&S.intFloat(x)),
+        S.Same(S.FloatInt).get(&S.floatInt(x)),
+        S.Same(S.IntShortFloat).get(&S.intShortFloat(x)),
+        S.Same(S.FloatShortInt).get(&S.floatShortInt(x)),
+        S.Same(S.Mixed).get(&S.mixed(x)),
+    ));
+}

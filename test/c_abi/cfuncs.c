@@ -17283,3 +17283,53 @@ void c_win64_varargs_f64_u64_f64_u64(double a, uint64_t b, double c, uint64_t d)
     assert_or_panic(c == 7.0);
     assert_or_panic(d == UINT64_C(0x4020000000000000));
 }
+
+// Structs of 1 to 16 bytes. The last register of one can hold any number of bytes.
+#define TEST_ARRAY(T, N) \
+struct Array_##T##_##N { \
+    T a[N]; \
+}; \
+struct Array_##T##_##N zig_ret_array_##T##_##N(T); \
+void zig_array_##T##_##N(size_t, struct Array_##T##_##N, struct Array_##T##_##N); \
+struct Array_##T##_##N c_ret_array_##T##_##N(T x) { \
+    struct Array_##T##_##N s; \
+    for (int i = 0; i < N; i++) s.a[i] = x + i; \
+    return s; \
+} \
+void c_array_##T##_##N(size_t n, struct Array_##T##_##N s, struct Array_##T##_##N t) { \
+    assert_or_panic(n == N); \
+    for (int i = 0; i < N; i++) assert_or_panic(s.a[i] == 20 + i && t.a[i] == 40 + i); \
+} \
+void c_test_array_##T##_##N(void) { \
+    struct Array_##T##_##N s = zig_ret_array_##T##_##N(60), t; \
+    for (int i = 0; i < N; i++) { \
+        assert_or_panic(s.a[i] == 60 + i); \
+        s.a[i] = 80 + i; \
+        t.a[i] = 100 + i; \
+    } \
+    zig_array_##T##_##N(N, s, t); \
+}
+TEST_ARRAY(uint8_t, 1)
+TEST_ARRAY(uint8_t, 2)
+TEST_ARRAY(uint8_t, 3)
+TEST_ARRAY(uint8_t, 4)
+TEST_ARRAY(uint8_t, 5)
+TEST_ARRAY(uint8_t, 6)
+TEST_ARRAY(uint8_t, 7)
+TEST_ARRAY(uint8_t, 8)
+TEST_ARRAY(uint8_t, 9)
+TEST_ARRAY(uint8_t, 10)
+TEST_ARRAY(uint8_t, 11)
+TEST_ARRAY(uint8_t, 12)
+TEST_ARRAY(uint8_t, 13)
+TEST_ARRAY(uint8_t, 14)
+TEST_ARRAY(uint8_t, 15)
+TEST_ARRAY(uint8_t, 16)
+TEST_ARRAY(uint16_t, 1)
+TEST_ARRAY(uint16_t, 2)
+TEST_ARRAY(uint16_t, 3)
+TEST_ARRAY(uint16_t, 4)
+TEST_ARRAY(uint16_t, 5)
+TEST_ARRAY(uint16_t, 6)
+TEST_ARRAY(uint16_t, 7)
+TEST_ARRAY(uint16_t, 8)

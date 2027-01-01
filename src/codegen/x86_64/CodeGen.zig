@@ -181083,6 +181083,11 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
             };
             defer if (src_info) |info| if (info.addr_lock) |lock| self.register_manager.unlockReg(lock);
 
+            // One part can need another register, see `genSetRegParts`. The other parts can be in theirs already.
+            var dst_reg_locks: [dst_regs.len]?RegisterLock = undefined;
+            for (dst_regs, &dst_reg_locks) |dst_reg, *lock| lock.* = self.register_manager.lockReg(dst_reg);
+            defer for (dst_reg_locks) |opt_lock| if (opt_lock) |lock| self.register_manager.unlockReg(lock);
+
             for ([_]bool{ false, true }) |emit_hazard| {
                 var hazard_count: u3 = 0;
                 var part_disp: u31 = 0;

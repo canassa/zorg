@@ -18693,3 +18693,48 @@ test "preserve_none calling convention" {
     try expect(static.c_preserve_none(41) == 42);
     static.c_preserve_none_check();
 }
+
+/// See `TEST_ARRAY` in cfuncs.c.
+fn ArrayTest(comptime T: type, comptime len: comptime_int) type {
+    return struct {
+        const Array = extern struct { a: [len]T };
+        const name = std.fmt.comptimePrint("array_{s}_{d}", .{ if (T == u8) "uint8_t" else "uint16_t", len });
+
+        comptime {
+            @export(&zigRet, .{ .name = "zig_ret_" ++ name });
+            @export(&zigCheck, .{ .name = "zig_" ++ name });
+        }
+        fn of(x: T) Array {
+            var s: Array = undefined;
+            for (&s.a, 0..) |*e, i| e.* = x + @as(T, @intCast(i));
+            return s;
+        }
+        /// Writes the parts of the result one by one.
+        fn zigRet(x: T) callconv(.c) Array {
+            var i: T = 0;
+            var array: [len]T = undefined;
+            while (i < len) : (i += 1) array[i] = x + i;
+            return .{ .a = array };
+        }
+        fn zigCheck(n: usize, s: Array, t: Array) callconv(.c) void {
+            expect(n == len) catch @panic("test failure: " ++ name);
+            expectEqual(of(80), s) catch @panic("test failure: " ++ name);
+            expectEqual(of(100), t) catch @panic("test failure: " ++ name);
+        }
+        fn run() !void {
+            const c_ret = @extern(*const fn (T) callconv(.c) Array, .{ .name = "c_ret_" ++ name });
+            const c_check = @extern(*const fn (usize, Array, Array) callconv(.c) void, .{ .name = "c_" ++ name });
+            const c_test = @extern(*const fn () callconv(.c) void, .{ .name = "c_test_" ++ name });
+            try expectEqual(of(10), c_ret(10));
+            c_check(len, of(20), of(40));
+            c_test();
+        }
+    };
+}
+
+test "structs of 1 to 16 bytes with one array" {
+    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+
+    inline for (1..17) |len| try ArrayTest(u8, len).run();
+    inline for (1..9) |len| try ArrayTest(u16, len).run();
+}

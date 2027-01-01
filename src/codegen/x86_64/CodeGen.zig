@@ -182043,10 +182043,11 @@ fn genSetMem(
             const mem_size = switch (base) {
                 .frame => |base_fi| mem_size: {
                     assert(disp >= 0);
-                    const frame_abi_size = cg.frame_allocs.items(.abi_size)[@backingInt(base_fi)];
-                    const frame_spill_pad = cg.frame_allocs.items(.spill_pad)[@backingInt(base_fi)];
-                    assert(frame_abi_size - frame_spill_pad - disp >= abi_size);
-                    break :mem_size if (frame_abi_size - frame_spill_pad - disp == abi_size) frame_abi_size else abi_size;
+                    // A value at the end of the slot can also use the padding there, but nothing behind the slot.
+                    const room = cg.getFrameAddrSize(.{ .index = base_fi, .off = disp });
+                    const spill_pad = cg.frame_allocs.items(.spill_pad)[@backingInt(base_fi)];
+                    assert(room - spill_pad >= abi_size);
+                    break :mem_size if (room - spill_pad == abi_size) room else abi_size;
                 },
                 else => abi_size,
             };

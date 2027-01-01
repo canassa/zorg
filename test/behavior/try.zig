@@ -521,3 +521,70 @@ test "look at the error of an error union again after try" {
         try std.testing.expectError(error.Fail, S.inLoop(T, true, 20, 3));
     }
 }
+
+test "a branch without try writes nothing behind the error union" {
+    // The result is at offset 2 of the error union, and a C function returns it in two registers. With 14 bytes it ends
+    // where the slot ends. What lies behind the slot is another matter in every mode, so there are several functions.
+    inline for (.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }) |len| {
+        const S = struct {
+            const Bytes = extern struct { b: [len]u8 };
+            const Numbers = [3]u64;
+
+            noinline fn fail(x: u8) error{Fail}!Bytes {
+                return if (x == 255) error.Fail else .{ .b = @splat(x) };
+            }
+            noinline fn call(x: u8) callconv(.c) Bytes {
+                return .{ .b = @splat(x) };
+            }
+            noinline fn numbers(x: u64) Numbers {
+                return .{ x, x + 1, x + 2 };
+            }
+
+            var sum: u32 = 0;
+            noinline fn add(bytes: Bytes) void {
+                for (bytes.b) |b| sum += b;
+            }
+            var last: u32 = 0;
+            noinline fn keep(n: u32) void {
+                last = n;
+            }
+            var all: [3]Numbers = undefined;
+            noinline fn keepAll(bytes: Bytes, a: *const Numbers, b: *const Numbers, c: *const Numbers) void {
+                add(bytes);
+                all = .{ a.*, b.*, c.* };
+            }
+
+            noinline fn besideParameter(n: u32, x: u8, is_try: bool) error{Fail}!void {
+                add(if (is_try) try fail(x) else call(x));
+                keep(n);
+            }
+            noinline fn besideResults(x: u8, is_try: bool) error{Fail}!void {
+                const a = numbers(0x1234567);
+                const bytes = if (is_try) try fail(x) else call(x);
+                const b = numbers(0x2345678);
+                const c = numbers(0x3456789);
+                keepAll(bytes, &a, &b, &c);
+            }
+            noinline fn beforeResults(x: u8, is_try: bool) error{Fail}!void {
+                const e = fail(x);
+                const a = numbers(0x1234567);
+                const b = numbers(0x2345678);
+                const bytes = if (is_try) try e else call(x);
+                const c = numbers(0x3456789);
+                keepAll(bytes, &a, &b, &c);
+            }
+        };
+        for ([_]bool{ true, false }) |is_try| {
+            S.sum = 0;
+            try S.besideParameter(0x12345678, 3, is_try);
+            try expect(S.last == 0x12345678);
+            for ([_]*const fn (u8, bool) error{Fail}!void{ &S.besideResults, &S.beforeResults }) |function| {
+                try function(3, is_try);
+                for (S.all, [_]u64{ 0x1234567, 0x2345678, 0x3456789 }) |numbers, x|
+                    try expect(numbers[0] == x and numbers[1] == x + 1 and numbers[2] == x + 2);
+            }
+            try expect(S.sum == 3 * 3 * len);
+        }
+        try std.testing.expectError(error.Fail, S.besideResults(255, true));
+    }
+}

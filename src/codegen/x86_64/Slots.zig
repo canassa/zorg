@@ -149,6 +149,7 @@ pub fn runVerified(
     var stages: Stages = .{ .arena = arena_state.allocator(), .insts = insts, .extra = extra, .table = table };
     const before = try stages.copy();
     try SlotCheck.checkCalls(before, interface.calls);
+    try SlotCheck.checkStores(gpa, ip, target, interface, before, frame_sizes);
     runStages(gpa, ip, insts, extra, table, frame_sizes, interface, registers, &stages) catch |err| switch (err) {
         error.LoopNeedsMore => {
             std.debug.print("stack slot check: a loop needs more registers than its jumps back knew\n", .{});

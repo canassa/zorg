@@ -939,6 +939,38 @@ pub fn checkCalls(mir: Mir, calls: []const DeadMoves.Call) Error!void {
     };
 }
 
+/// Every store to a slot has to end inside of it, or it writes to the slot behind it.
+pub fn checkStores(
+    gpa: Allocator,
+    ip: *const InternPool,
+    target: *const std.Target,
+    interface: DeadMoves.Interface,
+    mir: Mir,
+    frame_sizes: []const u31,
+) Error!void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var lower_before: Lower = .{ .target = target, .allocator = gpa, .mir = mir, .cc = interface.cc, .src_loc = .unneeded };
+    var lower_after = lower_before;
+    var check: SlotCheck = try .init(gpa, arena_state.allocator(), ip, interface, &lower_before, &lower_after);
+    defer check.deinit();
+    for (0..mir.instructions.len) |index| {
+        for ((try check.lowered(&lower_before, @intCast(index))).insts) |inst| {
+            // The size of an operand of `lea` says nothing, and a multiplication or division only reads its operand.
+            if (inst.encoding.mnemonic == .lea) continue;
+            switch (kindOf(inst)) {
+                .reads, .writes_ax_dx => continue,
+                else => {},
+            }
+            // Everything that writes memory does it with the first operand.
+            const mem = slotOf(inst.ops[0]) orelse continue;
+            // With an index register the place is not known here, and `slotOf` gives no size.
+            if (mem.frame < bits.FrameIndex.named_count or mem.size == 0) continue;
+            if (mem.off < 0 or @as(i64, mem.off) + mem.size > frame_sizes[mem.frame]) return check.fail(@intCast(index), "a store behind the end of a slot");
+        }
+    }
+}
+
 fn setEdge(check: *SlotCheck, edge: Edge, state: State) Error!bool {
     const gop = try check.edges.getOrPut(check.arena, edge);
     // `join` looks for slots by their place.

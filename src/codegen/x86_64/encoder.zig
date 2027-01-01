@@ -1194,6 +1194,7 @@ pub const test_target: std.Target = .{
         .features = features: {
             @setEvalBranchQuota(10_000);
             var features = std.Target.x86.cpu.x86_64_v3.features;
+            features.addFeature(@backingInt(std.Target.x86.Feature.pclmul));
             features.populateDependencies(&std.Target.x86.all_features);
             break :features features;
         },

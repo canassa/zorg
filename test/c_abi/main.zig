@@ -18916,3 +18916,90 @@ test "aligned structs on the stack" {
     try S.run("array", c_int, extern struct { a: [1]S.Int16 });
     try S.run("int128", i128, extern struct { a: i128 });
 }
+
+test "vectors, structs and large scalars read by @cVaArg" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        fn check(comptime name: []const u8, comptime T: type, x: [10]T) !void {
+            const functions = struct {
+                fn read(expected: *const [10]T, ...) callconv(.c) c_int {
+                    var ap = @cVaStart();
+                    defer @cVaEnd(&ap);
+                    for (expected, 0..) |e, i| {
+                        if (!std.meta.eql(asArray(e), asArray(@cVaArg(&ap, T)))) return @intCast(100 + i);
+                        if (@cVaArg(&ap, c_int) != i) return @intCast(200 + i);
+                    }
+                    return if (@cVaArg(&ap, f64) == 0.5) 0 else 300;
+                }
+                fn asArray(value: T) if (@typeInfo(T) == .vector) [@typeInfo(T).vector.len]@typeInfo(T).vector.child else T {
+                    return value;
+                }
+            };
+            const read = &functions.read;
+            const c_pass = @extern(*const fn (*const @TypeOf(functions.read), *const [10]T) callconv(.c) c_int, .{ .name = "c_pass_variadic_" ++ name });
+            try expectEqual(0, c_pass(read, &x));
+            // zig fmt: off
+            try expectEqual(0, read(
+                &x,
+                x[0], @as(c_int, 0), x[1], @as(c_int, 1), x[2], @as(c_int, 2), x[3], @as(c_int, 3), x[4], @as(c_int, 4),
+                x[5], @as(c_int, 5), x[6], @as(c_int, 6), x[7], @as(c_int, 7), x[8], @as(c_int, 8), x[9], @as(c_int, 9),
+                @as(f64, 0.5),
+            ));
+            // zig fmt: on
+        }
+
+        fn checkVector(comptime len: comptime_int, comptime T: type) !void {
+            var x: [10]@Vector(len, T) = undefined;
+            for (&x, 0..) |*v, i| {
+                var array: [len]T = undefined;
+                for (&array, 1..) |*e, j| e.* = number(T, i * 10 + j);
+                v.* = array;
+            }
+            try check(std.fmt.comptimePrint("{d}_{s}", .{ len, @typeName(T) }), @Vector(len, T), x);
+        }
+
+        fn checkStruct(comptime name: []const u8, comptime T: type) !void {
+            var x: [10]T = undefined;
+            for (&x, 0..) |*s, i| inline for (@typeInfo(T).@"struct".field_names, 1..) |field, j| {
+                if (@FieldType(T, field) == [3]u8) {
+                    @field(s, field) = .{ @intCast(i), @intCast(i + 50), @intCast(i + 100) };
+                } else @field(s, field) = number(@FieldType(T, field), i * 10 + j);
+            };
+            try check("struct_" ++ name, T, x);
+        }
+
+        fn number(comptime T: type, i: usize) T {
+            return switch (@typeInfo(T)) {
+                .float => @floatFromInt(i),
+                .bool => i * i % 7 < 3,
+                // Both halves of a 128-bit integer.
+                else => if (@bitSizeOf(T) == 128) @as(T, @intCast(i)) << 64 | @as(T, @intCast(i + 1)) else @intCast(i),
+            };
+        }
+    };
+    try S.checkVector(1, u8);
+    try S.checkVector(3, u8);
+    try S.checkVector(16, u8);
+    try S.checkVector(3, u32);
+    try S.checkVector(2, f32);
+    try S.checkVector(8, f32);
+    try S.checkVector(8, u64);
+    try S.checkVector(32, bool);
+    if (builtin.os.tag == .linux or builtin.os.tag == .netbsd) try S.checkVector(1, u128);
+    try S.checkStruct("3_u8", extern struct { a: [3]u8 });
+    try S.checkStruct("2_f32", extern struct { a: f32, b: f32 });
+    try S.checkStruct("2_u64", extern struct { a: u64, b: u64 });
+    try S.checkStruct("2_f64", extern struct { a: f64, b: f64 });
+    try S.checkStruct("i32_f64", extern struct { a: i32, b: f64 });
+    try S.checkStruct("f64_i32", extern struct { a: f64, b: i32 });
+    try S.checkStruct("3_u64", extern struct { a: u64, b: u64, c: u64 });
+    try S.checkStruct("i32_align_16", extern struct { a: i32 align(16) });
+    inline for (.{ i128, f80, f128 }) |T| {
+        if (T == f128 and !have_f128) continue;
+        var x: [10]T = undefined;
+        for (&x, 0..) |*v, i| v.* = S.number(T, i);
+        try S.check(@typeName(T), T, x);
+    }
+}

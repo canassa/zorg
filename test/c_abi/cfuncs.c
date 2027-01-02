@@ -17431,4 +17431,35 @@ ALIGNED_STRUCT(two_longs, int64_t, alignas(16) int64_t a; int64_t b;)
 ALIGNED_STRUCT(nested, int, Aligned_int_16 a;)
 ALIGNED_STRUCT(array, int, Aligned_int_16 a[1];)
 ALIGNED_STRUCT(int128, __int128, __int128 a;)
+
+// More arguments than registers. The integers show if the size of an argument is wrong.
+#define PASS_VARIADIC(name, ...) \
+    typedef __VA_ARGS__; \
+    int c_pass_variadic_##name(int (*read)(const PassVariadic_##name *expected, ...), const PassVariadic_##name *x) { \
+        return read(x, x[0], 0, x[1], 1, x[2], 2, x[3], 3, x[4], 4, x[5], 5, x[6], 6, x[7], 7, x[8], 8, x[9], 9, 0.5); \
+    }
+PASS_VARIADIC(1_u8, uint8_t PassVariadic_1_u8 __attribute__((ext_vector_type(1))))
+PASS_VARIADIC(3_u8, uint8_t PassVariadic_3_u8 __attribute__((ext_vector_type(3))))
+PASS_VARIADIC(16_u8, uint8_t PassVariadic_16_u8 __attribute__((ext_vector_type(16))))
+PASS_VARIADIC(3_u32, uint32_t PassVariadic_3_u32 __attribute__((ext_vector_type(3))))
+PASS_VARIADIC(2_f32, float PassVariadic_2_f32 __attribute__((ext_vector_type(2))))
+PASS_VARIADIC(8_f32, float PassVariadic_8_f32 __attribute__((ext_vector_type(8))))
+PASS_VARIADIC(8_u64, uint64_t PassVariadic_8_u64 __attribute__((ext_vector_type(8))))
+PASS_VARIADIC(32_bool, bool PassVariadic_32_bool __attribute__((ext_vector_type(32))))
+PASS_VARIADIC(struct_3_u8, struct { uint8_t a[3]; } PassVariadic_struct_3_u8)
+PASS_VARIADIC(struct_2_f32, struct { float a; float b; } PassVariadic_struct_2_f32)
+PASS_VARIADIC(struct_2_u64, struct { uint64_t a; uint64_t b; } PassVariadic_struct_2_u64)
+PASS_VARIADIC(struct_2_f64, struct { double a; double b; } PassVariadic_struct_2_f64)
+PASS_VARIADIC(struct_i32_f64, struct { int32_t a; double b; } PassVariadic_struct_i32_f64)
+PASS_VARIADIC(struct_f64_i32, struct { double a; int32_t b; } PassVariadic_struct_f64_i32)
+PASS_VARIADIC(struct_3_u64, struct { uint64_t a; uint64_t b; uint64_t c; } PassVariadic_struct_3_u64)
+PASS_VARIADIC(struct_i32_align_16, struct { alignas(16) int32_t a; } PassVariadic_struct_i32_align_16)
+PASS_VARIADIC(i128, __int128 PassVariadic_i128)
+PASS_VARIADIC(f80, long double PassVariadic_f80)
+#if defined __linux__ || defined __NetBSD__
+PASS_VARIADIC(1_u128, unsigned __int128 PassVariadic_1_u128 __attribute__((vector_size(16))))
+#endif
+#ifndef __APPLE__
+PASS_VARIADIC(f128, __float128 PassVariadic_f128)
+#endif
 #endif

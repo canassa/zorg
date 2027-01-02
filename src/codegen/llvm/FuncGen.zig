@@ -1173,13 +1173,130 @@ fn airRetLoad(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!void {
     }
 }
 
-fn airCVaArg(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
+fn airCVaArg(self: *FuncGen, inst: Air.Inst.Index) TodoError!Builder.Value {
+    const zcu = self.object.zcu;
     const ty_op = self.air.instructions.items(.data)[@backingInt(inst)].ty_op;
     const list = try self.resolveInst(ty_op.operand);
     const arg_ty = ty_op.ty;
-    const llvm_arg_ty = try self.object.lowerType(arg_ty, .as_value);
 
-    return self.wip.vaArg(list, llvm_arg_ty, "");
+    // The instruction `va_arg` of LLVM is only complete for small scalars.
+    const is_small_scalar = arg_ty.abiSize(zcu) <= 8 and switch (arg_ty.zigTypeTag(zcu)) {
+        .@"struct", .@"union" => arg_ty.containerLayout(zcu) == .@"packed",
+        .array, .vector => false,
+        else => true,
+    };
+    if (!is_small_scalar) switch (zcu.getTarget().cCallingConvention().?) {
+        .x86_64_sysv, .x86_64_x32 => return self.airCVaArgX86_64SysV(list, arg_ty),
+        else => {},
+    };
+
+    return self.wip.vaArg(list, try self.object.lowerType(arg_ty, .as_value), "");
+}
+
+/// Same as `EmitVAArg` of clang, for types that are passed in up to two registers or in memory.
+fn airCVaArgX86_64SysV(self: *FuncGen, list: Builder.Value, arg_ty: Type) TodoError!Builder.Value {
+    const o = self.object;
+    const zcu = o.zcu;
+    const target = zcu.getTarget();
+    const is_vector = arg_ty.isVector(zcu);
+    const arg_size = arg_ty.abiSize(zcu);
+    const ptr_size = Type.ptrAbiSize(target);
+
+    // The fields of `std.lang.VaListX86_64`.
+    const gp_offset_ptr = list;
+    const fp_offset_ptr = try self.ptraddConst(list, 4);
+    const overflow_arg_area_ptr = try self.ptraddConst(list, 8);
+    const reg_save_area_ptr = try self.ptraddConst(list, 8 + ptr_size);
+
+    const classes = x86_64_abi.classifySystemV(arg_ty, zcu, target, .arg);
+    var gp_count: u32 = 0;
+    var fp_count: u32 = 0;
+    // As a variadic argument, a vector of more than 16 bytes is never in a register.
+    const in_memory = (is_vector and arg_size > 16) or for (classes) |class| switch (class) {
+        .integer => gp_count += 1,
+        .sse, .float, .float_combine => fp_count += 1,
+        .sseup, .none => {},
+        .memory, .x87, .x87up => break true,
+        // A vector of more than 64 `bool`, which LLVM passes one by one.
+        .integer_per_element => return self.todo("@cVaArg with the type '{f}'", .{arg_ty.fmt(zcu)}),
+        else => unreachable,
+    } else false;
+    if (in_memory) {
+        const ptr = try self.nextVaArgInMemoryX86_64SysV(overflow_arg_area_ptr, arg_ty);
+        return self.load(ptr, .none, arg_ty, .normal);
+    }
+    // Without registers for vectors, LLVM passes each element on its own.
+    if (is_vector and fp_count > 0 and (target.cpu.has(.x86, .soft_float) or !target.cpu.has(.x86, .sse2)))
+        return self.todo("@cVaArg with the type '{f}' without SSE2", .{arg_ty.fmt(zcu)});
+
+    const gp_offset = try self.wip.load(.normal, .i32, gp_offset_ptr, .fromByteUnits(4), "");
+    const fp_offset = try self.wip.load(.normal, .i32, fp_offset_ptr, .fromByteUnits(4), "");
+    const new_gp_offset = try self.wip.bin(.add, gp_offset, try o.builder.intValue(.i32, 8 * gp_count), "");
+    const new_fp_offset = try self.wip.bin(.add, fp_offset, try o.builder.intValue(.i32, 16 * fp_count), "");
+    const gp_fits = try self.wip.icmp(.ule, new_gp_offset, try o.builder.intValue(.i32, 6 * 8), "");
+    const fp_fits = try self.wip.icmp(.ule, new_fp_offset, try o.builder.intValue(.i32, 6 * 8 + 8 * 16), "");
+    const fits = if (gp_count == 0) fp_fits else if (fp_count == 0) gp_fits else try self.wip.bin(.@"and", gp_fits, fp_fits, "");
+
+    const registers_block = try self.wip.block(1, "VaArgRegisters");
+    const memory_block = try self.wip.block(1, "VaArgMemory");
+    const done_block = try self.wip.block(2, "VaArgDone");
+    _ = try self.wip.brCond(fits, registers_block, memory_block, .none);
+
+    // The two registers are not always next to each other, so the parts are copied.
+    self.wip.cursor = .{ .block = registers_block };
+    const reg_save_area = try self.wip.load(.normal, .ptr, reg_save_area_ptr, Type.ptrAbiAlignment(target).toLlvm(), "");
+    const gp_ptr = try self.wip.gep(.inbounds, .i8, reg_save_area, &.{gp_offset}, "");
+    const fp_ptr = try self.wip.gep(.inbounds, .i8, reg_save_area, &.{fp_offset}, "");
+    const registers_ptr = try self.buildAlloca(try o.builder.arrayType(2, .i64), arg_ty.abiAlignment(zcu).max(.@"16").toLlvm());
+    var gp_index: u64 = 0;
+    var fp_index: u64 = 0;
+    for (classes, 0..) |class, i| {
+        const src_ptr = switch (class) {
+            .integer => src_ptr: {
+                defer gp_index += 1;
+                break :src_ptr try self.ptraddConst(gp_ptr, 8 * gp_index);
+            },
+            .sse, .float, .float_combine => src_ptr: {
+                defer fp_index += 1;
+                break :src_ptr try self.ptraddConst(fp_ptr, 16 * fp_index);
+            },
+            .sseup => try self.ptraddConst(fp_ptr, 16 * (fp_index - 1) + 8),
+            .none => continue,
+            else => unreachable,
+        };
+        const part = try self.wip.load(.normal, .i64, src_ptr, .fromByteUnits(8), "");
+        _ = try self.wip.store(.normal, part, try self.ptraddConst(registers_ptr, 8 * i), .fromByteUnits(8));
+    }
+    if (gp_count > 0) _ = try self.wip.store(.normal, new_gp_offset, gp_offset_ptr, .fromByteUnits(4));
+    if (fp_count > 0) _ = try self.wip.store(.normal, new_fp_offset, fp_offset_ptr, .fromByteUnits(4));
+    _ = try self.wip.br(done_block);
+
+    self.wip.cursor = .{ .block = memory_block };
+    const memory_ptr = try self.nextVaArgInMemoryX86_64SysV(overflow_arg_area_ptr, arg_ty);
+    _ = try self.wip.br(done_block);
+
+    self.wip.cursor = .{ .block = done_block };
+    const arg_ptr = try self.wip.phi(.ptr, "");
+    arg_ptr.finish(&.{ registers_ptr, memory_ptr }, &.{ registers_block, memory_block }, &self.wip);
+    return self.load(arg_ptr.toValue(), arg_ty.abiAlignment(zcu).min(.@"8"), arg_ty, .normal);
+}
+
+/// Returns the address of the next argument in memory, and moves `overflow_arg_area` to the one after it.
+fn nextVaArgInMemoryX86_64SysV(self: *FuncGen, overflow_arg_area_ptr: Builder.Value, arg_ty: Type) Allocator.Error!Builder.Value {
+    const o = self.object;
+    const zcu = o.zcu;
+    const ptr_align = Type.ptrAbiAlignment(zcu.getTarget()).toLlvm();
+    const alignment = arg_ty.abiAlignment(zcu).toByteUnits().?;
+    var ptr = try self.wip.load(.normal, .ptr, overflow_arg_area_ptr, ptr_align, "");
+    if (alignment > 8) {
+        const usize_ty = try o.lowerType(.usize, .as_value);
+        const end = try self.wip.cast(.ptrtoint, try self.ptraddConst(ptr, alignment - 1), usize_ty, "");
+        const mask = try o.builder.intValue(usize_ty, -@as(i64, @intCast(alignment)));
+        ptr = try self.wip.cast(.inttoptr, try self.wip.bin(.@"and", end, mask, ""), .ptr, "");
+    }
+    const next = try self.ptraddConst(ptr, std.mem.alignForward(u64, arg_ty.abiSize(zcu), 8));
+    _ = try self.wip.store(.normal, next, overflow_arg_area_ptr, ptr_align);
+    return ptr;
 }
 
 fn airCVaCopy(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {

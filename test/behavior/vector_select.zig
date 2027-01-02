@@ -84,7 +84,6 @@ fn testSelect(comptime T: type, comptime len: usize) !void {
     }
 }
 
-/// The compiler crashes there in two cases.
 const is_llvm_aarch64_macos = builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
 
 fn testLengths(comptime T: type) !void {
@@ -109,17 +108,7 @@ test "@select of integers with padding bits" {
 test "@select of floats with a runtime condition" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: "unsupported dynamic vector element"
-    inline for (.{ f16, f32, f64, f128 }) |T| {
-        if (T == f128 and is_llvm_aarch64_macos) continue; // TODO: "Invalid operands for select instruction!"
-        try testLengths(T);
-    }
-}
-
-test "@select of f80 with a runtime condition" {
-    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: "unsupported dynamic vector element"
-    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch != .x86_64) return error.SkipZigTest; // TODO: "Invalid operands for select instruction!"
-    try testLengths(f80);
+    inline for (.{ f16, f32, f64, f80, f128 }) |T| try testLengths(T);
 }
 
 test "@select of pointers and bools with a runtime condition" {
@@ -175,8 +164,7 @@ test "@select with a constant condition" {
         }
     };
     @setEvalBranchQuota(10_000);
-    inline for (.{ u8, i16, f16, u32, f32, u64, f64, u128, f80, *const u64 }) |T| {
-        if (T == f80 and builtin.zig_backend == .stage2_llvm and builtin.cpu.arch != .x86_64) continue; // TODO: as above
+    inline for (.{ u8, i16, f16, u32, f32, u64, f64, u128, f80, f128, *const u64 }) |T| {
         inline for (.{ 1, 2, 3, 4, 8, 16, 33 }) |len| {
             const lhs = array(T, len, 0);
             const rhs = array(T, len, len);

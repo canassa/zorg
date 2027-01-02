@@ -2457,3 +2457,81 @@ test "runtime index into a comptime-known vector" {
     _ = &index;
     try S.doTheTest(index);
 }
+
+test "vectors of floats that the target has no registers for" {
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn splat(comptime V: type, x: @typeInfo(V).vector.child) V {
+            return @splat(x);
+        }
+        noinline fn reverse(comptime V: type, v: V) V {
+            const len = @typeInfo(V).vector.len;
+            return @shuffle(@typeInfo(V).vector.child, v, undefined, std.simd.reverseOrder(std.simd.iota(i32, len)));
+        }
+        /// The elements of `v` in every second place, and a constant in the others.
+        noinline fn withConstants(comptime T: type, comptime len: usize, v: @Vector(len, T)) @Vector(2 * len, T) {
+            comptime var mask: [2 * len]i32 = undefined;
+            comptime for (&mask, 0..) |*m, i| {
+                m.* = if (i % 2 == 0) i / 2 else -1;
+            };
+            return @shuffle(T, v, @as(@Vector(1, T), .{2.5}), mask);
+        }
+        /// All elements of two vectors of different lengths, in turn as long as both have some.
+        noinline fn interleave(comptime T: type, comptime len: usize, a: @Vector(len, T), b: @Vector(len + 1, T)) @Vector(2 * len + 1, T) {
+            comptime var mask: [2 * len + 1]i32 = undefined;
+            comptime for (&mask, 0..) |*m, i| {
+                m.* = if (i % 2 == 0) ~@as(i32, i / 2) else i / 2;
+            };
+            return @shuffle(T, a, b, mask);
+        }
+        noinline fn mod(comptime V: type, a: V, b: V) V {
+            return @mod(a, b);
+        }
+        noinline fn reduce(comptime op: std.lang.ReduceOp, v: anytype) @typeInfo(@TypeOf(v)).vector.child {
+            return @reduce(op, v);
+        }
+
+        fn doTheTest(comptime T: type, comptime len: usize) !void {
+            const V = @Vector(len, T);
+            var a: [len]T = undefined;
+            var b: [len + 1]T = undefined;
+            for (&a, 0..) |*elem, i| elem.* = @as(T, @floatFromInt(i * 7 % 23)) - 9.25;
+            for (&b, 0..) |*elem, i| elem.* = @as(T, @floatFromInt(i)) + 100.5;
+
+            const splatted: [len]T = splat(V, a[0]);
+            for (splatted) |elem| try expectEqual(a[0], elem);
+            const reversed: [len]T = reverse(V, a);
+            for (reversed, 0..) |elem, i| try expectEqual(a[len - 1 - i], elem);
+            const with_constants: [2 * len]T = withConstants(T, len, a);
+            for (with_constants, 0..) |elem, i| try expectEqual(if (i % 2 == 0) a[i / 2] else 2.5, elem);
+            const interleaved: [2 * len + 1]T = interleave(T, len, a, b);
+            for (interleaved, 0..) |elem, i| try expectEqual(if (i % 2 == 0) b[i / 2] else a[i / 2], elem);
+            const remainders: [len]T = mod(V, a, @splat(4));
+            for (remainders, a) |elem, x| {
+                try expect(elem >= 0 and elem < 4);
+                try expectEqual(0, @rem(x - elem, 4));
+            }
+
+            var sum: T = 0;
+            var product: T = 1;
+            var min = a[0];
+            var max = a[0];
+            for (a) |elem| {
+                sum += elem;
+                product *= elem;
+                min = @min(min, elem);
+                max = @max(max, elem);
+            }
+            try expectEqual(sum, reduce(.Add, @as(V, a)));
+            try expectEqual(product, reduce(.Mul, @as(V, a)));
+            try expectEqual(min, reduce(.Min, @as(V, a)));
+            try expectEqual(max, reduce(.Max, @as(V, a)));
+        }
+    };
+    inline for (.{ f80, f128 }) |T| {
+        inline for (.{ 1, 2, 3, 5 }) |len| try S.doTheTest(T, len);
+    }
+}

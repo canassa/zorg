@@ -3722,6 +3722,7 @@ fn airMod(self: *FuncGen, inst: Air.Inst.Index, fast: Builder.FastMathKind) Allo
             break :zero try o.lowerConstRef(zero, inst_ty.abiAlignment(zcu).toLlvm());
         } else try o.builder.zeroInitConst(try o.lowerType(inst_ty, .as_value));
         const ltz = try self.buildFloatCmp(fast, .lt, inst_ty, .{ lhs, zero.toValue() });
+        if (inst_ty.isVector(zcu)) return self.buildVectorSelect(fast, inst_ty, ltz, c, a);
         return self.wip.select(fast, ltz, c, a, "");
     }
     if (scalar_ty.isSignedInt(zcu)) {
@@ -6025,12 +6026,12 @@ fn airSplat(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value 
     const ty_op = self.air.instructions.items(.data)[@backingInt(inst)].ty_op;
     const result_ty = self.typeOfIndex(inst);
     switch (result_ty.zigTypeTag(zcu)) {
-        .vector => {
-            const scalar = try self.resolveInst(ty_op.operand);
-            return self.wip.splatVector(try o.lowerType(result_ty, .as_value), scalar, "");
-        },
-        .array => {
-            assert(isByRef(result_ty, zcu));
+        .vector, .array => {
+            if (!isByRef(result_ty, zcu)) {
+                assert(result_ty.isVector(zcu));
+                const scalar = try self.resolveInst(ty_op.operand);
+                return self.wip.splatVector(try o.lowerType(result_ty, .as_value), scalar, "");
+            }
 
             const result_ptr = try self.buildZigAlloca(result_ty, .none);
             const array_info = result_ty.arrayInfo(zcu);
@@ -6068,7 +6069,39 @@ fn airSelect(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value
     const a = try self.resolveInst(extra.lhs);
     const b = try self.resolveInst(extra.rhs);
 
-    return self.wip.select(.normal, pred, a, b, "");
+    return self.buildVectorSelect(.normal, self.typeOfIndex(inst), pred, a, b);
+}
+
+/// Selects between the elements of two vectors of type `vector_ty` with a vector of bools.
+fn buildVectorSelect(
+    fg: *FuncGen,
+    fast: Builder.FastMathKind,
+    vector_ty: Type,
+    pred: Builder.Value,
+    a: Builder.Value,
+    b: Builder.Value,
+) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const zcu = o.zcu;
+    if (!isByRef(vector_ty, zcu)) return fg.wip.select(fast, pred, a, b, "");
+
+    const elem_ty = vector_ty.childType(zcu);
+    const elem_size = elem_ty.abiSize(zcu);
+    const elem_align = elem_ty.abiAlignment(zcu).toLlvm();
+    // An element of `pred` can be undefined. Then the element of the result may be undefined too, but
+    // not the address of a memory access, so this selects the bytes of the elements and not their
+    // addresses. With bytes, undefined padding of f80 does not make the whole element undefined.
+    const llvm_bytes_ty = try o.builder.vectorType(.normal, @intCast(elem_size), .i8);
+    const result_ptr = try fg.buildZigAlloca(vector_ty, .none);
+    for (0..vector_ty.vectorLen(zcu)) |elem_index| {
+        const offset = elem_index * elem_size;
+        const elem_pred = try fg.wip.extractElement(pred, try o.builder.intValue(.i32, elem_index), "");
+        const elem_a = try fg.wip.load(.normal, llvm_bytes_ty, try fg.ptraddConst(a, offset), elem_align, "");
+        const elem_b = try fg.wip.load(.normal, llvm_bytes_ty, try fg.ptraddConst(b, offset), elem_align, "");
+        const elem = try fg.wip.select(.normal, elem_pred, elem_a, elem_b, "");
+        _ = try fg.wip.store(.normal, elem, try fg.ptraddConst(result_ptr, offset), elem_align);
+    }
+    return result_ptr;
 }
 
 fn airShuffleOne(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
@@ -6080,6 +6113,24 @@ fn airShuffleOne(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
 
     const operand = try fg.resolveInst(unwrapped.operand);
     const mask = unwrapped.mask;
+
+    if (isByRef(unwrapped.result_ty, zcu)) {
+        const elem_ty = unwrapped.result_ty.childType(zcu);
+        const elem_size = elem_ty.abiSize(zcu);
+        const result_ptr = try fg.buildZigAlloca(unwrapped.result_ty, .none);
+        for (mask, 0..) |mask_elem, elem_index| {
+            const elem = switch (mask_elem.unwrap()) {
+                .elem => |idx| try fg.ptraddConst(operand, idx * elem_size),
+                .value => |val| if (Value.fromInterned(val).isUndef(zcu))
+                    continue
+                else
+                    (try fg.resolveValue(.fromInterned(val))).toValue(),
+            };
+            try fg.store(try fg.ptraddConst(result_ptr, elem_index * elem_size), .none, elem, elem_ty, .normal);
+        }
+        return result_ptr;
+    }
+
     const operand_ty = fg.typeOf(unwrapped.operand);
     const llvm_operand_ty = try o.lowerType(operand_ty, .as_value);
     const llvm_result_ty = try o.lowerType(unwrapped.result_ty, .as_value);
@@ -6185,6 +6236,24 @@ fn airShuffleTwo(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
     const unwrapped = fg.air.unwrapShuffleTwo(zcu, inst);
 
     const mask = unwrapped.mask;
+
+    if (isByRef(unwrapped.result_ty, zcu)) {
+        const operand_a = try fg.resolveInst(unwrapped.operand_a);
+        const operand_b = try fg.resolveInst(unwrapped.operand_b);
+        const elem_ty = unwrapped.result_ty.childType(zcu);
+        const elem_size = elem_ty.abiSize(zcu);
+        const result_ptr = try fg.buildZigAlloca(unwrapped.result_ty, .none);
+        for (mask, 0..) |mask_elem, elem_index| {
+            const elem_ptr = switch (mask_elem.unwrap()) {
+                .a_elem => |idx| try fg.ptraddConst(operand_a, idx * elem_size),
+                .b_elem => |idx| try fg.ptraddConst(operand_b, idx * elem_size),
+                .undef => continue,
+            };
+            try fg.store(try fg.ptraddConst(result_ptr, elem_index * elem_size), .none, elem_ptr, elem_ty, .normal);
+        }
+        return result_ptr;
+    }
+
     const llvm_elem_ty = try o.lowerType(unwrapped.result_ty.childType(zcu), .as_value);
     const llvm_mask_ty = try o.builder.vectorType(.normal, @intCast(mask.len), .i32);
     const llvm_poison_mask_elem = try o.builder.poisonConst(.i32);
@@ -6373,9 +6442,11 @@ fn airReduce(fg: *FuncGen, inst: Air.Inst.Index, fast: Builder.FastMathKind) All
     };
     const iterations = operand_ty.vectorLen(zcu);
     const is_by_ref = isByRef(operand_ty, zcu);
+    const init_value = if (is_by_ref)
+        (try o.lowerConstRef(init, scalar_ty.abiAlignment(zcu).toLlvm())).toValue()
+    else
+        init.toValue();
     if (iterations > 1 and is_by_ref) {
-        const init_ref = try o.lowerConstRef(init, scalar_ty.abiAlignment(zcu).toLlvm());
-
         const entry_block = fg.wip.cursor.block;
         const loop_block = try fg.wip.block(2, "reduce.loop");
         const done_block = try fg.wip.block(1, "reduce.loop");
@@ -6392,14 +6463,14 @@ fn airReduce(fg: *FuncGen, inst: Air.Inst.Index, fast: Builder.FastMathKind) All
 
         const next_index = try fg.wip.bin(.@"add nuw", index.toValue(), try o.builder.intValue(.i32, 1), "reduce.next_index");
         index.finish(&.{ try o.builder.intValue(.i32, 0), next_index }, &.{ entry_block, loop_block }, &fg.wip);
-        result.finish(&.{ init_ref.toValue(), next_result }, &.{ entry_block, loop_block }, &fg.wip);
+        result.finish(&.{ init_value, next_result }, &.{ entry_block, loop_block }, &fg.wip);
         const is_done = try fg.wip.icmp(.eq, next_index, try o.builder.intValue(.i32, iterations), "reduce.is_done");
         _ = try fg.wip.brCond(is_done, done_block, loop_block, .none);
 
         fg.wip.cursor = .{ .block = done_block };
         return next_result;
     }
-    var result = init.toValue();
+    var result = init_value;
     for (0..iterations) |index| {
         const index_value = try o.builder.intValue(.i32, index);
         const rhs_elem = if (is_by_ref) rhs_elem: {

@@ -1,6 +1,6 @@
 //! Operations on vectors for which a backend can use a few instructions instead of one element at a
 //! time: shifts, comparisons, `@select` with a constant condition, reading an element at a constant
-//! index, and vectors made from elements.
+//! index, vectors made from elements, and loads and stores of elements that don't fill whole bytes.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -9,6 +9,7 @@ const expect = std.testing.expect;
 fn value(comptime T: type, i: usize) T {
     const n: u128 = @as(u128, i + 1) *% 0x9e3779b97f4a7c15f39cc0605cedc835;
     return switch (@typeInfo(T)) {
+        .bool => (n >> 64) & 1 != 0,
         .int => |int| @bitCast(@as(@Int(.unsigned, int.bits), @truncate(n >> (128 - int.bits)))),
         // Not NaN: the top bits of the exponent are never all set.
         .float => |float| @bitCast(@as(@Int(.unsigned, float.bits), @truncate(n >> (128 - float.bits))) & ~(@as(@Int(.unsigned, float.bits), 1) << (float.bits - 3))),
@@ -121,7 +122,6 @@ fn testVariableShifts(comptime T: type, comptime len: usize) !void {
 }
 
 test "shift each element by its own amount" {
-    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .aarch64) return error.SkipZigTest; // TODO: LLVM gives wrong results in Debug
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64 }) |T| {
         inline for (.{ 1, 2, 3, 4, 8, 16 }) |len| try testVariableShifts(T, len);
     }
@@ -192,7 +192,6 @@ fn testCompare(comptime T: type, comptime len: usize) !void {
 }
 
 test "compare all elements" {
-    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .aarch64) return error.SkipZigTest; // TODO: LLVM gives wrong results in Debug
     inline for (.{ u8, i8, u16, i16, u32, i32, u64, i64, u7, i24, f32, f64 }) |T| {
         inline for (.{ 1, 2, 3, 4, 8, 16, 32 }) |len| try testCompare(T, len);
     }
@@ -319,4 +318,151 @@ fn testInit(comptime T: type) !void {
 
 test "vectors made from elements" {
     inline for (.{ u8, u16, u32, u64, f16, f32, f64 }) |T| try testInit(T);
+}
+
+fn testMemory(comptime T: type, comptime len: usize) !void {
+    const Vector = @Vector(len, T);
+    const S = struct {
+        noinline fn store(p: *Vector, a: *const [len]T) void {
+            p.* = a.*;
+        }
+        noinline fn load(p: *const Vector) [len]T {
+            return p.*;
+        }
+        noinline fn result(a: *const [len]T) Vector {
+            return a.*;
+        }
+        noinline fn param(before: u32, v: Vector, after: u32) [len]T {
+            std.mem.doNotOptimizeAway(before + after);
+            return v;
+        }
+        noinline fn cResult(before: u32, v: Vector, after: u32) callconv(.c) Vector {
+            std.mem.doNotOptimizeAway(before + after);
+            return v;
+        }
+        noinline fn lastElement(v: Vector) Vector {
+            comptime var mask: [len]i32 = @splat(undefined);
+            mask[len - 1] = 0;
+            return @shuffle(T, v, undefined, mask);
+        }
+        noinline fn storeFirstAndLast(p: *Vector, v: Vector, w: Vector) void {
+            comptime var mask: [len]i32 = @splat(undefined);
+            mask[0] = 0;
+            mask[len - 1] = -1;
+            p.* = @shuffle(T, v, w, mask);
+        }
+    };
+    var array: [len]T = undefined;
+    for (&array, 0..) |*elem, i| elem.* = value(T, i);
+
+    // Checks that the bytes around the vector don't change.
+    const size = @sizeOf(Vector);
+    var bytes: [3 * size]u8 align(@alignOf(Vector)) = @splat(0xa5);
+    const p: *Vector = @ptrCast(@alignCast(bytes[size..][0..size]));
+    S.store(p, &array);
+    for (bytes[0..size]) |byte| try expect(byte == 0xa5);
+    for (bytes[2 * size ..]) |byte| try expect(byte == 0xa5);
+    try expect(std.mem.eql(T, &S.load(p), &array));
+
+    // Here the compiler decides how the elements are in memory.
+    const constant: Vector = comptime vector(T, len, 0);
+    try expect(std.mem.eql(T, &S.load(&constant), &array));
+
+    const returned: [len]T = S.result(&array);
+    try expect(std.mem.eql(T, &returned, &array));
+    try expect(std.mem.eql(T, &S.param(1, p.*, 2), &array));
+    // The self-hosted aarch64 backend does not support all of these with the C ABI.
+    if (builtin.zig_backend == .stage2_llvm) {
+        const c_returned: [len]T = S.cResult(1, p.*, 2);
+        try expect(std.mem.eql(T, &c_returned, &array));
+    }
+
+    // The other elements are undefined.
+    const last: [len]T = S.lastElement(p.*);
+    try expect(last[len - 1] == value(T, 0));
+    S.storeFirstAndLast(p, constant, vector(T, len, 5));
+    try expect(S.load(p)[len - 1] == value(T, 5));
+    if (len > 1) try expect(S.load(p)[0] == value(T, 0));
+}
+
+test "vectors in memory whose elements don't fill whole bytes" {
+    inline for (.{ u1, i2, u4, u5, i6, u7, i10, u12, u14, u100 }) |T| {
+        inline for (.{ 1, 2, 3, 6, 8, 10, 12, 14, 24 }) |len| try testMemory(T, len);
+    }
+    inline for (.{ 2, 12, 24, 72, 96 }) |len| {
+        if (builtin.zig_backend == .stage2_x86_64 and len > 64) continue; // TODO
+        try testMemory(bool, len);
+    }
+}
+
+test "undefined elements of a shuffle don't change the others" {
+    const S = struct {
+        noinline fn truncate(p: *@Vector(2, u5), v: @Vector(2, u8)) void {
+            p.* = @truncate(@shuffle(u8, v, undefined, [2]i32{ 1, undefined }));
+        }
+        noinline fn widen(p: *@Vector(6, u12), v: @Vector(2, u8)) void {
+            const w: @Vector(6, u8) = @shuffle(u8, v, @as(@Vector(2, u8), .{ 77, 88 }), [6]i32{ undefined, 1, undefined, 0, -2, undefined });
+            p.* = w;
+        }
+        noinline fn merge(p: *@Vector(3, u7), v: @Vector(2, u8), w: @Vector(4, u8)) void {
+            p.* = @truncate(@shuffle(u8, v, w, [3]i32{ undefined, -4, 1 }));
+        }
+    };
+    var a: @Vector(2, u5) = undefined;
+    S.truncate(&a, .{ 3, 9 });
+    try expect(a[0] == 9);
+    var b: @Vector(6, u12) = undefined;
+    S.widen(&b, .{ 200, 100 });
+    try expect(b[1] == 100 and b[3] == 200 and b[4] == 88);
+    var c: @Vector(3, u7) = undefined;
+    S.merge(&c, .{ 1, 2 }, .{ 3, 4, 5, 6 });
+    try expect(c[1] == 6 and c[2] == 2);
+}
+
+test "tail call of a function that does not return the vector itself" {
+    if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
+    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+
+    inline for (
+        .{ [2]u5, [4]bool, [24]u7, [3]f32, [2]u5, [6]u12, [17]u20 },
+        [_]std.lang.CallingConvention{ .auto, .auto, .auto, .auto, .c, .c, .c },
+    ) |Array, cc| {
+        const Vector = @Vector(@typeInfo(Array).array.len, @typeInfo(Array).array.child);
+        const S = struct {
+            fn callee(a: *const Array, b: *const Array, swap: bool) callconv(cc) Vector {
+                return if (swap) b.* else a.*;
+            }
+            fn tail(a: *const Array, b: *const Array, swap: bool) callconv(cc) Vector {
+                return @call(.always_tail, callee, .{ b, a, swap });
+            }
+        };
+        const a: Array = @splat(if (Array == [4]bool) false else 1);
+        const b: Array = @splat(if (Array == [4]bool) true else 2);
+        var tail: *const @TypeOf(S.tail) = &S.tail;
+        _ = &tail;
+        const x: Array = tail(&a, &b, false);
+        const y: Array = tail(&a, &b, true);
+        for (x, y, b, a) |elem_x, elem_y, elem_b, elem_a| try expect(elem_x == elem_b and elem_y == elem_a);
+    }
+}
+test "tail call of a function that returns a struct" {
+    if (builtin.zig_backend != .stage2_llvm) return error.SkipZigTest;
+    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+
+    const S = struct {
+        a: [5]usize,
+        b: u8,
+
+        fn callee(a: usize, b: u8) @This() {
+            return .{ .a = @splat(a), .b = b };
+        }
+        fn tail(a: usize, b: u8) @This() {
+            return @call(.always_tail, callee, .{ a + 1, b * 2 });
+        }
+    };
+    var tail: *const @TypeOf(S.tail) = &S.tail;
+    _ = &tail;
+    const result = tail(41, 3);
+    for (result.a) |elem| try expect(elem == 42);
+    try expect(result.b == 6);
 }

@@ -794,7 +794,8 @@ fn buildCall(
             const alignment = return_type.abiAlignment(zcu).toLlvm();
             try o.addSRetFnAttributes(&attributes, try o.lowerType(return_type, .in_memory), alignment, .callsite);
 
-            const ptr = try fg.buildZigAlloca(return_type, .none);
+            // The function types are the same, so the callee can write our own result.
+            const ptr = if (opts.modifier == .always_tail) fg.ret_ptr else try fg.buildZigAlloca(return_type, .none);
             try llvm_args.append(fg.gpa, ptr);
             break :sret_alloc ptr;
         },
@@ -1006,6 +1007,12 @@ fn buildCall(
     if (opts.is_unused) return .none;
     if (fn_info.return_type == .noreturn_type and opts.modifier != .always_tail) return .none;
 
+    // Only `ret` can follow a `musttail` call, so `airRet` returns this value without a conversion.
+    if (opts.modifier == .always_tail) return switch (ret_strat) {
+        .void, .sret => .none,
+        .by_val, .mem_cast => call,
+    };
+
     // We exit this `switch` if we have a pointer to the return value.
     const ret_val_ptr: Builder.Value = switch (ret_strat) {
         .void => return .none,
@@ -1099,6 +1106,17 @@ fn airRet(self: *FuncGen, inst: Air.Inst.Index, safety: bool) Allocator.Error!vo
             },
         }
         return;
+    }
+
+    if (un_op.toIndex()) |operand_inst| {
+        if (self.air.instructions.items(.tag)[@backingInt(operand_inst)] == .call_always_tail) {
+            // The function types are the same, so this is already what we have to return.
+            _ = switch (ret_strat) {
+                .void, .sret => try self.wip.retVoid(),
+                .by_val, .mem_cast => try self.wip.ret(try self.resolveInst(un_op)),
+            };
+            return;
+        }
     }
 
     switch (ret_strat) {
@@ -6148,10 +6166,13 @@ fn airShuffleOne(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
     // and poison values elsewhere (in the indices which won't be selected).
     //
     // Otherwise, we lower to *two* `shufflevector` instructions. The first shuffles the runtime
-    // operand with an all-poison vector to extract and correctly position all of the runtime
+    // operand with an all-undef vector to extract and correctly position all of the runtime
     // elements. We also make a constant vector with all of the comptime elements correctly
     // positioned. Then, our second instruction selects elements from those "runtime-or-poison"
     // and "comptime-or-poison" vectors to compute the result.
+    //
+    // Elements of the result that are undefined in Zig must be undef, not poison, because a single
+    // poison element is enough to make a bitcast of the vector to an integer poison.
 
     // This buffer is used primarily for the mask constants.
     const llvm_elem_buf = try gpa.alloc(Builder.Constant, mask.len);
@@ -6162,25 +6183,21 @@ fn airShuffleOne(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
     for (mask, llvm_elem_buf) |mask_elem, *llvm_elem| {
         llvm_elem.* = switch (mask_elem.unwrap()) {
             .elem => llvm_poison_elem,
-            .value => |val| if (!Value.fromInterned(val).isUndef(zcu)) elem: {
-                any_defined_comptime_value = true;
+            .value => |val| elem: {
+                if (!Value.fromInterned(val).isUndef(zcu)) any_defined_comptime_value = true;
                 break :elem try o.lowerValue(val, .as_value);
-            } else llvm_poison_elem,
+            },
         };
     }
     // This vector is like the result, but runtime elements are replaced with poison.
-    const comptime_and_poison: Builder.Value = if (any_defined_comptime_value) vec: {
-        break :vec try o.builder.vectorValue(llvm_result_ty, llvm_elem_buf);
-    } else try o.builder.poisonValue(llvm_result_ty);
+    const comptime_and_poison = try o.builder.vectorValue(llvm_result_ty, llvm_elem_buf);
 
     if (operand_ty.vectorLen(zcu) == mask.len) {
         // input length equals mask/output length, so we lower to one instruction
         for (mask, llvm_elem_buf, 0..) |mask_elem, *llvm_elem, elem_idx| {
             llvm_elem.* = switch (mask_elem.unwrap()) {
                 .elem => |idx| try o.builder.intConst(.i32, idx),
-                .value => |val| if (!Value.fromInterned(val).isUndef(zcu)) mask_val: {
-                    break :mask_val try o.builder.intConst(.i32, mask.len + elem_idx);
-                } else llvm_poison_mask_elem,
+                .value => try o.builder.intConst(.i32, mask.len + elem_idx),
             };
         }
         return fg.wip.shuffleVector(
@@ -6194,19 +6211,22 @@ fn airShuffleOne(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
     for (mask, llvm_elem_buf) |mask_elem, *llvm_elem| {
         llvm_elem.* = switch (mask_elem.unwrap()) {
             .elem => |idx| try o.builder.intConst(.i32, idx),
-            .value => llvm_poison_mask_elem,
+            .value => |val| if (Value.fromInterned(val).isUndef(zcu)) mask_val: {
+                // The first element of the undef vector below.
+                break :mask_val try o.builder.intConst(.i32, operand_ty.vectorLen(zcu));
+            } else llvm_poison_mask_elem,
         };
     }
-    // This vector is like our result, but all comptime-known elements are poison.
+    // This vector is like our result, but all defined comptime-known elements are poison.
     const runtime_and_poison = try fg.wip.shuffleVector(
         operand,
-        try o.builder.poisonValue(llvm_operand_ty),
+        try o.builder.undefValue(llvm_operand_ty),
         try o.builder.vectorValue(llvm_mask_ty, llvm_elem_buf),
         "",
     );
 
     if (!any_defined_comptime_value) {
-        // `comptime_and_poison` is just poison; a second shuffle would be a nop.
+        // `comptime_and_poison` has nothing that we need; a second shuffle would be a nop.
         return runtime_and_poison;
     }
 
@@ -6216,7 +6236,7 @@ fn airShuffleOne(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
             .elem => try o.builder.intConst(.i32, elem_idx),
             .value => |val| if (!Value.fromInterned(val).isUndef(zcu)) mask_val: {
                 break :mask_val try o.builder.intConst(.i32, mask.len + elem_idx);
-            } else llvm_poison_mask_elem,
+            } else try o.builder.intConst(.i32, elem_idx),
         };
     }
     // Merge the runtime and comptime elements with the mask we just built.
@@ -6311,16 +6331,32 @@ fn airShuffleTwo(fg: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Val
     // an initial shuffle if necessary). Now for the easy bit.
 
     const mask_elems = llvm_elem_buf[0..mask.len];
+    var any_undef = false;
     for (mask, mask_elems) |mask_elem, *llvm_mask_elem| {
         llvm_mask_elem.* = switch (mask_elem.unwrap()) {
             .a_elem => |idx| try o.builder.intConst(.i32, idx),
             .b_elem => |idx| try o.builder.intConst(.i32, operand_len + idx),
-            .undef => llvm_poison_mask_elem,
+            .undef => mask_val: {
+                any_undef = true;
+                break :mask_val llvm_poison_mask_elem;
+            },
         };
     }
-    return fg.wip.shuffleVector(
+    const result = try fg.wip.shuffleVector(
         operand_a,
         operand_b,
+        try o.builder.vectorValue(llvm_mask_ty, mask_elems),
+        "",
+    );
+    if (!any_undef) return result;
+
+    // Replace the poison elements with undef, for the same reason as in `airShuffleOne`.
+    for (mask, mask_elems, 0..) |mask_elem, *llvm_mask_elem, elem_idx| {
+        llvm_mask_elem.* = try o.builder.intConst(.i32, if (mask_elem.unwrap() == .undef) mask.len else elem_idx);
+    }
+    return fg.wip.shuffleVector(
+        result,
+        try o.builder.undefValue(try o.lowerType(unwrapped.result_ty, .as_value)),
         try o.builder.vectorValue(llvm_mask_ty, mask_elems),
         "",
     );
@@ -6852,6 +6888,13 @@ fn load(
         return result_ptr;
     }
 
+    if (try vectorAccessInts(o, load_ty)) |ints| {
+        var loaded = try fg.wip.load(access_kind, ints.memory, ptr, llvm_ptr_align, "");
+        if (ints.shift != 0) loaded = try fg.wip.bin(.lshr, loaded, try o.builder.intValue(ints.memory, ints.shift), "");
+        const as_int = try fg.wip.conv(.unsigned, loaded, .unneeded, ints.value, "");
+        return fg.intToVector(as_int, ints.value, load_ty);
+    }
+
     const llvm_access_ty = try o.lowerType(load_ty, .memory_access);
     const llvm_value_ty = try o.lowerType(load_ty, .as_value);
 
@@ -6889,6 +6932,77 @@ fn load(
 
     // `load_ty` is a simple by-val type which requires no special handling.
     return fg.wip.load(access_kind, llvm_value_ty, ptr, llvm_ptr_align, "");
+}
+
+/// LLVM packs the elements of a vector in memory. If they don't fill whole bytes, its loads and stores
+/// of vectors have bugs: a load like `<6 x i12>` is wrong for every target, and on aarch64 without
+/// optimization a store like `<2 x i5>` is too. Clang never emits these. Elements of 1, 2 and 4 bits
+/// are not affected.
+///
+/// So we access such a vector as an integer with the size of the whole vector, and convert it with
+/// `intToVector` and `vectorToInt`. Returns null for all other vectors and types.
+///
+/// A poison element makes the whole integer poison, so elements that are undefined in Zig must be undef.
+fn vectorAccessInts(o: *Object, ty: Type) Allocator.Error!?struct {
+    /// Has the bits of all elements.
+    value: Builder.Type,
+    /// Has padding above these bits, or on big-endian also below them, see `shift`.
+    memory: Builder.Type,
+    /// The elements come first in memory, so on big-endian the padding after them has the low bits.
+    shift: u32,
+} {
+    const zcu = o.zcu;
+    if (!ty.isVector(zcu)) return null;
+    const elem_bits = ty.childType(zcu).bitSize(zcu);
+    if (elem_bits % 8 == 0 or std.math.isPowerOfTwo(elem_bits)) return null;
+    const memory_bits = ty.abiSize(zcu) * 8;
+    // LLVM has no larger integers.
+    if (memory_bits >= 1 << 23) return null;
+    const value_bits = ty.bitSize(zcu);
+    return .{
+        .value = try o.builder.intType(@intCast(value_bits)),
+        .memory = try o.builder.intType(@intCast(memory_bits)),
+        .shift = switch (zcu.getTarget().cpu.arch.endian()) {
+            .little => 0,
+            .big => @intCast(memory_bits - std.mem.alignForward(u64, value_bits, 8)),
+        },
+    };
+}
+
+/// Same as a `bitcast`, but LLVM has bugs with that on big-endian.
+fn intToVector(fg: *FuncGen, int: Builder.Value, int_ty: Builder.Type, vector_ty: Type) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const zcu = o.zcu;
+    const llvm_vector_ty = try o.lowerType(vector_ty, .as_value);
+    if (zcu.getTarget().cpu.arch.endian() == .little) return fg.wip.cast(.bitcast, int, llvm_vector_ty, "");
+
+    const elem_ty = vector_ty.childType(zcu);
+    const llvm_elem_ty = try o.lowerType(elem_ty, .as_value);
+    const len = vector_ty.vectorLen(zcu);
+    var vector = try o.builder.poisonValue(llvm_vector_ty);
+    for (0..len) |index| {
+        const shift = try o.builder.intValue(int_ty, (len - 1 - index) * elem_ty.bitSize(zcu));
+        const elem = try fg.wip.cast(.trunc, try fg.wip.bin(.lshr, int, shift, ""), llvm_elem_ty, "");
+        vector = try fg.wip.insertElement(vector, elem, try o.builder.intValue(.i32, index), "");
+    }
+    return vector;
+}
+
+/// The opposite of `intToVector`.
+fn vectorToInt(fg: *FuncGen, vector: Builder.Value, vector_ty: Type, int_ty: Builder.Type) Allocator.Error!Builder.Value {
+    const o = fg.object;
+    const zcu = o.zcu;
+    if (zcu.getTarget().cpu.arch.endian() == .little) return fg.wip.cast(.bitcast, vector, int_ty, "");
+
+    const elem_ty = vector_ty.childType(zcu);
+    const len = vector_ty.vectorLen(zcu);
+    var int = try o.builder.intValue(int_ty, 0);
+    for (0..len) |index| {
+        const elem = try fg.wip.extractElement(vector, try o.builder.intValue(.i32, index), "");
+        const shift = try o.builder.intValue(int_ty, (len - 1 - index) * elem_ty.bitSize(zcu));
+        int = try fg.wip.bin(.@"or", int, try fg.wip.bin(.@"shl nuw", try fg.wip.cast(.zext, elem, int_ty, ""), shift, ""), "");
+    }
+    return int;
 }
 
 /// Non-atomic, non-bitpacked store of `elem` to pointer `ptr`.
@@ -6930,6 +7044,14 @@ fn store(
     }
 
     assert(elem.typeOfWip(&fg.wip) == try o.lowerType(elem_ty, .as_value));
+
+    if (try vectorAccessInts(o, elem_ty)) |ints| {
+        const as_int = try fg.vectorToInt(elem, elem_ty, ints.value);
+        var extended = try fg.wip.conv(.unsigned, as_int, .unneeded, ints.memory, "");
+        if (ints.shift != 0) extended = try fg.wip.bin(.@"shl nuw", extended, try o.builder.intValue(ints.memory, ints.shift), "");
+        _ = try fg.wip.store(access_kind, extended, ptr, llvm_ptr_align);
+        return;
+    }
 
     const llvm_access_ty = try o.lowerType(elem_ty, .memory_access);
     const llvm_value_ty = try o.lowerType(elem_ty, .as_value);
@@ -7661,6 +7783,18 @@ pub const FnReturnStrat = union(enum) {
 /// completely differently in the function prototype to honor the C ABI, and then
 /// be effectively bitcasted to the actual return type.
 pub fn fnReturnStrat(o: *Object, cc: std.lang.CallingConvention, ret_ty: Type) Allocator.Error!FnReturnStrat {
+    const zcu = o.zcu;
+    const strat = try fnReturnStratForAbi(o, cc, ret_ty);
+    if (strat != .by_val) return strat;
+    // If a vector does not fit in registers, LLVM returns it through memory, with the bugs that we avoid
+    // in `load` and `store`. This only goes wrong if the length is not a power of two. C has no vectors
+    // like this.
+    const ints = try vectorAccessInts(o, ret_ty) orelse return strat;
+    if (std.math.isPowerOfTwo(ret_ty.vectorLen(zcu))) return strat;
+    return if (ret_ty.abiSize(zcu) > 16) .sret else .{ .mem_cast = ints.memory };
+}
+
+fn fnReturnStratForAbi(o: *Object, cc: std.lang.CallingConvention, ret_ty: Type) Allocator.Error!FnReturnStrat {
     const zcu = o.zcu;
     ret_ty.assertHasLayout(zcu);
     if (!ret_ty.hasRuntimeBits(zcu)) return .void;

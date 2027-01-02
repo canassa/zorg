@@ -145,6 +145,7 @@ test {
     _ = @import("behavior/vector.zig");
     _ = @import("behavior/vector_elementwise.zig");
     _ = @import("behavior/vector_mask.zig");
+    _ = @import("behavior/vector_memory.zig");
     _ = @import("behavior/vector_select.zig");
     _ = @import("behavior/void.zig");
     _ = @import("behavior/while.zig");

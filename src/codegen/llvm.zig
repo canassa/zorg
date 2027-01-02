@@ -1424,6 +1424,13 @@ pub const Object = struct {
         return o.debug_types.items[@backingInt(index)];
     }
 
+    /// A pointer can have an array as its child whose size does not fit in `u64`, in bits or even in bytes.
+    /// Debuggers use the length of the array, so the largest value is good enough.
+    fn debugArrayBits(ty: Type, zcu: *const Zcu) u64 {
+        if (ty.zigTypeTag(zcu) != .array) return ty.abiSize(zcu) * 8;
+        return ty.arrayLenIncludingSentinel(zcu) *| debugArrayBits(ty.childType(zcu), zcu);
+    }
+
     /// In codegen logic, instead of calling this directly, use `getDebugType` to get a forward
     /// reference which will be populated only when all necessary type resolution is complete.
     fn lowerDebugType(
@@ -1533,7 +1540,7 @@ pub const Object = struct {
                 o.debug_compile_unit.unwrap().?, // scope
                 0, // line
                 try o.getDebugType(pt, ty.childType(zcu)),
-                ty.abiSize(zcu) * 8,
+                debugArrayBits(ty, zcu),
                 ty.abiAlignment(zcu).toByteUnits().? * 8,
                 try o.builder.metadataTuple(&.{
                     try o.builder.debugSubrange(
@@ -1825,7 +1832,7 @@ pub const Object = struct {
                                 .none => field_ty.abiAlignment(zcu),
                                 else => |a| a,
                             };
-                            const field_offset = struct_type.field_offsets.get(ip)[field_index];
+                            const field_offset: u64 = struct_type.field_offsets.get(ip)[field_index];
                             const field_name = struct_type.field_names.get(ip)[field_index];
                             fields.appendAssumeCapacity(try o.builder.debugMemberType(
                                 try o.builder.metadataString(field_name.toSlice(ip)),

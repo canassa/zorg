@@ -1823,8 +1823,9 @@ fn airSwitchBr(self: *FuncGen, inst: Air.Inst.Index, is_dispatch_loop: bool) Tod
         const min, const max = self.switchCaseItemRange(switch_br) orelse break :jmp_table null;
         const min_int = min.getUnsignedInt(zcu) orelse break :jmp_table null;
         const max_int = max.getUnsignedInt(zcu) orelse break :jmp_table null;
+        // Compare before adding 1: the cases can span all of `u64`.
+        if (max_int - min_int >= max_table_len) break :jmp_table null;
         const table_len = max_int - min_int + 1;
-        if (table_len > max_table_len) break :jmp_table null;
 
         const table_elems = try self.gpa.alloc(Builder.Constant, @intCast(table_len));
         defer self.gpa.free(table_elems);

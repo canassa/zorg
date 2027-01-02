@@ -181003,6 +181003,36 @@ const CopyOptions = struct {
     safety: bool = false,
 };
 
+/// Copies registers to other registers, if some are SSE registers. The two lists can overlap.
+fn genCopySseParts(
+    self: *CodeGen,
+    comptime len: usize,
+    ty: Type,
+    dst_mcv: MCValue,
+    dst_regs: [len]Register,
+    src_mcv: MCValue,
+    src_regs: [len]Register,
+    opts: CopyOptions,
+) InnerError!void {
+    // Write a register only after the other parts no longer need its old value.
+    var order: [len]usize = undefined;
+    var remaining: std.bit_set.Static(len) = .full;
+    for (&order) |*next| {
+        next.* = for (0..len) |index| {
+            if (!remaining.isSet(index)) continue;
+            for (0..len) |other| {
+                if (other != index and remaining.isSet(other) and src_regs[other].id() == dst_regs[index].id()) break;
+            } else break index;
+        } else return self.genCopy(ty, dst_mcv, try self.copyToTmpFrame(ty, src_mcv, opts), opts);
+        remaining.unset(next.*);
+    }
+    const part_tys = try self.splitType(len, ty);
+    for (order) |index| {
+        if (dst_regs[index].id() == src_regs[index].id()) continue;
+        try self.genSetReg(dst_regs[index], part_tys[index], .{ .register = src_regs[index] }, opts);
+    }
+}
+
 fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: CopyOptions) InnerError!void {
     const zcu = self.pt.zcu;
 
@@ -181110,6 +181140,10 @@ fn genCopy(self: *CodeGen, ty: Type, dst_mcv: MCValue, src_mcv: MCValue, opts: C
                     else => unreachable,
                 },
                 dst_tag => |src_regs| {
+                    for (dst_regs, src_regs) |dst_reg, src_reg| {
+                        if (dst_reg.isClass(.sse) or src_reg.isClass(.sse))
+                            return self.genCopySseParts(dst_regs.len, ty, dst_mcv, dst_regs, src_mcv, src_regs, opts);
+                    }
                     var remaining: std.bit_set.Static(dst_regs.len) = .full;
                     var hazard_regs = src_regs;
                     while (!remaining.eql(.empty)) {

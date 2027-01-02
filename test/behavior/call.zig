@@ -1559,3 +1559,28 @@ test "small structs of integers and floats with the calling convention of C" {
         S.Same(S.Mixed).get(&S.mixed(x)),
     ));
 }
+
+test "return a struct argument that is in other registers than the result" {
+    const S = struct {
+        fn check(comptime A: type, comptime B: type) !void {
+            const Pair = extern struct { a: A, b: B };
+            const functions = struct {
+                noinline fn afterFloat(_: f64, x: Pair) callconv(.c) Pair {
+                    return x;
+                }
+                noinline fn afterBoth(_: f64, _: u64, x: Pair) callconv(.c) Pair {
+                    return x;
+                }
+            };
+            const x = functions.afterFloat(1, .{ .a = 2, .b = 3 });
+            try expect(x.a == 2 and x.b == 3);
+            const y = functions.afterBoth(1, 2, .{ .a = 3, .b = 4 });
+            try expect(y.a == 3 and y.b == 4);
+        }
+    };
+    try S.check(f64, f64);
+    try S.check(f64, u64);
+    try S.check(u64, f64);
+    try S.check(u64, u64);
+    try S.check(f32, f64);
+}

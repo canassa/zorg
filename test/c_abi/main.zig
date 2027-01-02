@@ -18738,3 +18738,105 @@ test "structs of 1 to 16 bytes with one array" {
     inline for (1..17) |len| try ArrayTest(u8, len).run();
     inline for (1..9) |len| try ArrayTest(u16, len).run();
 }
+
+test "128-bit integer beside a large vector result" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const S = struct {
+        const V = @Vector(32, u64);
+        const x: u128 = 2 << 64 | 1;
+
+        fn check(v: V, comptime count: usize) !void {
+            const actual: [32]u64 = v;
+            var expected: [32]u64 = @splat(0);
+            for (expected[0 .. 3 + count], 1..) |*e, i| e.* = i;
+            try expectEqual(expected, actual);
+        }
+
+        extern fn c_large_result_int128_3(u64, u64, u64, u128, u64) V;
+        extern fn c_large_result_int128_4(u64, u64, u64, u64, u128, u64) V;
+        extern fn c_large_result_int128_5(u64, u64, u64, u64, u64, u128, u64) V;
+        extern fn c_call_large_result_int128_3(*const @TypeOf(c_large_result_int128_3)) V;
+        extern fn c_call_large_result_int128_4(*const @TypeOf(c_large_result_int128_4)) V;
+        extern fn c_call_large_result_int128_5(*const @TypeOf(c_large_result_int128_5)) V;
+
+        fn result(values: anytype) V {
+            var v: [32]u64 = @splat(0);
+            inline for (values, 0..) |value, i| v[i] = value;
+            return v;
+        }
+        fn zig3(a: u64, b: u64, c: u64, y: u128, z: u64) callconv(.c) V {
+            return result(.{ @as(u64, @truncate(y)), @as(u64, @truncate(y >> 64)), z, a, b, c });
+        }
+        fn zig4(a: u64, b: u64, c: u64, d: u64, y: u128, z: u64) callconv(.c) V {
+            return result(.{ @as(u64, @truncate(y)), @as(u64, @truncate(y >> 64)), z, a, b, c, d });
+        }
+        fn zig5(a: u64, b: u64, c: u64, d: u64, e: u64, y: u128, z: u64) callconv(.c) V {
+            return result(.{ @as(u64, @truncate(y)), @as(u64, @truncate(y >> 64)), z, a, b, c, d, e });
+        }
+    };
+    try S.check(S.c_large_result_int128_3(4, 5, 6, S.x, 3), 3);
+    try S.check(S.c_large_result_int128_4(4, 5, 6, 7, S.x, 3), 4);
+    try S.check(S.c_large_result_int128_5(4, 5, 6, 7, 8, S.x, 3), 5);
+    try S.check(S.c_call_large_result_int128_3(&S.zig3), 3);
+    try S.check(S.c_call_large_result_int128_4(&S.zig4), 4);
+    try S.check(S.c_call_large_result_int128_5(&S.zig5), 5);
+}
+
+test "vectors of 128-bit integers" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const S = struct {
+        fn Test(comptime len: comptime_int) type {
+            return struct {
+                const V = @Vector(len, u128);
+                const name = std.fmt.comptimePrint("vector_{d}_u128", .{len});
+
+                fn zig(i: u64, a: V, b: V, c: V, d: V, e: V, x: f64, f: V, g: V, h: V, j: V, k: u64) callconv(.c) V {
+                    return sum(.{ a, b, c, d, e, f, g, h, j }, i * 10 + k * 11 + @as(u64, @intFromFloat(x)) * 12);
+                }
+                fn sum(vectors: [9]V, last: u64) V {
+                    var result: V = @splat(last);
+                    inline for (vectors, 1..) |v, i| result += v * @as(V, @splat(i));
+                    return result;
+                }
+                fn run() !void {
+                    const c_fn = @extern(*const @TypeOf(zig), .{ .name = "c_" ++ name });
+                    const c_call = @extern(*const fn (*const @TypeOf(zig), V) callconv(.c) V, .{ .name = "c_call_" ++ name });
+                    const start: [2]u128 = .{ 5 << 64 | 9, 6 << 64 | 7 };
+                    var v: [9]V = undefined;
+                    for (&v, 0..) |*e, i| e.* = @as(V, start[0..len].*) + @as(V, @splat(i));
+                    const expected: [len]u128 = sum(v, 67);
+                    const from_c: [len]u128 = c_fn(1, v[0], v[1], v[2], v[3], v[4], 2, v[5], v[6], v[7], v[8], 3);
+                    try expectEqual(expected, from_c);
+                    const from_zig: [len]u128 = c_call(&zig, v[0]);
+                    try expectEqual(expected, from_zig);
+                }
+            };
+        }
+        extern fn c_variadic_vector_1_u128(count: c_int, ...) u64;
+    };
+    try S.Test(1).run();
+
+    const V = @Vector(1, u128);
+    const many = S.c_variadic_vector_1_u128(9, V{1 << 64 | 1}, @as(c_int, 1), V{2 << 64 | 1}, @as(c_int, 2), V{3}, @as(c_int, 3), V{4}, @as(c_int, 4), V{5}, @as(c_int, 5), V{6}, @as(c_int, 6), V{7}, @as(c_int, 7), V{8}, @as(c_int, 8), V{9 << 64 | 9}, @as(c_int, 9));
+    var expected: u64 = 0;
+    for ([9]u64{ 4, 7, 3, 4, 5, 6, 7, 8, 36 }, 1..) |v, i| expected = (expected *% 7 +% v) *% 7 +% i;
+    try expectEqual(expected, many);
+
+    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
+    try S.Test(2).run();
+}
+
+test "vectors of f128 as variadic arguments" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows or !have_f128) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        extern fn c_variadic_vector_2_f128(count: c_int, ...) u64;
+    };
+    const V = @Vector(2, f128);
+    var expected: u64 = 0;
+    for ([3]u64{ 7, 15, 23 }, [3]u64{ 8, 9, 10 }) |v, x| expected = (expected * 7 + v) * 7 + x;
+    try expectEqual(expected, S.c_variadic_vector_2_f128(3, V{ 1, 2 }, @as(f64, 8), V{ 3, 4 }, @as(f64, 9), V{ 5, 6 }, @as(f64, 10)));
+}

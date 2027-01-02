@@ -17333,3 +17333,65 @@ TEST_ARRAY(uint16_t, 5)
 TEST_ARRAY(uint16_t, 6)
 TEST_ARRAY(uint16_t, 7)
 TEST_ARRAY(uint16_t, 8)
+
+#if defined __x86_64__ && !defined _WIN32
+typedef uint64_t LargeResult __attribute__((vector_size(256)));
+typedef unsigned __int128 Vector_1_u128 __attribute__((vector_size(16)));
+typedef unsigned __int128 Vector_2_u128 __attribute__((vector_size(32)));
+
+// LLVM adds a pointer for the result, so there can be only one register left for `x`.
+#define LARGE_RESULT_INT128(n, params, args, values) \
+    LargeResult c_large_result_int128_##n(params unsigned __int128 x, uint64_t y) { \
+        return (LargeResult){x, x >> 64, y args}; \
+    } \
+    LargeResult c_call_large_result_int128_##n(LargeResult (*f)(params unsigned __int128, uint64_t)) { \
+        return f(values ((unsigned __int128)2 << 64) | 1, 3); \
+    }
+#define LIST(...) __VA_ARGS__
+LARGE_RESULT_INT128(3, LIST(uint64_t a, uint64_t b, uint64_t c,), LIST(, a, b, c), LIST(4, 5, 6,))
+LARGE_RESULT_INT128(4, LIST(uint64_t a, uint64_t b, uint64_t c, uint64_t d,), LIST(, a, b, c, d), LIST(4, 5, 6, 7,))
+LARGE_RESULT_INT128(5, LIST(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e,), LIST(, a, b, c, d, e), LIST(4, 5, 6, 7, 8,))
+
+// The last two vectors are on the stack.
+#define INT128_VECTOR(n) \
+    Vector_##n##_u128 c_vector_##n##_u128( \
+        uint64_t i, Vector_##n##_u128 a, Vector_##n##_u128 b, Vector_##n##_u128 c, Vector_##n##_u128 d, Vector_##n##_u128 e, \
+        double x, Vector_##n##_u128 f, Vector_##n##_u128 g, Vector_##n##_u128 h, Vector_##n##_u128 j, uint64_t k \
+    ) { \
+        return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + j * 9 + (unsigned __int128)(i * 10 + k * 11 + (uint64_t)x * 12); \
+    } \
+    Vector_##n##_u128 c_call_vector_##n##_u128(__typeof__(&c_vector_##n##_u128) f, Vector_##n##_u128 v) { \
+        return f(1, v, v + 1, v + 2, v + 3, v + 4, 2.0, v + 5, v + 6, v + 7, v + 8, 3); \
+    }
+INT128_VECTOR(1)
+INT128_VECTOR(2)
+
+uint64_t c_variadic_vector_1_u128(int count, ...) {
+    va_list va;
+    va_start(va, count);
+    uint64_t result = 0;
+    for (int i = 0; i < count; i++) {
+        Vector_1_u128 v = va_arg(va, Vector_1_u128);
+        result = result * 7 + (uint64_t)v[0] + (uint64_t)(v[0] >> 64) * 3;
+        result = result * 7 + va_arg(va, int);
+    }
+    va_end(va);
+    return result;
+}
+
+#ifndef __APPLE__
+typedef __float128 Vector_2_f128 __attribute__((vector_size(32)));
+uint64_t c_variadic_vector_2_f128(int count, ...) {
+    va_list va;
+    va_start(va, count);
+    uint64_t result = 0;
+    for (int i = 0; i < count; i++) {
+        Vector_2_f128 v = va_arg(va, Vector_2_f128);
+        result = result * 7 + (uint64_t)v[0] + (uint64_t)v[1] * 3;
+        result = result * 7 + (uint64_t)va_arg(va, double);
+    }
+    va_end(va);
+    return result;
+}
+#endif
+#endif

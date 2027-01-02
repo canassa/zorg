@@ -7634,6 +7634,30 @@ const ParamTypeIterator = struct {
         const zcu = o.zcu;
         const target = zcu.getTarget();
 
+        // These cases differ from the classes of the ABI.
+        const special: ?Lowering = if (isInt128VectorInMemory(ty, zcu)) lowering: {
+            if (ty.vectorLen(zcu) > 1 or !it.free_regs.tryTake(.{ .gpr = 0, .fpr = 1 })) break :lowering .byref;
+            it.types_buffer[0] = try o.builder.vectorType(.normal, 2, .i64);
+            it.offsets_buffer[0..2].* = .{ 0, 16 };
+            it.types_len = 1;
+            break :lowering .multiple_llvm_types;
+        } else if (it.zig_index >= it.param_types.len and ty.isVector(zcu) and ty.vectorLen(zcu) > 1 and
+            ty.childType(zcu).isRuntimeFloat() and ty.childType(zcu).floatBits(target) == 128)
+            // `va_arg` reads large vectors from memory. For vectors with smaller elements, LLVM knows this.
+            .byref
+        else if (ty.isAbiInt(zcu) and ty.intInfo(zcu).bits == 128 and it.free_regs.tryTake(.{ .gpr = 2, .fpr = 0 }))
+            // LLVM can have one register less than we count, because it adds a pointer for a large vector result. As one
+            // value, both halves of the integer are on the stack then, like in C.
+            .byval
+        else
+            null;
+        if (special) |lowering| {
+            it.zig_index += 1;
+            it.llvm_index += 1;
+            if (lowering == .byref) it.byval_attr = .{};
+            return lowering;
+        }
+
         var used_regs: ParamTypeIterator.Regs = .{ .gpr = 0, .fpr = 0 };
         const classes = x86_64_abi.classifySystemV(ty, zcu, target, .arg);
         const classes_len = std.mem.findScalar(x86_64_abi.Class, classes[0..], .none) orelse classes.len;
@@ -7985,8 +8009,23 @@ fn fnReturnStrat_x86_64_win(o: *Object, ret_ty: Type) Allocator.Error!FnReturnSt
     }
 }
 
+/// Whether Clang passes a vector of 128-bit integers in memory, or as `<2 x i64>` if it has only one element. See
+/// `passInt128VectorsInMem` in Clang. On other systems, it does not change the type.
+fn isInt128VectorInMemory(ty: Type, zcu: *const Zcu) bool {
+    if (!ty.isVector(zcu)) return false;
+    const elem_ty = ty.childType(zcu);
+    if (!elem_ty.isAbiInt(zcu) or elem_ty.intInfo(zcu).bits != 128) return false;
+    return switch (zcu.getTarget().os.tag) {
+        .linux, .netbsd => true,
+        else => false,
+    };
+}
+
 fn fnReturnStrat_x86_64_sysv(o: *Object, ret_ty: Type) Allocator.Error!FnReturnStrat {
     const zcu = o.zcu;
+    if (isInt128VectorInMemory(ret_ty, zcu) and ret_ty.vectorLen(zcu) == 1) {
+        return .{ .mem_cast = try o.builder.vectorType(.normal, 2, .i64) };
+    }
     const classes = x86_64_abi.classifySystemV(ret_ty, zcu, zcu.getTarget(), .ret);
     var types_buffer: [8]Builder.Type = undefined;
     var types_len: u32 = 0;

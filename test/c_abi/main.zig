@@ -18824,7 +18824,6 @@ test "vectors of 128-bit integers" {
     for ([9]u64{ 4, 7, 3, 4, 5, 6, 7, 8, 36 }, 1..) |v, i| expected = (expected *% 7 +% v) *% 7 +% i;
     try expectEqual(expected, many);
 
-    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
     try S.Test(2).run();
 }
 
@@ -18843,7 +18842,7 @@ test "vectors of f128 as variadic arguments" {
 
 test "aligned structs on the stack" {
     if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO: a struct with more alignment than its numbers
 
     const S = struct {
         const Small = extern struct { a: [3]u8 };
@@ -18919,30 +18918,45 @@ test "aligned structs on the stack" {
 
 test "vectors, structs and large scalars read by @cVaArg" {
     if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
-    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
 
     const S = struct {
+        /// `T` as C has it in memory. A vector can have another size there than in Zig.
+        fn InC(comptime T: type) type {
+            if (@typeInfo(T) != .vector) return T;
+            const vector = @typeInfo(T).vector;
+            const len = std.math.ceilPowerOfTwoAssert(usize, vector.len);
+            return if (vector.child == bool) @Int(.unsigned, len) else [len]vector.child;
+        }
+
+        fn inC(comptime T: type, value: T) InC(T) {
+            if (@typeInfo(T) != .vector) return value;
+            const vector = @typeInfo(T).vector;
+            if (vector.child == bool) return @bitCast(value);
+            var result: InC(T) = @splat(0);
+            result[0..vector.len].* = value;
+            return result;
+        }
+
         fn check(comptime name: []const u8, comptime T: type, x: [10]T) !void {
             const functions = struct {
-                fn read(expected: *const [10]T, ...) callconv(.c) c_int {
+                fn read(expected: *const [10]InC(T), ...) callconv(.c) c_int {
                     var ap = @cVaStart();
                     defer @cVaEnd(&ap);
                     for (expected, 0..) |e, i| {
-                        if (!std.meta.eql(asArray(e), asArray(@cVaArg(&ap, T)))) return @intCast(100 + i);
+                        if (!std.meta.eql(e, inC(T, @cVaArg(&ap, T)))) return @intCast(100 + i);
                         if (@cVaArg(&ap, c_int) != i) return @intCast(200 + i);
                     }
                     return if (@cVaArg(&ap, f64) == 0.5) 0 else 300;
                 }
-                fn asArray(value: T) if (@typeInfo(T) == .vector) [@typeInfo(T).vector.len]@typeInfo(T).vector.child else T {
-                    return value;
-                }
             };
             const read = &functions.read;
-            const c_pass = @extern(*const fn (*const @TypeOf(functions.read), *const [10]T) callconv(.c) c_int, .{ .name = "c_pass_variadic_" ++ name });
-            try expectEqual(0, c_pass(read, &x));
+            const c_pass = @extern(*const fn (*const @TypeOf(functions.read), *const [10]InC(T)) callconv(.c) c_int, .{ .name = "c_pass_variadic_" ++ name });
+            var c_x: [10]InC(T) align(64) = undefined;
+            for (&c_x, x) |*c, value| c.* = inC(T, value);
+            try expectEqual(0, c_pass(read, &c_x));
             // zig fmt: off
             try expectEqual(0, read(
-                &x,
+                &c_x,
                 x[0], @as(c_int, 0), x[1], @as(c_int, 1), x[2], @as(c_int, 2), x[3], @as(c_int, 3), x[4], @as(c_int, 4),
                 x[5], @as(c_int, 5), x[6], @as(c_int, 6), x[7], @as(c_int, 7), x[8], @as(c_int, 8), x[9], @as(c_int, 9),
                 @as(f64, 0.5),
@@ -18978,7 +18992,20 @@ test "vectors, structs and large scalars read by @cVaArg" {
                 else => if (@bitSizeOf(T) == 128) @as(T, @intCast(i)) << 64 | @as(T, @intCast(i + 1)) else @intCast(i),
             };
         }
+
+        fn readConstants(count: c_int, ...) callconv(.c) c_int {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            if (count != 2) return 1;
+            if (@cVaArg(&ap, @Vector(1, u8))[0] != 12) return 2;
+            if (@cVaArg(&ap, c_int) != 56) return 3;
+            if (@cVaArg(&ap, @Vector(1, u8))[0] != 34) return 4;
+            return if (@cVaArg(&ap, c_int) == 78) 0 else 5;
+        }
+        extern fn c_pass_variadic_constants(read: *const @TypeOf(readConstants)) c_int;
     };
+    try expectEqual(0, S.c_pass_variadic_constants(&S.readConstants));
+    try expectEqual(0, S.readConstants(2, @Vector(1, u8){12}, @as(c_int, 56), @Vector(1, u8){34}, @as(c_int, 78)));
     try S.checkVector(1, u8);
     try S.checkVector(3, u8);
     try S.checkVector(16, u8);
@@ -18995,11 +19022,238 @@ test "vectors, structs and large scalars read by @cVaArg" {
     try S.checkStruct("i32_f64", extern struct { a: i32, b: f64 });
     try S.checkStruct("f64_i32", extern struct { a: f64, b: i32 });
     try S.checkStruct("3_u64", extern struct { a: u64, b: u64, c: u64 });
-    try S.checkStruct("i32_align_16", extern struct { a: i32 align(16) });
+    // TODO: our x86_64 backend does not compile a call with a struct that has more alignment than its numbers.
+    if (builtin.zig_backend != .stage2_x86_64) try S.checkStruct("i32_align_16", extern struct { a: i32 align(16) });
     inline for (.{ i128, f80, f128 }) |T| {
         if (T == f128 and !have_f128) continue;
         var x: [10]T = undefined;
         for (&x, 0..) |*v, i| v.* = S.number(T, i);
         try S.check(@typeName(T), T, x);
     }
+}
+
+/// See `TEST_SMALL_VECTOR` in cfuncs.c.
+fn SmallVectorTest(comptime T: type, comptime len: comptime_int) type {
+    return struct {
+        const V = @Vector(len, T);
+        const name = std.fmt.comptimePrint("add_vector_{d}_{s}", .{ len, @typeName(T) });
+
+        comptime {
+            @export(&zigAdd, .{ .name = "zig_" ++ name });
+        }
+        fn zigAdd(n: usize, a: V, b: V, i: usize) callconv(.c) V {
+            expect(n == len and i == 5) catch @panic("test failure: " ++ name);
+            return add(a, b);
+        }
+        fn add(a: V, b: V) V {
+            return if (@typeInfo(T) == .float) a + b else a +% b;
+        }
+        fn run() !void {
+            const c_add = @extern(*const fn (usize, V, V, usize) callconv(.c) V, .{ .name = "c_" ++ name });
+            const c_test = @extern(*const fn () callconv(.c) void, .{ .name = "c_test_" ++ name });
+            var a: [len]T = undefined;
+            var b: [len]T = undefined;
+            var sum: [len]T = undefined;
+            for (&a, &b, &sum, 0..) |*x, *y, *z, i| {
+                x.* = @as(u8, @intCast(90 + i));
+                y.* = @as(u8, @intCast(110 + 3 * i));
+                z.* = if (@typeInfo(T) == .float) x.* + x.* + y.* + y.* else x.* +% x.* +% y.* +% y.*;
+            }
+            const result = c_add(len, add(a, a), b, 5);
+            try expectEqual(sum, @as([len]T, add(result, b)));
+            c_test();
+        }
+    };
+}
+
+test "functions that compute with vectors of 1 to 4 bytes" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    inline for (1..5) |len| try SmallVectorTest(u8, len).run();
+    inline for (1..3) |len| try SmallVectorTest(u16, len).run();
+    try SmallVectorTest(u32, 1).run();
+    try SmallVectorTest(f32, 1).run();
+}
+
+const variadic_structs = struct {
+    const Byte = extern struct { a: u8 };
+    const Big = extern struct { a: u64, b: f64, c: u64 };
+    const Ints = extern struct { a: i32, b: i32 };
+    const Floats = extern struct { a: f32, b: f32 };
+    const Mixed = extern struct { a: i32, b: f64 };
+};
+
+test "structs read by a variadic function" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // TODO
+
+    const S = variadic_structs;
+    const static = struct {
+        extern fn c_pass_variadic_structs(read: *const fn (c_int, ...) callconv(.c) void) void;
+
+        /// Reads what `c_variadic_structs` reads.
+        fn read(count: c_int, ...) callconv(.c) void {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            for (0..@intCast(count)) |_| readGroup(&ap) catch @panic("test failure");
+        }
+        fn readGroup(ap: *std.lang.VaList) !void {
+            try expectEqual(1, @cVaArg(ap, c_int));
+            try expectEqual(S.Byte{ .a = 12 }, @cVaArg(ap, S.Byte));
+            try expectEqual(S.Byte{ .a = 12 }, @cVaArg(ap, S.Byte));
+            try expectEqual(S.Big{ .a = 2, .b = 3, .c = 4 }, @cVaArg(ap, S.Big));
+            try expectEqual(S.Ints{ .a = 5, .b = -6 }, @cVaArg(ap, S.Ints));
+            try expectEqual(S.Floats{ .a = 7, .b = -8 }, @cVaArg(ap, S.Floats));
+            try expectEqual(S.Mixed{ .a = 9, .b = -10 }, @cVaArg(ap, S.Mixed));
+            try expectEqual(11, @cVaArg(ap, f64));
+        }
+    };
+    static.c_pass_variadic_structs(&static.read);
+}
+
+const VariadicVectors = struct {
+    /// Reads 10 vectors, each after an integer that shows if the size of a vector is wrong.
+    fn read(comptime len: comptime_int, comptime T: type) fn ([*]T, ...) callconv(.c) void {
+        return struct {
+            fn read(out: [*]T, ...) callconv(.c) void {
+                var ap = @cVaStart();
+                defer @cVaEnd(&ap);
+                for (0..10) |i| {
+                    expectEqual(@as(c_int, @intCast(i)), @cVaArg(&ap, c_int)) catch @panic("test failure");
+                    out[i * len ..][0..len].* = @cVaArg(&ap, @Vector(len, T));
+                }
+                expectEqual(10, @cVaArg(&ap, c_int)) catch @panic("test failure");
+            }
+        }.read;
+    }
+
+    fn check(comptime len: comptime_int, comptime T: type) !void {
+        const V = @Vector(len, T);
+        const Read = @TypeOf(read(len, T));
+        const name = std.fmt.comptimePrint("{d}_{s}", .{ len, @typeName(T) });
+        const c_read = @extern(*const Read, .{ .name = "c_read_variadic_vectors_" ++ name });
+        const c_pass = @extern(*const fn (*const Read, [*]T, [*]const T) callconv(.c) void, .{
+            .name = "c_pass_variadic_vectors_" ++ name,
+        });
+
+        var in: [10 * len]T = undefined;
+        for (&in, 1..) |*x, i| x.* = if (@typeInfo(T) == .float) @floatFromInt(i) else @truncate(i);
+        var v: [10]V = undefined;
+        for (&v, 0..) |*x, i| x.* = in[i * len ..][0..len].*;
+
+        var out: [10 * len]T = undefined;
+        pass(c_read, &out, v);
+        try expectEqual(in, out);
+
+        out = undefined;
+        pass(&read(len, T), &out, v);
+        try expectEqual(in, out);
+        out = undefined;
+        c_pass(&read(len, T), &out, &in);
+        try expectEqual(in, out);
+    }
+
+    fn pass(f: anytype, out: anytype, v: anytype) void {
+        f(
+            out,
+            @as(c_int, 0),
+            v[0],
+            @as(c_int, 1),
+            v[1],
+            @as(c_int, 2),
+            v[2],
+            @as(c_int, 3),
+            v[3],
+            @as(c_int, 4),
+            v[4],
+            @as(c_int, 5),
+            v[5],
+            @as(c_int, 6),
+            v[6],
+            @as(c_int, 7),
+            v[7],
+            @as(c_int, 8),
+            v[8],
+            @as(c_int, 9),
+            v[9],
+            @as(c_int, 10),
+        );
+    }
+};
+
+test "vectors as variadic arguments" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // TODO
+
+    try VariadicVectors.check(1, u8);
+    try VariadicVectors.check(3, u8);
+    try VariadicVectors.check(4, u8);
+    try VariadicVectors.check(8, u8);
+    try VariadicVectors.check(16, u8);
+    try VariadicVectors.check(32, u8);
+    try VariadicVectors.check(6, u16);
+    try VariadicVectors.check(2, u32);
+    try VariadicVectors.check(3, u32);
+    try VariadicVectors.check(4, u32);
+    try VariadicVectors.check(1, u64);
+    try VariadicVectors.check(2, f32);
+    try VariadicVectors.check(4, f32);
+    try VariadicVectors.check(2, f64);
+    try VariadicVectors.check(4, f64);
+    try VariadicVectors.check(8, f64);
+}
+
+test "small vectors after the registers are used up" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const S = struct {
+        const V = @Vector(2, u32);
+        const F = fn (V, V, V, V, V, V, V, V, V, V, c_int, V, c_int) callconv(.c) c_int;
+        extern fn c_sum_vectors(V, V, V, V, V, V, V, V, V, V, c_int, V, c_int) c_int;
+        extern fn c_call_sum_vectors(f: *const F) c_int;
+
+        fn sum(a: V, b: V, c: V, d: V, e: V, f: V, g: V, h: V, i: V, j: V, k: c_int, l: V, m: c_int) callconv(.c) c_int {
+            const weights: V = .{ 1, 10 };
+            const total = a + b + c + d + e + f + g + h + i * @as(V, @splat(2)) + j * @as(V, @splat(3)) + l * @as(V, @splat(4));
+            return @as(c_int, @intCast(@reduce(.Add, total * weights))) + k * 5 + m * 6;
+        }
+    };
+    const expected = S.sum(.{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 }, .{ 7, 8 }, .{ 9, 10 }, .{ 11, 12 }, .{ 13, 14 }, .{ 15, 16 }, .{ 17, 18 }, .{ 19, 20 }, 21, .{ 22, 23 }, 24);
+    try expectEqual(expected, S.c_sum_vectors(.{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 }, .{ 7, 8 }, .{ 9, 10 }, .{ 11, 12 }, .{ 13, 14 }, .{ 15, 16 }, .{ 17, 18 }, .{ 19, 20 }, 21, .{ 22, 23 }, 24));
+    try expectEqual(expected, S.c_call_sum_vectors(&S.sum));
+}
+
+test "long vectors of bool on the stack" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const S = struct {
+        fn Test(comptime len: comptime_int) type {
+            return struct {
+                const V = @Vector(len, bool);
+                const Int = @Int(.unsigned, len);
+                const name = std.fmt.comptimePrint("stack_{d}_bools", .{len});
+                const values: [2]Int = .{ std.math.maxInt(Int) / 3, std.math.maxInt(Int) / 7 };
+
+                fn zig(out: *[2]V, a: c_int, b: c_int, c: c_int, d: c_int, e: c_int, i: c_int, x: V, j: c_int, y: V) callconv(.c) c_int {
+                    out.* = .{ x, y };
+                    return a + b + c + d + e + i * 10 + j * 100;
+                }
+                fn check(result: c_int, out: [2]V) !void {
+                    try expectEqual(325, result);
+                    for (values, out) |expected, actual| try expect(expected == @as(Int, @bitCast(actual)));
+                }
+                fn run() !void {
+                    const c_fn = @extern(*const @TypeOf(zig), .{ .name = "c_" ++ name });
+                    const c_call = @extern(*const fn (*const @TypeOf(zig), *const [2]V, *[2]V) callconv(.c) c_int, .{ .name = "c_call_" ++ name });
+                    // C aligns these vectors to their size, Zig at most to the size of a register.
+                    const in: [2]V align(64) = .{ @bitCast(values[0]), @bitCast(values[1]) };
+                    var out: [2]V align(64) = undefined;
+                    try check(c_fn(&out, 1, 1, 1, 1, 1, 2, in[0], 3, in[1]), out);
+                    out = undefined;
+                    try check(c_call(&zig, &in, &out), out);
+                }
+            };
+        }
+    };
+    inline for (.{ 129, 256, 512 }) |len| try S.Test(len).run();
 }

@@ -457,3 +457,228 @@ test "large variable arguments on x86_64" {
     _ = &float;
     try expect(quad(0, float, float + 1) == 12);
 }
+
+test "vectors and structs as variadic arguments" {
+    switch (builtin.zig_backend) {
+        .stage2_x86_64 => {},
+        else => return error.SkipZigTest, // TODO
+    }
+
+    const S = struct {
+        fn Reader(comptime T: type) type {
+            return struct {
+                // The integers show if the size of an argument is wrong. There are more arguments than registers.
+                fn read(expected: *const [10]T, ...) callconv(.c) c_int {
+                    var ap = @cVaStart();
+                    defer @cVaEnd(&ap);
+                    for (expected, 0..) |x, i| {
+                        if (@cVaArg(&ap, c_int) != i) return @intCast(i);
+                        const arg = @cVaArg(&ap, T);
+                        if (!std.meta.eql(asArray(arg), asArray(x))) return @intCast(100 + i);
+                    }
+                    return @cVaArg(&ap, c_int);
+                }
+                fn ignore(_: c_int, ...) callconv(.c) c_int {
+                    var ap = @cVaStart();
+                    defer @cVaEnd(&ap);
+                    _ = @cVaArg(&ap, T);
+                    _ = @cVaArg(&ap, T);
+                    return @cVaArg(&ap, c_int);
+                }
+            };
+        }
+
+        fn asArray(x: anytype) switch (@typeInfo(@TypeOf(x))) {
+            .vector => |v| [v.len]v.child,
+            else => @TypeOf(x),
+        } {
+            return x;
+        }
+
+        fn check(v: anytype) !void {
+            const R = Reader(@TypeOf(v[0]));
+            try std.testing.expectEqual(1000, R.read(
+                &v,
+                @as(c_int, 0),
+                v[0],
+                @as(c_int, 1),
+                v[1],
+                @as(c_int, 2),
+                v[2],
+                @as(c_int, 3),
+                v[3],
+                @as(c_int, 4),
+                v[4],
+                @as(c_int, 5),
+                v[5],
+                @as(c_int, 6),
+                v[6],
+                @as(c_int, 7),
+                v[7],
+                @as(c_int, 8),
+                v[8],
+                @as(c_int, 9),
+                v[9],
+                @as(c_int, 1000),
+            ));
+            try std.testing.expectEqual(77, R.ignore(0, v[0], v[1], @as(c_int, 77)));
+        }
+
+        fn checkVector(comptime len: comptime_int, comptime T: type) !void {
+            var v: [10]@Vector(len, T) = undefined;
+            for (&v, 0..) |*x, i| {
+                var array: [len]T = undefined;
+                for (&array, 1..) |*elem, j| elem.* = if (@typeInfo(T) == .float) @floatFromInt(i * len + j) else @intCast(i * len + j);
+                x.* = array;
+            }
+            try check(v);
+        }
+
+        fn checkStruct(comptime T: type) !void {
+            var v: [10]T = undefined;
+            for (&v, 0..) |*x, i| inline for (@typeInfo(T).@"struct".field_names, 1..) |name, j| {
+                @field(x, name) = if (@typeInfo(@FieldType(T, name)) == .float) @floatFromInt(i * 10 + j) else @intCast(i * 10 + j);
+            };
+            try check(v);
+        }
+    };
+
+    try S.checkVector(16, u8);
+    try S.checkVector(4, i32);
+    try S.checkVector(4, f32);
+    try S.checkVector(2, f64);
+    if (builtin.os.tag != .windows) {
+        try S.checkVector(1, u8);
+        try S.checkVector(4, u8);
+        try S.checkVector(2, i32);
+        try S.checkVector(3, u32);
+        try S.checkVector(8, f32);
+        try S.checkVector(8, u64);
+    }
+    try S.checkStruct(extern struct { a: i32, b: i32 });
+    try S.checkStruct(extern struct { a: f32 });
+    try S.checkStruct(extern struct { a: f32, b: f32, c: f32 });
+    try S.checkStruct(extern struct { a: f64, b: f64 });
+    try S.checkStruct(extern struct { a: i32, b: f64 });
+    try S.checkStruct(extern struct { a: f64, b: i32 });
+    try S.checkStruct(extern struct { a: u64, b: u64 });
+    try S.checkStruct(extern struct { a: u64, b: f64, c: u64 });
+    try S.checkStruct(extern struct { a: f64, b: f64, c: f64, d: f64 });
+    try S.checkStruct(extern struct { a: u128 });
+    const Large = extern struct { a: [1024]u8, b: u64 };
+    try S.check(@as([10]Large, @splat(.{ .a = @splat(5), .b = 6 })));
+    try S.check(@as([10]i128, .{ -1, 2, -3, 4, 5, 6, 7, 8, 9, std.math.minInt(i128) }));
+    if (!builtin.os.tag.isDarwin()) try S.check(@as([10]f128, .{ -1, 2, -3, 4, 5, 6, 7, 8, 9, 0.5 }));
+}
+
+test "list of variable arguments read by another function" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest; // TODO
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_llvm and !builtin.os.tag.isDarwin() and builtin.cpu.arch.isAARCH64()) {
+        // https://github.com/ziglang/zig/issues/14096
+        return error.SkipZigTest;
+    }
+    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .windows and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // TODO
+    if (builtin.cpu.arch == .s390x and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/21350
+    if (builtin.cpu.arch.isSPARC() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/23718
+    if (builtin.cpu.arch.isRISCV() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest; // https://github.com/ziglang/zig/issues/25064
+
+    const S = struct {
+        // Both functions read arguments from registers, and then from the stack.
+        noinline fn readMore(ap: *std.lang.VaList, count: usize) f64 {
+            var sum: f64 = 0;
+            for (0..count) |i| {
+                const factor: f64 = @floatFromInt(i + 1);
+                sum += factor * @as(f64, @floatFromInt(@cVaArg(ap, c_int)));
+                sum += factor * 1000 * @cVaArg(ap, f64);
+            }
+            return sum;
+        }
+        fn read(count: c_int, ...) callconv(.c) f64 {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            const first = readMore(&ap, 2);
+            const middle = @cVaArg(&ap, c_int);
+            const rest = readMore(&ap, @intCast(count - 2));
+            return first + @as(f64, @floatFromInt(middle)) * 1000000 + rest;
+        }
+    };
+    const int: c_int = 1;
+    const float: f64 = 0.5;
+    try std.testing.expectEqual(3 * (1 + 500) + 7 * 1000000 + 55 * (1 + 500), S.read(
+        12,
+        int,
+        float,
+        int,
+        float,
+        @as(c_int, 7),
+        int,
+        float,
+        int,
+        float,
+        int,
+        float,
+        int,
+        float,
+        int,
+        float,
+        int,
+        float,
+        int,
+        float,
+        int,
+        float,
+        int,
+        float,
+        int,
+        float,
+    ));
+}
+
+test "list of vectors and structs read by another function" {
+    switch (builtin.zig_backend) {
+        .stage2_x86_64 => {},
+        else => return error.SkipZigTest, // TODO
+    }
+
+    const S = struct {
+        const Mixed = extern struct { a: i32, b: f64 };
+        noinline fn sum(ap: *std.lang.VaList, count: usize) f64 {
+            var total: f64 = 0;
+            for (0..count) |_| {
+                const mixed = @cVaArg(ap, Mixed);
+                const vector = @cVaArg(ap, @Vector(4, f32));
+                total = total * 2 + @as(f64, @floatFromInt(mixed.a)) + mixed.b + vector[0] * vector[3];
+            }
+            return total;
+        }
+        fn read(count: c_int, ...) callconv(.c) f64 {
+            var ap = @cVaStart();
+            defer @cVaEnd(&ap);
+            return sum(&ap, 1) * 1000 + sum(&ap, @intCast(count - 1));
+        }
+    };
+    const mixed: S.Mixed = .{ .a = 3, .b = 0.5 };
+    const vector: @Vector(4, f32) = .{ 2, 0, 0, 5 };
+    // There are four arguments of each type in registers.
+    try std.testing.expectEqual(13.5 * 1000 + 13.5 * 127, S.read(
+        8,
+        mixed,
+        vector,
+        mixed,
+        vector,
+        mixed,
+        vector,
+        mixed,
+        vector,
+        mixed,
+        vector,
+        mixed,
+        vector,
+        mixed,
+        vector,
+        mixed,
+        vector,
+    ));
+}

@@ -17462,4 +17462,144 @@ PASS_VARIADIC(1_u128, unsigned __int128 PassVariadic_1_u128 __attribute__((vecto
 #ifndef __APPLE__
 PASS_VARIADIC(f128, __float128 PassVariadic_f128)
 #endif
+
+// No memory is shared here, so the size of a vector in Zig does not matter.
+int c_pass_variadic_constants(int (*read)(int count, ...)) {
+    PassVariadic_1_u8 a, b;
+    a[0] = 12;
+    b[0] = 34;
+    return read(2, a, 56, b, 78);
+}
+#endif
+
+// Vectors of 1 to 4 bytes are in general purpose registers on x86_64, but the functions compute with them.
+#define TEST_SMALL_VECTOR(T, N) \
+Vector_##N##_##T zig_add_vector_##N##_##T(size_t, Vector_##N##_##T, Vector_##N##_##T, size_t); \
+Vector_##N##_##T c_add_vector_##N##_##T(size_t n, Vector_##N##_##T a, Vector_##N##_##T b, size_t i) { \
+    assert_or_panic(n == N && i == 5); \
+    return a + b; \
+} \
+void c_test_add_vector_##N##_##T(void) { \
+    Vector_##N##_##T a, b, sum; \
+    for (int i = 0; i < N; i++) { \
+        a[i] = 100 + i; \
+        b[i] = 120 + 2 * i; \
+    } \
+    sum = zig_add_vector_##N##_##T(N, a + a, b, 5); \
+    for (int i = 0; i < N; i++) { \
+        a[i] = a[i] + a[i] + b[i]; \
+        assert_or_panic(sum[i] == a[i]); \
+    } \
+}
+TEST_SMALL_VECTOR(u8, 1)
+TEST_SMALL_VECTOR(u8, 2)
+TEST_SMALL_VECTOR(u8, 3)
+TEST_SMALL_VECTOR(u8, 4)
+TEST_SMALL_VECTOR(u16, 1)
+TEST_SMALL_VECTOR(u16, 2)
+TEST_SMALL_VECTOR(u32, 1)
+TEST_SMALL_VECTOR(f32, 1)
+
+struct VariadicByte {
+    uint8_t a;
+};
+struct VariadicBig {
+    uint64_t a;
+    double b;
+    uint64_t c;
+};
+struct VariadicInts {
+    int32_t a;
+    int32_t b;
+};
+struct VariadicFloats {
+    float a;
+    float b;
+};
+struct VariadicMixed {
+    int32_t a;
+    double b;
+};
+void c_pass_variadic_structs(void (*read)(int count, ...)) {
+    struct VariadicByte byte = {12};
+    struct VariadicBig big = {2, 3, 4};
+    struct VariadicInts ints = {5, -6};
+    struct VariadicFloats floats = {7, -8};
+    struct VariadicMixed mixed = {9, -10};
+    read(
+        2, 1, byte, byte, big, ints, floats, mixed, 11.0, 1, byte, byte, big, ints, floats, mixed, 11.0
+    );
+}
+
+/* The integers show if the size of a vector is wrong. There are more vectors than registers for them. */
+#define VARIADIC_VECTORS(len, name, type) \
+    void c_read_variadic_vectors_##len##_##name(type *out, ...) { \
+        va_list ap; \
+        va_start(ap, out); \
+        for (int i = 0; i < 10; i++) { \
+            assert_or_panic(va_arg(ap, int) == i); \
+            Vector_##len##_##name v = va_arg(ap, Vector_##len##_##name); \
+            memcpy(out + i * len, &v, len * sizeof(type)); \
+        } \
+        assert_or_panic(va_arg(ap, int) == 10); \
+        va_end(ap); \
+    } \
+    void c_pass_variadic_vectors_##len##_##name(void (*read)(type *out, ...), type *out, const type *in) { \
+        Vector_##len##_##name v[10]; \
+        for (int i = 0; i < 10; i++) memcpy(&v[i], in + i * len, len * sizeof(type)); \
+        read(out, 0, v[0], 1, v[1], 2, v[2], 3, v[3], 4, v[4], 5, v[5], 6, v[6], 7, v[7], 8, v[8], 9, v[9], 10); \
+    }
+VARIADIC_VECTORS(1, u8, uint8_t)
+VARIADIC_VECTORS(3, u8, uint8_t)
+VARIADIC_VECTORS(4, u8, uint8_t)
+VARIADIC_VECTORS(8, u8, uint8_t)
+VARIADIC_VECTORS(16, u8, uint8_t)
+VARIADIC_VECTORS(32, u8, uint8_t)
+VARIADIC_VECTORS(6, u16, uint16_t)
+VARIADIC_VECTORS(2, u32, uint32_t)
+VARIADIC_VECTORS(3, u32, uint32_t)
+VARIADIC_VECTORS(4, u32, uint32_t)
+VARIADIC_VECTORS(1, u64, uint64_t)
+VARIADIC_VECTORS(2, f32, float)
+VARIADIC_VECTORS(4, f32, float)
+VARIADIC_VECTORS(2, f64, double)
+VARIADIC_VECTORS(4, f64, double)
+VARIADIC_VECTORS(8, f64, double)
+
+typedef int SumVectors(
+    Vector_2_u32 a, Vector_2_u32 b, Vector_2_u32 c, Vector_2_u32 d, Vector_2_u32 e, Vector_2_u32 f, Vector_2_u32 g,
+    Vector_2_u32 h, Vector_2_u32 i, Vector_2_u32 j, int k, Vector_2_u32 l, int m
+);
+int c_sum_vectors(
+    Vector_2_u32 a, Vector_2_u32 b, Vector_2_u32 c, Vector_2_u32 d, Vector_2_u32 e, Vector_2_u32 f, Vector_2_u32 g,
+    Vector_2_u32 h, Vector_2_u32 i, Vector_2_u32 j, int k, Vector_2_u32 l, int m
+) {
+    Vector_2_u32 total = a + b + c + d + e + f + g + h + i * 2 + j * 3 + l * 4;
+    return total[0] + total[1] * 10 + k * 5 + m * 6;
+}
+int c_call_sum_vectors(SumVectors *sum) {
+    Vector_2_u32 v[11] = {
+        {1, 2}, {3, 4}, {5, 6}, {7, 8}, {9, 10}, {11, 12}, {13, 14}, {15, 16}, {17, 18}, {19, 20}, {22, 23},
+    };
+    return sum(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], 21, v[10], 24);
+}
+
+#if defined __x86_64__ && !defined _WIN32
+// The integer `i` is on the stack, in front of the vectors that are there too.
+#define STACK_BOOLS(n) \
+    typedef bool Stack_##n##_bools __attribute__((ext_vector_type(n))); \
+    int c_stack_##n##_bools( \
+        Stack_##n##_bools *out, int a, int b, int c, int d, int e, \
+        int i, Stack_##n##_bools x, int j, Stack_##n##_bools y \
+    ) { \
+        out[0] = x; \
+        out[1] = y; \
+        return a + b + c + d + e + i * 10 + j * 100; \
+    } \
+    int c_call_stack_##n##_bools(__typeof__(&c_stack_##n##_bools) f, Stack_##n##_bools *in, Stack_##n##_bools *out) { \
+        return f(out, 1, 1, 1, 1, 1, 2, in[0], 3, in[1]); \
+    }
+STACK_BOOLS(129)
+STACK_BOOLS(256)
+STACK_BOOLS(512)
 #endif

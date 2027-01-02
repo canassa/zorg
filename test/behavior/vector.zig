@@ -2535,3 +2535,225 @@ test "vectors of floats that the target has no registers for" {
         inline for (.{ 1, 2, 3, 5 }) |len| try S.doTheTest(T, len);
     }
 }
+
+test "functions with the C calling convention compute with small vectors" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        fn Functions(comptime V: type) type {
+            return struct {
+                noinline fn add(a: V, b: V) callconv(.c) V {
+                    return if (@typeInfo(@typeInfo(V).vector.child) == .float) a + b else a +% b;
+                }
+                /// The argument is used as a whole in one branch, and unchanged in the other one.
+                noinline fn twiceIf(a: V, cond: bool) callconv(.c) V {
+                    return if (cond) (if (@typeInfo(@typeInfo(V).vector.child) == .float) a + a else a +% a) else a;
+                }
+                noinline fn equal(a: V, b: V) callconv(.c) bool {
+                    return @reduce(.And, a == b);
+                }
+            };
+        }
+
+        fn doTheTest(comptime T: type, comptime len: comptime_int) !void {
+            // TODO: the aarch64 backend reports an error for a vector of 3, 5, 6 or 7 elements here.
+            if (builtin.zig_backend == .stage2_aarch64 and comptime !std.math.isPowerOfTwo(len)) return;
+
+            const V = @Vector(len, T);
+            const F = Functions(V);
+            const is_float = @typeInfo(T) == .float;
+            var a: [len]T = undefined;
+            var b: [len]T = undefined;
+            var sum: [len]T = undefined;
+            var twice: [len]T = undefined;
+            for (&a, &b, &sum, &twice, 0..) |*x, *y, *s, *t, i| {
+                x.* = if (is_float) @floatFromInt(3 * i + 1) else @truncate(3 * i + 1);
+                y.* = if (is_float) @floatFromInt(5 * i + 2) else @truncate(5 * i + 2);
+                s.* = if (is_float) x.* + y.* else x.* +% y.*;
+                t.* = if (is_float) s.* + s.* else s.* +% s.*;
+            }
+            // The result of one call is the argument of the next one, after another operation.
+            const result = F.add(a, b);
+            try expect(F.equal(result, sum));
+            try expect(!F.equal(result, twice));
+            try expectEqual(sum, @as([len]T, F.twiceIf(result, false)));
+            try expectEqual(twice, @as([len]T, F.twiceIf(result, true)));
+            try expectEqual(twice, @as([len]T, if (is_float) result + result else result +% result));
+        }
+    };
+
+    inline for (1..9) |len| try S.doTheTest(u8, len);
+    inline for (1..5) |len| try S.doTheTest(u16, len);
+    inline for (1..3) |len| try S.doTheTest(u32, len);
+    inline for (1..3) |len| try S.doTheTest(f32, len);
+    try S.doTheTest(u64, 1);
+    inline for (.{ 1, 2, 4, 5 }) |len| try S.doTheTest(u7, len);
+    inline for (1..3) |len| try S.doTheTest(u14, len);
+}
+
+test "vectors in optionals, error unions and tuples after a function with the C calling convention" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        fn check(comptime len: comptime_int, comptime T: type) !void {
+            const V = @Vector(len, T);
+            const Tuple = struct { u8, V };
+            const static = struct {
+                noinline fn get(p: *const V) callconv(.c) V {
+                    return p.*;
+                }
+                noinline fn twice(p: *const V) callconv(.c) V {
+                    return p.* + p.*;
+                }
+                noinline fn optional(x: V, out: *?V) callconv(.c) void {
+                    out.* = x;
+                }
+                noinline fn errorUnion(x: V, out: *anyerror!V) callconv(.c) void {
+                    out.* = x;
+                }
+                noinline fn tuple(x: V, out: *Tuple) callconv(.c) void {
+                    out.* = .{ 1, x };
+                }
+            };
+            var array: [len]T = undefined;
+            for (&array, 3..) |*elem, i| elem.* = if (@typeInfo(T) == .float) @floatFromInt(i) else @intCast(i);
+            const vector: V = array;
+
+            var o: ?V = null;
+            static.optional(vector, &o);
+            try expectEqual(array, @as([len]T, o.?));
+            o = null;
+            o = static.get(&vector);
+            try expectEqual(array, @as([len]T, o.?));
+
+            var e: anyerror!V = error.Unexpected;
+            static.errorUnion(vector, &e);
+            try expectEqual(array, @as([len]T, try e));
+            e = error.Unexpected;
+            e = static.get(&vector);
+            try expectEqual(array, @as([len]T, try e));
+
+            var t: Tuple = undefined;
+            static.tuple(vector, &t);
+            try expectEqual(array, @as([len]T, t[1]));
+            t = .{ 2, static.get(&vector) };
+            try expectEqual(array, @as([len]T, t[1]));
+            t = .{ 3, static.twice(&vector) };
+            try expectEqual(@as([len]T, vector + vector), @as([len]T, t[1]));
+        }
+    };
+    try S.check(4, u8);
+    try S.check(1, u32);
+    try S.check(1, f32);
+    try S.check(2, u32);
+    try S.check(3, u16);
+    try S.check(3, u64);
+    try S.check(3, f64);
+    try S.check(8, f32);
+    try S.check(8, f64);
+}
+
+test "vectors in different registers as arguments of a function with the C calling convention" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        const Ints = struct { @Vector(4, u8), @Vector(1, u32), @Vector(4, f32), @Vector(2, u16), @Vector(3, f32), u64 };
+        const Floats = struct { @Vector(1, u32), @Vector(3, f32) };
+
+        noinline fn ints(
+            a: @Vector(4, u8),
+            b: @Vector(1, u32),
+            c: @Vector(4, f32),
+            d: @Vector(2, u16),
+            e: @Vector(3, f32),
+            f: u64,
+            out: *Ints,
+        ) callconv(.c) void {
+            out.* = .{ a, b, c, d, e, f };
+        }
+        noinline fn floats(a: @Vector(1, u32), b: @Vector(3, f32), out: *Floats) callconv(.c) void {
+            out.* = .{ a, b };
+        }
+    };
+    var i: S.Ints = undefined;
+    S.ints(.{ 1, 2, 3, 4 }, .{5}, .{ 6, 7, 8, 9 }, .{ 10, 11 }, .{ 12, 13, 14 }, 15, &i);
+    try expectEqual([4]u8{ 1, 2, 3, 4 }, @as([4]u8, i[0]));
+    try expectEqual(5, i[1][0]);
+    try expectEqual([4]f32{ 6, 7, 8, 9 }, @as([4]f32, i[2]));
+    try expectEqual([2]u16{ 10, 11 }, @as([2]u16, i[3]));
+    try expectEqual([3]f32{ 12, 13, 14 }, @as([3]f32, i[4]));
+    try expectEqual(15, i[5]);
+
+    var f: S.Floats = undefined;
+    S.floats(.{1}, .{ 2, 3, 4 }, &f);
+    try expectEqual(1, f[0][0]);
+    try expectEqual([3]f32{ 2, 3, 4 }, @as([3]f32, f[1]));
+}
+
+test "small vectors as arguments of a function with many locals in registers" {
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        // Every register for arguments has one, and some are on the stack.
+        noinline fn compute(
+            a: @Vector(4, u8),
+            n: u32,
+            b: @Vector(2, u16),
+            x: u64,
+            c: @Vector(1, u32),
+            y: u64,
+            f0: @Vector(2, f32),
+            f1: f64,
+            f2: @Vector(2, f32),
+            f3: f64,
+            f4: @Vector(4, f32),
+            f5: f64,
+            f6: @Vector(2, f32),
+            f7: f64,
+            d: @Vector(4, u8),
+            g: @Vector(2, f32),
+            e: @Vector(2, i32),
+            z: u64,
+        ) callconv(.c) u64 {
+            var m0 = x;
+            var m1 = y;
+            var m2 = z;
+            var m3: u64 = a[0];
+            var m4: u64 = b[1];
+            var m5: u64 = c[0];
+            var m6: u64 = d[3];
+            var s0 = f1;
+            var s1 = f3;
+            var s2 = f5;
+            var s3 = f7;
+            var s4: f64 = g[0];
+            var i: u32 = 0;
+            while (i < n) : (i += 1) {
+                m0 = m0 *% 31 +% m1;
+                m1 = m1 ^ (m2 >> 3);
+                m2 = m2 +% m3 *% 7;
+                m3 = m3 +% m4;
+                m4 = m4 ^ m5;
+                m5 = m5 +% m6 +% i;
+                m6 = m6 *% 5 +% m0;
+                s0 += s1;
+                s1 = s2 - s1;
+                s2 += s3 * 0.5;
+                s3 = s4 - s3;
+                s4 += 1;
+            }
+            // All of the arguments are still needed after the loop.
+            const ints = a + d;
+            const floats = f0 + f2 + f6 + g + @as(@Vector(2, f32), .{ f4[0], f4[3] });
+            const sum: f64 = s0 + s1 + s2 + s3 + s4 + floats[0] + floats[1];
+            return m0 ^ m1 ^ m2 ^ m3 ^ m4 ^ m5 ^ m6 ^ @reduce(.Add, ints) ^
+                (@as(u64, b[0]) << 20) ^ (@as(u64, @as(u32, @bitCast(e[0] - e[1]))) << 30) ^ @as(u64, @bitCast(sum));
+        }
+    };
+    const args = .{
+        .{ 1, 2, 3, 4 }, 10,   .{ 5, 6 },       7,               .{8},              9,
+        .{ 1.5, 2.5 },   3.5,  .{ 4.5, 5.5 },   6.5,             .{ 7.5, 0, 0, 1 }, 8.5,
+        .{ 9.5, 10.5 },  11.5, .{ 5, 6, 7, 8 }, .{ 12.5, 13.5 }, .{ 14, -15 },      16,
+    };
+    try expectEqual(comptime @call(.auto, S.compute, args), @call(.never_inline, S.compute, args));
+}

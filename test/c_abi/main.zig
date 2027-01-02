@@ -18840,3 +18840,79 @@ test "vectors of f128 as variadic arguments" {
     for ([3]u64{ 7, 15, 23 }, [3]u64{ 8, 9, 10 }) |v, x| expected = (expected * 7 + v) * 7 + x;
     try expectEqual(expected, S.c_variadic_vector_2_f128(3, V{ 1, 2 }, @as(f64, 8), V{ 3, 4 }, @as(f64, 9), V{ 5, 6 }, @as(f64, 10)));
 }
+
+test "aligned structs on the stack" {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_x86_64) return error.SkipZigTest; // TODO
+
+    const S = struct {
+        const Small = extern struct { a: [3]u8 };
+        const Int16 = extern struct { a: c_int align(16) };
+
+        fn run(comptime name: []const u8, comptime T: type, comptime A: type) !void {
+            const functions = struct {
+                fn aligned(x: T) A {
+                    var result: A = std.mem.zeroes(A);
+                    @as(*T, @ptrCast(&result)).* = x;
+                    return result;
+                }
+                fn first(x: A) T {
+                    return @as(*const T, @ptrCast(&x)).*;
+                }
+                fn zig(
+                    a: A,
+                    b: A,
+                    c: A,
+                    d: A,
+                    e: A,
+                    f: A,
+                    g: A,
+                    h: A,
+                    i: c_int,
+                    j: A,
+                    k: c_int,
+                    l: A,
+                    m: f64,
+                    n: Small,
+                    o: c_int,
+                ) callconv(.c) c_int {
+                    inline for (.{ a, b, c, d, e, f, g, h }, 1..) |x, number| if (first(x) != number) return 0;
+                    return @intFromBool(i == 9 and first(j) == 10 and k == 11 and first(l) == 12 and m == 13 and
+                        n.a[0] == 14 and n.a[2] == 15 and o == 16);
+                }
+            };
+            const zig = functions.zig;
+            const aligned = functions.aligned;
+            const c_fn = @extern(*const @TypeOf(zig), .{ .name = "c_aligned_struct_" ++ name });
+            const c_call = @extern(*const fn (*const @TypeOf(zig)) callconv(.c) c_int, .{ .name = "c_call_aligned_struct_" ++ name });
+            inline for (.{ c_fn, &zig }) |f| try expectEqual(1, f(
+                aligned(1),
+                aligned(2),
+                aligned(3),
+                aligned(4),
+                aligned(5),
+                aligned(6),
+                aligned(7),
+                aligned(8),
+                9,
+                aligned(10),
+                11,
+                aligned(12),
+                13,
+                .{ .a = .{ 14, 0, 15 } },
+                16,
+            ));
+            try expectEqual(1, c_call(&zig));
+        }
+    };
+    try S.run("int_16", c_int, S.Int16);
+    try S.run("int_32", c_int, extern struct { a: c_int align(32) });
+    try S.run("int_64", c_int, extern struct { a: c_int align(64) });
+    try S.run("float_16", f32, extern struct { a: f32 align(16) });
+    try S.run("float_32", f32, extern struct { a: f32 align(32) });
+    try S.run("two_ints", c_int, extern struct { a: c_int align(16), b: c_int });
+    try S.run("two_longs", i64, extern struct { a: i64 align(16), b: i64 });
+    try S.run("nested", c_int, extern struct { a: S.Int16 });
+    try S.run("array", c_int, extern struct { a: [1]S.Int16 });
+    try S.run("int128", i128, extern struct { a: i128 });
+}

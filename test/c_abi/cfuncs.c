@@ -17394,4 +17394,41 @@ uint64_t c_variadic_vector_2_f128(int count, ...) {
     return result;
 }
 #endif
+
+// At least the last two structs are on the stack. The arguments between and after them show if the place is wrong.
+typedef struct { uint8_t a[3]; } SmallStruct;
+#define ALIGNED_STRUCT(name, T, ...) \
+    typedef struct { __VA_ARGS__ } Aligned_##name; \
+    static T first_##name(Aligned_##name x) { \
+        T first; \
+        memcpy(&first, &x, sizeof(first)); \
+        return first; \
+    } \
+    static Aligned_##name aligned_##name(T x) { \
+        Aligned_##name result = {0}; \
+        memcpy(&result, &x, sizeof(x)); \
+        return result; \
+    } \
+    int c_aligned_struct_##name( \
+        Aligned_##name a, Aligned_##name b, Aligned_##name c, Aligned_##name d, Aligned_##name e, Aligned_##name f, Aligned_##name g, Aligned_##name h, \
+        int i, Aligned_##name j, int k, Aligned_##name l, double m, SmallStruct n, int o \
+    ) { \
+        return first_##name(a) == 1 && first_##name(b) == 2 && first_##name(c) == 3 && first_##name(d) == 4 && first_##name(e) == 5 && \
+            first_##name(f) == 6 && first_##name(g) == 7 && first_##name(h) == 8 && i == 9 && first_##name(j) == 10 && k == 11 && \
+            first_##name(l) == 12 && m == 13 && n.a[0] == 14 && n.a[2] == 15 && o == 16; \
+    } \
+    int c_call_aligned_struct_##name(__typeof__(&c_aligned_struct_##name) f) { \
+        return f(aligned_##name(1), aligned_##name(2), aligned_##name(3), aligned_##name(4), aligned_##name(5), aligned_##name(6), \
+            aligned_##name(7), aligned_##name(8), 9, aligned_##name(10), 11, aligned_##name(12), 13, (SmallStruct){{14, 0, 15}}, 16); \
+    }
+ALIGNED_STRUCT(int_16, int, alignas(16) int a;)
+ALIGNED_STRUCT(int_32, int, alignas(32) int a;)
+ALIGNED_STRUCT(int_64, int, alignas(64) int a;)
+ALIGNED_STRUCT(float_16, float, alignas(16) float a;)
+ALIGNED_STRUCT(float_32, float, alignas(32) float a;)
+ALIGNED_STRUCT(two_ints, int, alignas(16) int a; int b;)
+ALIGNED_STRUCT(two_longs, int64_t, alignas(16) int64_t a; int64_t b;)
+ALIGNED_STRUCT(nested, int, Aligned_int_16 a;)
+ALIGNED_STRUCT(array, int, Aligned_int_16 a[1];)
+ALIGNED_STRUCT(int128, __int128, __int128 a;)
 #endif

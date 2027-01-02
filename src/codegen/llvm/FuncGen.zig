@@ -7724,7 +7724,11 @@ const ParamTypeIterator = struct {
         const lowering: Lowering = early_lowering orelse switch (len) {
             0 => unreachable,
             1 => single: {
-                if (isByRef(ty, zcu)) break :single .multiple_llvm_types;
+                if (isByRef(ty, zcu)) {
+                    // On the stack, one register would lose the alignment of the struct. LLVM knows the one of `fp128`.
+                    const needs_align = !fits and ty.abiAlignment(zcu).compareStrict(.gt, .@"8") and it.types_buffer[0] != .fp128;
+                    break :single if (needs_align) .byref else .multiple_llvm_types;
+                }
 
                 const reg_ty = it.types_buffer[0];
                 const llvm_ty = try o.lowerType(ty, .as_value);

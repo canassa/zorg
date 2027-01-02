@@ -84,8 +84,14 @@ fn testSelect(comptime T: type, comptime len: usize) !void {
     }
 }
 
+/// The compiler crashes there in two cases.
+const is_llvm_aarch64_macos = builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
+
 fn testLengths(comptime T: type) !void {
-    inline for (.{ 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33 }) |len| try testSelect(T, len);
+    inline for (.{ 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33 }) |len| {
+        if (T == u7 and len == 32 and is_llvm_aarch64_macos) continue; // TODO: LLVM: "Emergency spill slot is out of reach"
+        try testSelect(T, len);
+    }
 }
 
 test "@select of integers with a runtime condition" {
@@ -103,7 +109,10 @@ test "@select of integers with padding bits" {
 test "@select of floats with a runtime condition" {
     if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
     if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest; // TODO: "unsupported dynamic vector element"
-    inline for (.{ f16, f32, f64, f128 }) |T| try testLengths(T);
+    inline for (.{ f16, f32, f64, f128 }) |T| {
+        if (T == f128 and is_llvm_aarch64_macos) continue; // TODO: "Invalid operands for select instruction!"
+        try testLengths(T);
+    }
 }
 
 test "@select of f80 with a runtime condition" {
